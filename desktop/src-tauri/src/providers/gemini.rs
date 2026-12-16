@@ -179,6 +179,7 @@ pub struct GeminiSttProvider {
     max_response_bytes: usize,
     remote_files: RemoteFileRegistry,
     shutdown_rx: tokio::sync::watch::Receiver<bool>,
+    shutdown_finalize_grace: Duration,
 }
 
 impl GeminiSttProvider {
@@ -225,7 +226,14 @@ impl GeminiSttProvider {
             max_response_bytes,
             remote_files,
             shutdown_rx,
+            shutdown_finalize_grace: Duration::from_secs(SHUTDOWN_FINALIZE_GRACE_SECS),
         })
+    }
+
+    #[cfg(test)]
+    fn with_shutdown_finalize_grace(mut self, grace: Duration) -> Self {
+        self.shutdown_finalize_grace = grace;
+        self
     }
 
     fn is_shutting_down(&self) -> bool {
@@ -301,25 +309,39 @@ impl GeminiSttProvider {
             return (None, Err(ProviderError::Cancelled));
         }
 
-        // Step 2: upload bytes and finalize.
-        // Once sent, if shutdown arrives mid-flight we grant up to SHUTDOWN_FINALIZE_GRACE_SECS
-        // for the finalize response so any created remote file name is captured and DELETEd before exit.
+        // Step 2: upload bytes, finalize, AND read the full bounded JSON body under ONE
+        // combined shutdown grace future so a stalled body after headers cannot exceed the grace window.
         let mut finalize_shutdown_watch = self.shutdown_rx.clone();
-        let finalize_fut = self
-            .client
-            .post(&upload_url)
-            .header("x-goog-api-key", self.api_key.as_str())
-            .header("X-Goog-Upload-Offset", "0")
-            .header("X-Goog-Upload-Command", "upload, finalize")
-            .header("Content-Type", mime_type)
-            .body(bytes.to_vec())
-            .send();
-        tokio::pin!(finalize_fut);
+        let max_resp_bytes = self.max_response_bytes;
+        let finalize_and_read_fut = async {
+            let finalize_resp = self
+                .client
+                .post(&upload_url)
+                .header("x-goog-api-key", self.api_key.as_str())
+                .header("X-Goog-Upload-Offset", "0")
+                .header("X-Goog-Upload-Command", "upload, finalize")
+                .header("Content-Type", mime_type)
+                .body(bytes.to_vec())
+                .send()
+                .await
+                .map_err(map_reqwest_error)?;
 
-        let finalize_resp = tokio::select! {
-            res = &mut finalize_fut => match res {
-                Ok(r) => r,
-                Err(e) => return (None, Err(map_reqwest_error(e))),
+            let fin_status = finalize_resp.status();
+            if !fin_status.is_success() {
+                return Err(ProviderError::Http {
+                    status: fin_status.as_u16(),
+                    message: friendly_http_error(fin_status.as_u16()),
+                });
+            }
+
+            read_bounded_json(finalize_resp, max_resp_bytes).await
+        };
+        tokio::pin!(finalize_and_read_fut);
+
+        let body = tokio::select! {
+            res = &mut finalize_and_read_fut => match res {
+                Ok(v) => v,
+                Err(e) => return (None, Err(e)),
             },
             _ = async {
                 while !*finalize_shutdown_watch.borrow() {
@@ -329,32 +351,16 @@ impl GeminiSttProvider {
                 }
             } => {
                 match tokio::time::timeout(
-                    Duration::from_secs(SHUTDOWN_FINALIZE_GRACE_SECS),
-                    finalize_fut,
+                    self.shutdown_finalize_grace,
+                    finalize_and_read_fut,
                 )
                 .await
                 {
-                    Ok(Ok(r)) => r,
-                    Ok(Err(e)) => return (None, Err(map_reqwest_error(e))),
+                    Ok(Ok(v)) => v,
+                    Ok(Err(e)) => return (None, Err(e)),
                     Err(_) => return (None, Err(ProviderError::Cancelled)),
                 }
             }
-        };
-
-        let fin_status = finalize_resp.status();
-        if !fin_status.is_success() {
-            return (
-                None,
-                Err(ProviderError::Http {
-                    status: fin_status.as_u16(),
-                    message: friendly_http_error(fin_status.as_u16()),
-                }),
-            );
-        }
-
-        let body = match read_bounded_json(finalize_resp, self.max_response_bytes).await {
-            Ok(v) => v,
-            Err(e) => return (None, Err(e)),
         };
 
         let file_obj = body.get("file").unwrap_or(&body);
@@ -1274,6 +1280,72 @@ mod tests {
         assert_eq!(captured[1].path, "/upload/v1beta/files/delayed-session");
         assert_eq!(captured[2].method, "DELETE");
         assert_eq!(captured[2].path, "/v1beta/files/delayed-audio-1");
+    }
+
+    #[tokio::test]
+    async fn shutdown_during_delayed_finalize_body_times_out_within_grace() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let base_url = format!("http://{addr}");
+        let base_clone = base_url.clone();
+
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        let tx_server = tx.clone();
+
+        tokio::spawn(async move {
+            for _ in 0..2 {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0u8; 4096];
+                let Ok(n) = socket.read(&mut buf).await else {
+                    break;
+                };
+                let req_text = String::from_utf8_lossy(&buf[..n]);
+                if req_text.starts_with("POST /upload/v1beta/files ") {
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nX-Goog-Upload-URL: {base_clone}/upload/v1beta/files/stalled-body\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                } else if req_text.starts_with("POST /upload/v1beta/files/stalled-body ") {
+                    // Send headers immediately, then trigger shutdown and stall the body
+                    let headers =
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 50\r\nConnection: close\r\n\r\n";
+                    let _ = socket.write_all(headers.as_bytes()).await;
+                    let _ = socket.flush().await;
+                    tx_server.send_replace(true);
+                    tokio::time::sleep(Duration::from_secs(3)).await;
+                }
+            }
+        });
+
+        let provider = GeminiSttProvider::with_full_config(
+            Zeroizing::new("fake-key-stalled-body".to_string()),
+            base_url,
+            4,
+            DEFAULT_MAX_RESPONSE_BYTES,
+            RemoteFileRegistry::new(),
+            rx,
+        )
+        .unwrap()
+        .with_shutdown_finalize_grace(Duration::from_millis(180));
+
+        let started = Instant::now();
+        let err = provider
+            .transcribe(SttRequest {
+                audio_wav: Zeroizing::new(vec![1u8; 10]),
+                mime_type: "audio/wav".into(),
+                custom_vocabulary: vec![],
+            })
+            .await
+            .expect_err("stalled finalize body must time out within shutdown grace");
+
+        assert!(matches!(err, ProviderError::Cancelled));
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "should abort promptly within grace, took {:?}",
+            started.elapsed()
+        );
     }
 
     #[tokio::test]
