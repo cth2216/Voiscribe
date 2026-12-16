@@ -1,0 +1,61 @@
+# Secrets & Environment
+.env
+.env.*
+!.env.example
+*.p12
+*.jks
+*.keystore
+*.pem
+*.key
+keystore.properties
+local.properties
+signing.properties
+
+# Audio & User Data (never commit recordings, dictionaries, or histories)
+*.wav
+*.mp3
+*.m4a
+*.aac
+*.ogg
+*.opus
+*.pcm
+*.webm
+dictionary*.json
+history*.json
+usage*.json
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+
+# Rust / Tauri
+desktop/src-tauri/target/
+desktop/src-tauri/gen/schemas/
+**/*.rs.bk
+
+# Node / Frontend
+node_modules/
+desktop/dist/
+desktop/.vite/
+*.log
+npm-debug.log*
+pnpm-debug.log*
+
+# Android / Gradle
+android/.gradle/
+android/build/
+android/app/build/
+android/dist/
+android/.idea/
+android/*.iml
+android/captures/
+android/.cxx/
+
+# OS & Editors
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+*.swp
