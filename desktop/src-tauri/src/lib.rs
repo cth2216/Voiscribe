@@ -71,6 +71,7 @@ pub struct AppState {
     pub recording_session_id: AtomicU64,
     pub processing: AtomicBool,
     pub shutting_down: AtomicBool,
+    pub shutdown_tx: tokio::sync::watch::Sender<bool>,
     pub last_result: Mutex<Option<LastDictationSummary>>,
 }
 
@@ -80,6 +81,7 @@ impl AppState {
             ConfigStore::new(std::env::temp_dir().join("voiscribe").join("config.json"))
         });
         let config = config_store.load().unwrap_or_default();
+        let (shutdown_tx, _rx) = tokio::sync::watch::channel(false);
 
         Self {
             config_store,
@@ -94,6 +96,7 @@ impl AppState {
             recording_session_id: AtomicU64::new(0),
             processing: AtomicBool::new(false),
             shutting_down: AtomicBool::new(false),
+            shutdown_tx,
             last_result: Mutex::new(None),
         }
     }
@@ -333,7 +336,11 @@ fn finish_recording_for_session(app: &AppHandle, expected_session_id: u64) {
             },
         );
 
-        let stt = match GeminiSttProvider::with_registry(api_key.clone(), st.remote_files.clone()) {
+        let stt = match GeminiSttProvider::with_registry_and_shutdown(
+            api_key.clone(),
+            st.remote_files.clone(),
+            st.shutdown_tx.subscribe(),
+        ) {
             Ok(p) => p,
             Err(e) => {
                 st.processing.store(false, Ordering::SeqCst);
@@ -457,13 +464,14 @@ fn finish_recording_for_session(app: &AppHandle, expected_session_id: u64) {
 
 async fn graceful_shutdown_and_flush(app: &AppHandle) {
     let state = app.state::<AppState>();
-    // 1. Block any new recording/processing immediately
+    // 1. Signal shutdown immediately so no new recording/upload starts and in-flight start cancels
     state.shutting_down.store(true, Ordering::SeqCst);
+    let _ = state.shutdown_tx.send(true);
     state.hotkeys.unregister_cancel_esc(app);
     let _ = state.recorder.cancel();
 
-    // 2. Wait up to 5 seconds for any in-flight upload/transcription/cleanup to finish
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    // 2. Wait up to 10 seconds for any in-flight finalize + remote DELETE cleanup to finish
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
     while state.processing.load(Ordering::SeqCst) && tokio::time::Instant::now() < deadline {
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }

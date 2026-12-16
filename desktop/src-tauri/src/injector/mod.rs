@@ -162,6 +162,25 @@ pub fn should_restore_clipboard(
     can_restore_or_clear && expected_sequence == current_sequence
 }
 
+pub const CF_TEXT_ID: u32 = 1;
+pub const CF_OEMTEXT_ID: u32 = 7;
+pub const CF_LOCALE_ID: u32 = 16;
+
+/// Returns `true` if the clipboard contains any non-synthesized format outside `supported_formats`
+/// (e.g. RTF, Office-specific formats), so we avoid destroying rich clipboard contents.
+pub fn has_unsupported_clipboard_format(
+    present_formats: &[u32],
+    supported_formats: &[u32],
+) -> bool {
+    present_formats.iter().any(|&fmt| {
+        fmt != 0
+            && fmt != CF_TEXT_ID
+            && fmt != CF_OEMTEXT_ID
+            && fmt != CF_LOCALE_ID
+            && !supported_formats.contains(&fmt)
+    })
+}
+
 pub fn should_skip_auto_paste(target: &ForegroundTarget, current_foreground_hwnd: isize) -> bool {
     target.hwnd == 0 || target.is_elevated || current_foreground_hwnd != target.hwnd
 }
@@ -183,8 +202,9 @@ mod win_impl {
         GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
     };
     use windows_sys::Win32::System::DataExchange::{
-        CloseClipboard, CountClipboardFormats, EmptyClipboard, GetClipboardData,
-        GetClipboardSequenceNumber, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
+        CloseClipboard, CountClipboardFormats, EmptyClipboard, EnumClipboardFormats,
+        GetClipboardData, GetClipboardSequenceNumber, OpenClipboard, RegisterClipboardFormatW,
+        SetClipboardData,
     };
     use windows_sys::Win32::System::Memory::{
         GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE,
@@ -203,10 +223,10 @@ mod win_impl {
     };
 
     use super::{
-        is_terminal_process, resolve_paste_shortcut, should_restore_clipboard,
-        should_skip_auto_paste, BoundedReadResult, ClipboardGuardFlags, ClipboardSnapshot,
-        ForegroundTarget, InjectionOutcome, PasteShortcut, CLIPBOARD_HTML_FORMAT_NAME,
-        CLIPBOARD_RESTORE_DELAY_MS, MAX_CLIPBOARD_SNAPSHOT_BYTES,
+        has_unsupported_clipboard_format, is_terminal_process, resolve_paste_shortcut,
+        should_restore_clipboard, should_skip_auto_paste, BoundedReadResult, ClipboardGuardFlags,
+        ClipboardSnapshot, ForegroundTarget, InjectionOutcome, PasteShortcut,
+        CLIPBOARD_HTML_FORMAT_NAME, CLIPBOARD_RESTORE_DELAY_MS, MAX_CLIPBOARD_SNAPSHOT_BYTES,
     };
     use crate::storage::TerminalPasteMode;
 
@@ -474,7 +494,7 @@ mod win_impl {
     ) -> ClipboardSnapshot {
         let mut snap = ClipboardSnapshot::default();
         let existing_count = unsafe { CountClipboardFormats() };
-        let formats = [
+        let supported_formats = [
             CF_UNICODETEXT,
             html_fmt,
             CF_DIB,
@@ -483,7 +503,26 @@ mod win_impl {
             cloud_fmt,
         ];
 
-        for fmt in formats {
+        // Enumerate all currently present formats; if any non-synthesized unsupported format
+        // (e.g. RTF, Office-proprietary format) is present, mark incomplete so original clipboard is preserved.
+        let mut present_formats = Vec::new();
+        let mut current = 0u32;
+        loop {
+            let next = unsafe { EnumClipboardFormats(current) };
+            if next == 0 {
+                break;
+            }
+            present_formats.push(next);
+            current = next;
+        }
+
+        if has_unsupported_clipboard_format(&present_formats, &supported_formats) {
+            snap.exceeded_limit = true;
+            snap.finalize_empty_flag(true);
+            return snap;
+        }
+
+        for fmt in supported_formats {
             if fmt == 0 {
                 continue;
             }
@@ -878,6 +917,21 @@ mod tests {
         multi.apply_read_result(8, BoundedReadResult::Found(vec![2u8; 6]), 10);
         assert!(multi.exceeded_limit);
         assert!(!multi.can_restore_or_clear());
+    }
+
+    #[test]
+    fn mixed_unsupported_formats_are_detected_while_synthesized_text_formats_are_allowed() {
+        let supported = [13, 8, 15, 49161, 49162, 49163];
+        // CF_UNICODETEXT(13) + synthesized CF_TEXT(1), CF_OEMTEXT(7), CF_LOCALE(16) -> safe to snapshot
+        assert!(!has_unsupported_clipboard_format(
+            &[13, 1, 7, 16, 49162],
+            &supported
+        ));
+        // Mixed with RTF / Office custom format (e.g. 49200) -> must preserve original clipboard
+        assert!(has_unsupported_clipboard_format(
+            &[13, 1, 49200],
+            &supported
+        ));
     }
 
     #[test]

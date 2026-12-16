@@ -68,6 +68,8 @@ pub enum ProviderError {
     ResponseTooLarge,
     #[error("API 응답을 해석할 수 없습니다.")]
     ParseError,
+    #[error("앱 종료로 요청이 취소되었습니다.")]
+    Cancelled,
     #[error("API 키가 설정되어 있지 않습니다. 설정에서 Gemini API 키를 입력해 주세요.")]
     MissingApiKey,
 }

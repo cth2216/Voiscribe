@@ -176,16 +176,19 @@ pub struct GeminiSttProvider {
     inline_limit_bytes: usize,
     max_response_bytes: usize,
     remote_files: RemoteFileRegistry,
+    shutdown_rx: tokio::sync::watch::Receiver<bool>,
 }
 
 impl GeminiSttProvider {
     pub fn new(api_key: Zeroizing<String>) -> Result<Self, ProviderError> {
-        Self::with_registry(api_key, RemoteFileRegistry::new())
+        let (_tx, rx) = tokio::sync::watch::channel(false);
+        Self::with_registry_and_shutdown(api_key, RemoteFileRegistry::new(), rx)
     }
 
-    pub fn with_registry(
+    pub fn with_registry_and_shutdown(
         api_key: Zeroizing<String>,
         remote_files: RemoteFileRegistry,
+        shutdown_rx: tokio::sync::watch::Receiver<bool>,
     ) -> Result<Self, ProviderError> {
         Self::with_full_config(
             api_key,
@@ -193,6 +196,7 @@ impl GeminiSttProvider {
             DEFAULT_INLINE_LIMIT_BYTES,
             DEFAULT_MAX_RESPONSE_BYTES,
             remote_files,
+            shutdown_rx,
         )
     }
 
@@ -202,6 +206,7 @@ impl GeminiSttProvider {
         inline_limit_bytes: usize,
         max_response_bytes: usize,
         remote_files: RemoteFileRegistry,
+        shutdown_rx: tokio::sync::watch::Receiver<bool>,
     ) -> Result<Self, ProviderError> {
         if api_key.trim().is_empty() {
             return Err(ProviderError::MissingApiKey);
@@ -217,20 +222,30 @@ impl GeminiSttProvider {
             inline_limit_bytes,
             max_response_bytes,
             remote_files,
+            shutdown_rx,
         })
     }
 
+    fn is_shutting_down(&self) -> bool {
+        *self.shutdown_rx.borrow()
+    }
+
     /// Official Gemini Files API resumable upload protocol (start -> upload, finalize).
-    /// Returns `(Option<file_name>, Result<file_uri, ProviderError>)` so callers always
-    /// know `file_name` for cleanup even when `uri` is missing from the response.
+    /// Checks shutdown signal before start/finalize so no remote file is created after shutdown begins,
+    /// and always returns `file_name` if finalize succeeded so the caller deletes it even on shutdown.
     async fn upload_file_resumable(
         &self,
         bytes: &[u8],
         mime_type: &str,
     ) -> (Option<String>, Result<String, ProviderError>) {
-        // Step 1: start resumable upload session
+        if self.is_shutting_down() {
+            return (None, Err(ProviderError::Cancelled));
+        }
+
+        // Step 1: start resumable upload session (cancellable on shutdown before any bytes upload)
         let start_url = format!("{}/upload/v1beta/files", self.base_url);
-        let start_resp = match self
+        let mut shutdown_watch = self.shutdown_rx.clone();
+        let start_fut = self
             .client
             .post(&start_url)
             .header("x-goog-api-key", self.api_key.as_str())
@@ -239,11 +254,22 @@ impl GeminiSttProvider {
             .header("X-Goog-Upload-Header-Content-Length", bytes.len().to_string())
             .header("X-Goog-Upload-Header-Content-Type", mime_type)
             .json(&json!({ "file": { "display_name": "voiscribe-audio" } }))
-            .send()
-            .await
-        {
-            Ok(r) => r,
-            Err(e) => return (None, Err(map_reqwest_error(e))),
+            .send();
+
+        let start_resp = tokio::select! {
+            res = start_fut => match res {
+                Ok(r) => r,
+                Err(e) => return (None, Err(map_reqwest_error(e))),
+            },
+            _ = async {
+                while !*shutdown_watch.borrow() {
+                    if shutdown_watch.changed().await.is_err() {
+                        std::future::pending::<()>().await;
+                    }
+                }
+            } => {
+                return (None, Err(ProviderError::Cancelled));
+            }
         };
 
         let start_status = start_resp.status();
@@ -268,7 +294,12 @@ impl GeminiSttProvider {
             None => return (None, Err(ProviderError::ParseError)),
         };
 
-        // Step 2: upload bytes and finalize
+        // Re-check shutdown right before finalize so no remote file object is created
+        if self.is_shutting_down() {
+            return (None, Err(ProviderError::Cancelled));
+        }
+
+        // Step 2: upload bytes and finalize (once sent, await response so any created file is tracked & deleted)
         let finalize_resp = match self
             .client
             .post(&upload_url)
@@ -310,6 +341,11 @@ impl GeminiSttProvider {
 
         if let Some(ref file_name) = name {
             self.remote_files.track(file_name);
+        }
+
+        // If shutdown occurred during finalize, still return `name` so caller immediately DELETEs it
+        if self.is_shutting_down() {
+            return (name, Err(ProviderError::Cancelled));
         }
 
         let uri = match file_obj
@@ -573,16 +609,14 @@ fn map_reqwest_error(err: reqwest::Error) -> ProviderError {
 }
 
 /// Official Interactions API response parser:
-/// Prioritizes `steps[].content[].text` from `model_output` steps (excluding thought/non-model steps),
-/// with `outputs` / `candidates` as secondary fallbacks.
+/// Strictly collects `steps[].content[].text` only when `step.type == "model_output"`
+/// (excluding missing/non-string types and thought parts), with `outputs`/`candidates` as fallbacks.
 pub fn extract_interactions_text(body: &Value) -> Option<String> {
     if let Some(steps) = body.get("steps").and_then(Value::as_array) {
         let mut parts = Vec::new();
         for step in steps {
-            if let Some(step_type) = step.get("type").and_then(Value::as_str) {
-                if step_type != "model_output" {
-                    continue;
-                }
+            if step.get("type").and_then(Value::as_str) != Some("model_output") {
+                continue;
             }
             if let Some(contents) = step.get("content").and_then(Value::as_array) {
                 for item in contents {
@@ -826,6 +860,11 @@ mod tests {
         (base_url, recorded)
     }
 
+    fn idle_shutdown_rx() -> tokio::sync::watch::Receiver<bool> {
+        let (_tx, rx) = tokio::sync::watch::channel(false);
+        rx
+    }
+
     #[tokio::test]
     async fn stt_inline_uses_official_flat_schema_store_false_and_steps_parser() {
         let (base_url, reqs) = spawn_mock_server(|_req, _base| {
@@ -837,6 +876,17 @@ mod tests {
                             "type": "thought",
                             "content": [
                                 { "type": "thought", "text": "internal reasoning must be ignored" }
+                            ]
+                        },
+                        {
+                            "content": [
+                                { "type": "text", "text": "missing type step must be ignored" }
+                            ]
+                        },
+                        {
+                            "type": 123,
+                            "content": [
+                                { "type": "text", "text": "non-string type step must be ignored" }
                             ]
                         },
                         {
@@ -864,6 +914,7 @@ mod tests {
             DEFAULT_INLINE_LIMIT_BYTES,
             DEFAULT_MAX_RESPONSE_BYTES,
             RemoteFileRegistry::new(),
+            idle_shutdown_rx(),
         )
         .expect("provider");
 
@@ -966,6 +1017,7 @@ mod tests {
             8, // force Files API path for 16-byte buffer
             DEFAULT_MAX_RESPONSE_BYTES,
             registry.clone(),
+            idle_shutdown_rx(),
         )
         .expect("provider");
 
@@ -1026,6 +1078,7 @@ mod tests {
             4,
             DEFAULT_MAX_RESPONSE_BYTES,
             RemoteFileRegistry::new(),
+            idle_shutdown_rx(),
         )
         .unwrap();
 
@@ -1048,7 +1101,7 @@ mod tests {
     #[tokio::test]
     async fn response_size_limit_rejects_oversized_body_and_allows_boundary() {
         let exact_body = json!({
-            "steps": [{ "content": [{ "text": "ok" }] }]
+            "steps": [{ "type": "model_output", "content": [{ "text": "ok" }] }]
         })
         .to_string();
         let exact_len = exact_body.len();
@@ -1066,6 +1119,7 @@ mod tests {
             DEFAULT_INLINE_LIMIT_BYTES,
             exact_len,
             RemoteFileRegistry::new(),
+            idle_shutdown_rx(),
         )
         .unwrap();
         let ok = ok_provider
@@ -1085,6 +1139,7 @@ mod tests {
             DEFAULT_INLINE_LIMIT_BYTES,
             exact_len - 1,
             RemoteFileRegistry::new(),
+            idle_shutdown_rx(),
         )
         .unwrap();
         let err = too_small_provider
@@ -1096,6 +1151,35 @@ mod tests {
             .await
             .expect_err("over limit must fail");
         assert!(matches!(err, ProviderError::ResponseTooLarge));
+    }
+
+    #[tokio::test]
+    async fn shutdown_prevents_new_files_api_upload() {
+        let (base_url, reqs) = spawn_mock_server(|_, _| MockResponse::json(200, "{}".into())).await;
+        let (tx, rx) = tokio::sync::watch::channel(true);
+        let _keep = tx;
+
+        let provider = GeminiSttProvider::with_full_config(
+            Zeroizing::new("fake-key-shutdown".to_string()),
+            base_url,
+            4,
+            DEFAULT_MAX_RESPONSE_BYTES,
+            RemoteFileRegistry::new(),
+            rx,
+        )
+        .unwrap();
+
+        let err = provider
+            .transcribe(SttRequest {
+                audio_wav: Zeroizing::new(vec![1u8; 10]),
+                mime_type: "audio/wav".into(),
+                custom_vocabulary: vec![],
+            })
+            .await
+            .expect_err("shutdown must cancel upload");
+
+        assert!(matches!(err, ProviderError::Cancelled));
+        assert!(reqs.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -1185,6 +1269,7 @@ mod tests {
             DEFAULT_INLINE_LIMIT_BYTES,
             DEFAULT_MAX_RESPONSE_BYTES,
             RemoteFileRegistry::new(),
+            idle_shutdown_rx(),
         )
         .unwrap();
         let e401 = p401
@@ -1205,6 +1290,7 @@ mod tests {
             DEFAULT_INLINE_LIMIT_BYTES,
             DEFAULT_MAX_RESPONSE_BYTES,
             RemoteFileRegistry::new(),
+            idle_shutdown_rx(),
         )
         .unwrap();
         let e429 = p429
@@ -1224,6 +1310,7 @@ mod tests {
             DEFAULT_INLINE_LIMIT_BYTES,
             DEFAULT_MAX_RESPONSE_BYTES,
             RemoteFileRegistry::new(),
+            idle_shutdown_rx(),
         )
         .unwrap();
         let e_off = p_offline
