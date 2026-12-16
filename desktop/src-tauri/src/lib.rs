@@ -22,7 +22,7 @@ use crate::overlay::{OverlayController, OverlayPhase, OverlayStatePayload};
 use crate::providers::{
     delete_remote_file_with_retry, redact_secrets, DictationOutput, DictationPipeline,
     GeminiPolisherProvider, GeminiSttProvider, PricingTable, RemoteFileRegistry, SttRequest,
-    DEFAULT_GEMINI_BASE_URL,
+    DEFAULT_GEMINI_BASE_URL, SHUTDOWN_DRAIN_TIMEOUT_SECS,
 };
 use crate::storage::{
     mask_api_key, AppConfig, ConfigStore, SecretStore, WindowsCredentialStore,
@@ -464,14 +464,16 @@ fn finish_recording_for_session(app: &AppHandle, expected_session_id: u64) {
 
 async fn graceful_shutdown_and_flush(app: &AppHandle) {
     let state = app.state::<AppState>();
-    // 1. Signal shutdown immediately so no new recording/upload starts and in-flight start cancels
+    // 1. Signal shutdown with send_replace(true) so the state persists even with 0 active receivers
     state.shutting_down.store(true, Ordering::SeqCst);
-    let _ = state.shutdown_tx.send(true);
+    state.shutdown_tx.send_replace(true);
     state.hotkeys.unregister_cancel_esc(app);
     let _ = state.recorder.cancel();
 
-    // 2. Wait up to 10 seconds for any in-flight finalize + remote DELETE cleanup to finish
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    // 2. Wait up to SHUTDOWN_DRAIN_TIMEOUT_SECS (exceeding finalize grace + DELETE retries)
+    //    so any in-flight finalize response registers and deletes its remote file before exit
+    let deadline =
+        tokio::time::Instant::now() + std::time::Duration::from_secs(SHUTDOWN_DRAIN_TIMEOUT_SECS);
     while state.processing.load(Ordering::SeqCst) && tokio::time::Instant::now() < deadline {
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }

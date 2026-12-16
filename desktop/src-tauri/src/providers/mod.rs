@@ -6,7 +6,7 @@ pub mod traits;
 
 pub use gemini::{
     delete_remote_file_with_retry, GeminiPolisherProvider, GeminiSttProvider, RemoteFileRegistry,
-    DEFAULT_GEMINI_BASE_URL,
+    DEFAULT_GEMINI_BASE_URL, SHUTDOWN_DRAIN_TIMEOUT_SECS,
 };
 pub use orchestrator::{DictationOutput, DictationPipeline};
 pub use pricing::{count_words_and_chars, CostBreakdown, PricingTable};

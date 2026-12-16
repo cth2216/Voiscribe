@@ -23,6 +23,8 @@ pub const STT_MODEL_ID: &str = "gemini-transcribe-1";
 pub const DEFAULT_INLINE_LIMIT_BYTES: usize = 10 * 1024 * 1024; // 10 MiB
 pub const DEFAULT_MAX_RESPONSE_BYTES: usize = 10 * 1024 * 1024; // 10 MiB
 pub const MAX_CUSTOM_VOCABULARY: usize = 1_000;
+pub const SHUTDOWN_FINALIZE_GRACE_SECS: u64 = 15;
+pub const SHUTDOWN_DRAIN_TIMEOUT_SECS: u64 = SHUTDOWN_FINALIZE_GRACE_SECS + 10;
 const POLISHER_TIMEOUT_SECS: u64 = 15;
 const STT_TIMEOUT_SECS: u64 = 60;
 const DELETE_MAX_ATTEMPTS: usize = 3;
@@ -299,8 +301,11 @@ impl GeminiSttProvider {
             return (None, Err(ProviderError::Cancelled));
         }
 
-        // Step 2: upload bytes and finalize (once sent, await response so any created file is tracked & deleted)
-        let finalize_resp = match self
+        // Step 2: upload bytes and finalize.
+        // Once sent, if shutdown arrives mid-flight we grant up to SHUTDOWN_FINALIZE_GRACE_SECS
+        // for the finalize response so any created remote file name is captured and DELETEd before exit.
+        let mut finalize_shutdown_watch = self.shutdown_rx.clone();
+        let finalize_fut = self
             .client
             .post(&upload_url)
             .header("x-goog-api-key", self.api_key.as_str())
@@ -308,11 +313,32 @@ impl GeminiSttProvider {
             .header("X-Goog-Upload-Command", "upload, finalize")
             .header("Content-Type", mime_type)
             .body(bytes.to_vec())
-            .send()
-            .await
-        {
-            Ok(r) => r,
-            Err(e) => return (None, Err(map_reqwest_error(e))),
+            .send();
+        tokio::pin!(finalize_fut);
+
+        let finalize_resp = tokio::select! {
+            res = &mut finalize_fut => match res {
+                Ok(r) => r,
+                Err(e) => return (None, Err(map_reqwest_error(e))),
+            },
+            _ = async {
+                while !*finalize_shutdown_watch.borrow() {
+                    if finalize_shutdown_watch.changed().await.is_err() {
+                        std::future::pending::<()>().await;
+                    }
+                }
+            } => {
+                match tokio::time::timeout(
+                    Duration::from_secs(SHUTDOWN_FINALIZE_GRACE_SECS),
+                    finalize_fut,
+                )
+                .await
+                {
+                    Ok(Ok(r)) => r,
+                    Ok(Err(e)) => return (None, Err(map_reqwest_error(e))),
+                    Err(_) => return (None, Err(ProviderError::Cancelled)),
+                }
+            }
         };
 
         let fin_status = finalize_resp.status();
@@ -1180,6 +1206,74 @@ mod tests {
 
         assert!(matches!(err, ProviderError::Cancelled));
         assert!(reqs.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn shutdown_during_delayed_finalize_waits_and_deletes_remote_file() {
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        let tx_for_server = tx.clone();
+
+        let (base_url, reqs) = spawn_mock_server(move |req, base| {
+            if req.method == "POST" && req.path == "/upload/v1beta/files" {
+                MockResponse {
+                    status: 200,
+                    headers: vec![(
+                        "X-Goog-Upload-URL".into(),
+                        format!("{base}/upload/v1beta/files/delayed-session"),
+                    )],
+                    body: "{}".into(),
+                }
+            } else if req.method == "POST" && req.path == "/upload/v1beta/files/delayed-session" {
+                // Trigger shutdown mid-flight while finalize is being processed by the server
+                tx_for_server.send_replace(true);
+                std::thread::sleep(Duration::from_millis(120));
+                MockResponse::json(
+                    200,
+                    json!({
+                        "file": {
+                            "name": "files/delayed-audio-1",
+                            "uri": "https://generativelanguage.googleapis.com/v1beta/files/delayed-audio-1"
+                        }
+                    })
+                    .to_string(),
+                )
+            } else if req.method == "DELETE" && req.path == "/v1beta/files/delayed-audio-1" {
+                MockResponse::json(200, "{}".into())
+            } else {
+                MockResponse::json(404, "{}".into())
+            }
+        })
+        .await;
+
+        let registry = RemoteFileRegistry::new();
+        let provider = GeminiSttProvider::with_full_config(
+            Zeroizing::new("fake-key-delayed-finalize".to_string()),
+            base_url,
+            4,
+            DEFAULT_MAX_RESPONSE_BYTES,
+            registry.clone(),
+            rx,
+        )
+        .unwrap();
+
+        let err = provider
+            .transcribe(SttRequest {
+                audio_wav: Zeroizing::new(vec![1u8; 10]),
+                mime_type: "audio/wav".into(),
+                custom_vocabulary: vec![],
+            })
+            .await
+            .expect_err("shutdown during finalize must return Cancelled after deleting file");
+
+        assert!(matches!(err, ProviderError::Cancelled));
+        assert!(registry.snapshot().is_empty());
+
+        let captured = reqs.lock().unwrap();
+        assert_eq!(captured.len(), 3);
+        assert_eq!(captured[0].path, "/upload/v1beta/files");
+        assert_eq!(captured[1].path, "/upload/v1beta/files/delayed-session");
+        assert_eq!(captured[2].method, "DELETE");
+        assert_eq!(captured[2].path, "/v1beta/files/delayed-audio-1");
     }
 
     #[tokio::test]
