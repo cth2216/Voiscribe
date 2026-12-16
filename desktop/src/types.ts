@@ -49,6 +49,7 @@ export interface DictationOutput {
 export interface InjectionOutcome {
   method: string;
   clipboardOnly: boolean;
+  failed: boolean;
   notice: string | null;
   clipboardRestored: boolean;
 }

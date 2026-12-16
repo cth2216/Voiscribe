@@ -52,6 +52,29 @@ impl<S: SttProvider, P: PolisherProvider> DictationPipeline<S, P> {
         app_context: Option<String>,
         custom_vocabulary: Vec<String>,
     ) -> Result<DictationOutput, ProviderError> {
+        self.run_with_stage_callback(
+            stt_request,
+            mode,
+            model,
+            app_context,
+            custom_vocabulary,
+            || {},
+        )
+        .await
+    }
+
+    pub async fn run_with_stage_callback<F>(
+        &self,
+        stt_request: SttRequest,
+        mode: PolishMode,
+        model: PolisherModel,
+        app_context: Option<String>,
+        custom_vocabulary: Vec<String>,
+        on_polishing_start: F,
+    ) -> Result<DictationOutput, ProviderError>
+    where
+        F: FnOnce(),
+    {
         let stt_result = self.stt.transcribe(stt_request).await?;
         let today = Local::now().date_naive();
 
@@ -81,6 +104,8 @@ impl<S: SttProvider, P: PolisherProvider> DictationPipeline<S, P> {
                 total_latency_ms: stt_result.latency_ms,
             });
         }
+
+        on_polishing_start();
 
         let polish_res = self
             .polisher

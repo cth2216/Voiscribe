@@ -64,6 +64,8 @@ pub enum ProviderError {
     Timeout(String),
     #[error("응답에서 텍스트를 찾을 수 없습니다.")]
     EmptyResponse,
+    #[error("API 응답 크기가 허용 상한을 초과했습니다.")]
+    ResponseTooLarge,
     #[error("API 응답을 해석할 수 없습니다.")]
     ParseError,
     #[error("API 키가 설정되어 있지 않습니다. 설정에서 Gemini API 키를 입력해 주세요.")]

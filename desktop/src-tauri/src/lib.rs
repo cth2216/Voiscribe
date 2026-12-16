@@ -5,7 +5,7 @@ pub mod overlay;
 pub mod providers;
 pub mod storage;
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use serde::Serialize;
@@ -20,11 +20,12 @@ use crate::hotkey::{check_korean_hotkey_warning, HotkeyManager};
 use crate::injector::{capture_foreground_target, inject_text, ForegroundTarget, InjectionOutcome};
 use crate::overlay::{OverlayController, OverlayPhase, OverlayStatePayload};
 use crate::providers::{
-    redact_secrets, DictationOutput, DictationPipeline, GeminiPolisherProvider, GeminiSttProvider,
-    PricingTable, SttRequest,
+    delete_remote_file_with_retry, redact_secrets, DictationOutput, DictationPipeline,
+    GeminiPolisherProvider, GeminiSttProvider, PricingTable, RemoteFileRegistry, SttRequest,
+    DEFAULT_GEMINI_BASE_URL,
 };
 use crate::storage::{
-    mask_api_key, AppConfig, ConfigStore, PolishMode, SecretStore, WindowsCredentialStore,
+    mask_api_key, AppConfig, ConfigStore, SecretStore, WindowsCredentialStore,
 };
 
 pub const RESULT_EVENT_NAME: &str = "voiscribe://dictation-result";
@@ -65,7 +66,9 @@ pub struct AppState {
     pub hotkeys: Arc<HotkeyManager>,
     pub overlay: Arc<OverlayController>,
     pub pricing: PricingTable,
+    pub remote_files: RemoteFileRegistry,
     pub active_target: Mutex<ForegroundTarget>,
+    pub recording_session_id: AtomicU64,
     pub processing: AtomicBool,
     pub last_result: Mutex<Option<LastDictationSummary>>,
 }
@@ -85,7 +88,9 @@ impl AppState {
             hotkeys: Arc::new(HotkeyManager::new()),
             overlay: Arc::new(OverlayController::new()),
             pricing: PricingTable::load_embedded(),
+            remote_files: RemoteFileRegistry::new(),
             active_target: Mutex::new(ForegroundTarget::default()),
+            recording_session_id: AtomicU64::new(0),
             processing: AtomicBool::new(false),
             last_result: Mutex::new(None),
         }
@@ -122,7 +127,8 @@ pub fn handle_toggle_recording(app: &AppHandle) {
     }
 
     if state.recorder.is_recording() {
-        finish_recording_and_transcribe(app);
+        let session_id = state.recording_session_id.load(Ordering::SeqCst);
+        finish_recording_for_session(app, session_id);
     } else {
         start_recording(app);
     }
@@ -131,7 +137,6 @@ pub fn handle_toggle_recording(app: &AppHandle) {
 fn start_recording(app: &AppHandle) {
     let state = app.state::<AppState>();
 
-    // Ensure API key exists before recording
     match state.secret_store.get_api_key() {
         Ok(Some(_)) => {}
         Ok(None) => {
@@ -154,18 +159,38 @@ fn start_recording(app: &AppHandle) {
         *guard = target;
     }
 
+    let session_id = state.recording_session_id.fetch_add(1, Ordering::SeqCst) + 1;
+
+    let app_for_cancel = app.clone();
+    let esc_warning = state
+        .hotkeys
+        .register_cancel_esc(app, move || {
+            handle_cancel_recording(&app_for_cancel);
+        })
+        .err();
+
+    let base_recording_msg = if esc_warning.is_some() {
+        "녹음 중 · Esc 등록 실패(단축키로 종료)".to_string()
+    } else {
+        "녹음 중 · Esc 취소".to_string()
+    };
+
     let app_for_level = app.clone();
     let app_for_auto_stop = app.clone();
     let max_secs = cfg.max_recording_secs;
+    let level_msg_default = base_recording_msg.clone();
 
     let start_res = state.recorder.start(
         max_secs,
         move |level| {
             let st = app_for_level.state::<AppState>();
+            if st.recording_session_id.load(Ordering::SeqCst) != session_id {
+                return;
+            }
             let msg = if level.countdown_active {
                 format!("녹음 중 · {}초 후 자동 종료", level.remaining_secs)
             } else {
-                "녹음 중 · Esc 취소".to_string()
+                level_msg_default.clone()
             };
             st.overlay.update_level(
                 &app_for_level,
@@ -182,27 +207,23 @@ fn start_recording(app: &AppHandle) {
         move || {
             let handle = app_for_auto_stop.clone();
             tauri::async_runtime::spawn(async move {
-                finish_recording_and_transcribe(&handle);
+                finish_recording_for_session(&handle, session_id);
             });
         },
     );
 
     if let Err(err) = start_res {
+        state.hotkeys.unregister_cancel_esc(app);
         show_error_overlay(&state, app, err.to_string());
         return;
     }
-
-    let app_for_cancel = app.clone();
-    state.hotkeys.register_cancel_esc(app, move || {
-        handle_cancel_recording(&app_for_cancel);
-    });
 
     emit_recording_state(app, true);
     state.overlay.show_state(
         app,
         OverlayStatePayload {
             phase: OverlayPhase::Recording,
-            message: "녹음 중 · Esc 취소".to_string(),
+            message: base_recording_msg,
             rms: 0.0,
             elapsed_secs: 0.0,
             remaining_secs: max_secs,
@@ -213,6 +234,7 @@ fn start_recording(app: &AppHandle) {
 
 pub fn handle_cancel_recording(app: &AppHandle) {
     let state = app.state::<AppState>();
+    state.recording_session_id.fetch_add(1, Ordering::SeqCst);
     state.hotkeys.unregister_cancel_esc(app);
     if state.recorder.cancel() {
         emit_recording_state(app, false);
@@ -220,8 +242,12 @@ pub fn handle_cancel_recording(app: &AppHandle) {
     }
 }
 
-fn finish_recording_and_transcribe(app: &AppHandle) {
+fn finish_recording_for_session(app: &AppHandle, expected_session_id: u64) {
     let state = app.state::<AppState>();
+    if state.recording_session_id.load(Ordering::SeqCst) != expected_session_id {
+        return;
+    }
+
     state.hotkeys.unregister_cancel_esc(app);
 
     if state
@@ -299,11 +325,15 @@ fn finish_recording_and_transcribe(app: &AppHandle) {
             },
         );
 
-        let stt = match GeminiSttProvider::new(api_key.clone()) {
+        let stt = match GeminiSttProvider::with_registry(api_key.clone(), st.remote_files.clone()) {
             Ok(p) => p,
             Err(e) => {
                 st.processing.store(false, Ordering::SeqCst);
-                show_error_overlay(&st, &app_handle, redact_secrets(&e.to_string(), Some(&api_key)));
+                show_error_overlay(
+                    &st,
+                    &app_handle,
+                    redact_secrets(&e.to_string(), Some(&api_key)),
+                );
                 return;
             }
         };
@@ -311,29 +341,21 @@ fn finish_recording_and_transcribe(app: &AppHandle) {
             Ok(p) => p,
             Err(e) => {
                 st.processing.store(false, Ordering::SeqCst);
-                show_error_overlay(&st, &app_handle, redact_secrets(&e.to_string(), Some(&api_key)));
+                show_error_overlay(
+                    &st,
+                    &app_handle,
+                    redact_secrets(&e.to_string(), Some(&api_key)),
+                );
                 return;
             }
         };
 
-        if cfg.polish_mode != PolishMode::Raw {
-            // Inform user that 2-stage pipeline is running
-            st.overlay.show_state(
-                &app_handle,
-                OverlayStatePayload {
-                    phase: OverlayPhase::Polishing,
-                    message: "전사 및 문장 교정 중...".to_string(),
-                    rms: 0.0,
-                    elapsed_secs: 0.0,
-                    remaining_secs: 0,
-                    countdown_active: false,
-                },
-            );
-        }
-
         let pipeline = DictationPipeline::new(stt, polisher, st.pricing.clone());
+        let app_for_stage = app_handle.clone();
+        // Phase 1 boundary: custom_vocabulary is intentionally empty here and will be populated
+        // from the Personal Dictionary CRUD store in Phase 2.
         let pipeline_res = pipeline
-            .run(
+            .run_with_stage_callback(
                 SttRequest {
                     audio_wav: wav_bytes,
                     mime_type: "audio/wav".to_string(),
@@ -343,6 +365,20 @@ fn finish_recording_and_transcribe(app: &AppHandle) {
                 cfg.polisher_model,
                 target.process_name.clone(),
                 Vec::new(),
+                move || {
+                    let stage_state = app_for_stage.state::<AppState>();
+                    stage_state.overlay.show_state(
+                        &app_for_stage,
+                        OverlayStatePayload {
+                            phase: OverlayPhase::Polishing,
+                            message: "문장 교정 중...".to_string(),
+                            rms: 0.0,
+                            elapsed_secs: 0.0,
+                            remaining_secs: 0,
+                            countdown_active: false,
+                        },
+                    );
+                },
             )
             .await;
 
@@ -364,11 +400,18 @@ fn finish_recording_and_transcribe(app: &AppHandle) {
         })
         .await
         .unwrap_or(InjectionOutcome {
-            method: "clipboard_only".to_string(),
-            clipboard_only: true,
-            notice: Some("클립보드에 복사됨 (Ctrl+V)".to_string()),
+            method: "injection_failed".to_string(),
+            clipboard_only: false,
+            failed: true,
+            notice: Some("텍스트 입력 처리 중 오류가 발생했습니다.".to_string()),
             clipboard_restored: false,
         });
+
+        let overlay_phase = if injection.failed {
+            OverlayPhase::Error
+        } else {
+            OverlayPhase::Done
+        };
 
         let overlay_msg = if let Some(notice) = &injection.notice {
             notice.clone()
@@ -381,7 +424,7 @@ fn finish_recording_and_transcribe(app: &AppHandle) {
         st.overlay.show_state(
             &app_handle,
             OverlayStatePayload {
-                phase: OverlayPhase::Done,
+                phase: overlay_phase,
                 message: overlay_msg,
                 rms: 0.0,
                 elapsed_secs: 0.0,
@@ -402,6 +445,33 @@ fn finish_recording_and_transcribe(app: &AppHandle) {
 
         st.processing.store(false, Ordering::SeqCst);
     });
+}
+
+async fn flush_pending_remote_files(app: &AppHandle) {
+    let state = app.state::<AppState>();
+    let pending = state.remote_files.snapshot();
+    if pending.is_empty() {
+        return;
+    }
+    let Ok(Some(api_key)) = state.secret_store.get_api_key() else {
+        return;
+    };
+    let Ok(client) = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(5))
+        .build()
+    else {
+        return;
+    };
+    for file_name in pending {
+        delete_remote_file_with_retry(
+            &client,
+            DEFAULT_GEMINI_BASE_URL,
+            api_key.as_str(),
+            &file_name,
+            Some(&state.remote_files),
+        )
+        .await;
+    }
 }
 
 #[tauri::command]
@@ -452,8 +522,9 @@ fn update_config(
 ) -> Result<ConfigUpdateResponse, String> {
     let prev = state.current_config();
     let sanitized = config.sanitized();
+    let hotkey_changed = sanitized.hotkey != prev.hotkey;
 
-    if sanitized.hotkey != prev.hotkey {
+    if hotkey_changed {
         let app_clone = app.clone();
         state
             .hotkeys
@@ -462,10 +533,21 @@ fn update_config(
             })?;
     }
 
-    let saved = state
-        .config_store
-        .save(&sanitized)
-        .map_err(|e| e.to_string())?;
+    let saved = match state.config_store.save(&sanitized) {
+        Ok(s) => s,
+        Err(err) => {
+            // Roll back hotkey registration if persisting config.json failed
+            if hotkey_changed {
+                let app_rollback = app.clone();
+                let _ = state
+                    .hotkeys
+                    .register_toggle(&app, &prev.hotkey, move || {
+                        handle_toggle_recording(&app_rollback);
+                    });
+            }
+            return Err(err.to_string());
+        }
+    };
 
     if let Ok(mut guard) = state.config.lock() {
         *guard = saved.clone();
@@ -515,7 +597,11 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
                 handle_toggle_recording(app);
             }
             "quit" => {
-                app.exit(0);
+                let app_exit = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    flush_pending_remote_files(&app_exit).await;
+                    app_exit.exit(0);
+                });
             }
             _ => {}
         })

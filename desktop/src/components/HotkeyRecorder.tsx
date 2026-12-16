@@ -6,17 +6,36 @@ interface HotkeyRecorderProps {
   onChange: (nextHotkey: string) => void;
 }
 
-function formatKeyFromEvent(e: KeyboardEvent<HTMLButtonElement>): string | null {
+const ALLOWED_STANDALONE_KEYS = new Set([
+  "RightAlt",
+  "AltRight",
+  "Pause",
+  "ScrollLock",
+  "PrintScreen",
+  "Insert",
+]);
+
+function isFunctionKey(key: string): boolean {
+  return /^F([1-9]|1[0-9]|2[0-4])$/.test(key);
+}
+
+type FormatResult =
+  | { kind: "ignore" }
+  | { kind: "error"; message: string }
+  | { kind: "combo"; value: string };
+
+function formatKeyFromEvent(e: KeyboardEvent<HTMLButtonElement>): FormatResult {
+  if (e.code === "AltRight") {
+    return { kind: "combo", value: "RightAlt" };
+  }
+
   if (
     e.key === "Control" ||
     e.key === "Shift" ||
     e.key === "Alt" ||
     e.key === "Meta"
   ) {
-    if (e.code === "AltRight") {
-      return "RightAlt";
-    }
-    return null;
+    return { kind: "ignore" };
   }
 
   const parts: string[] = [];
@@ -37,11 +56,23 @@ function formatKeyFromEvent(e: KeyboardEvent<HTMLButtonElement>): string | null 
   }
 
   if (mainKey === "Escape") {
-    return null;
+    return { kind: "ignore" };
+  }
+
+  if (
+    parts.length === 0 &&
+    !isFunctionKey(mainKey) &&
+    !ALLOWED_STANDALONE_KEYS.has(mainKey)
+  ) {
+    return {
+      kind: "error",
+      message:
+        "일반 키는 단독으로 등록할 수 없습니다. Ctrl/Shift/Alt 조합 또는 F1~F12·특수키를 눌러주세요.",
+    };
   }
 
   parts.push(mainKey);
-  return parts.join("+");
+  return { kind: "combo", value: parts.join("+") };
 }
 
 function localConflictWarning(combo: string): string | null {
@@ -61,6 +92,7 @@ export function HotkeyRecorder({
   onChange,
 }: HotkeyRecorderProps) {
   const [capturing, setCapturing] = useState(false);
+  const [validationError, setValidationError] = useState<string | null>(null);
 
   const handleKeyDown = (e: KeyboardEvent<HTMLButtonElement>) => {
     if (!capturing) return;
@@ -69,13 +101,19 @@ export function HotkeyRecorder({
 
     if (e.key === "Escape") {
       setCapturing(false);
+      setValidationError(null);
       return;
     }
 
-    const combo = formatKeyFromEvent(e);
-    if (!combo) return;
+    const res = formatKeyFromEvent(e);
+    if (res.kind === "ignore") return;
+    if (res.kind === "error") {
+      setValidationError(res.message);
+      return;
+    }
+    setValidationError(null);
     setCapturing(false);
-    onChange(combo);
+    onChange(res.value);
   };
 
   const activeWarning = warning ?? localConflictWarning(value);
@@ -86,7 +124,10 @@ export function HotkeyRecorder({
         <button
           type="button"
           className={`hotkey-capture-btn ${capturing ? "capturing" : ""}`}
-          onClick={() => setCapturing((prev) => !prev)}
+          onClick={() => {
+            setValidationError(null);
+            setCapturing((prev) => !prev);
+          }}
           onKeyDown={handleKeyDown}
           onBlur={() => setCapturing(false)}
         >
@@ -95,7 +136,10 @@ export function HotkeyRecorder({
         <button
           type="button"
           className="btn-ghost"
-          onClick={() => onChange("Ctrl+Shift+Space")}
+          onClick={() => {
+            setValidationError(null);
+            onChange("Ctrl+Shift+Space");
+          }}
         >
           기본값 복원
         </button>
@@ -104,6 +148,7 @@ export function HotkeyRecorder({
         한 번 누르면 녹음 시작, 다시 누르면 종료·입력됩니다. 녹음 중{" "}
         <kbd>Esc</kbd>를 누르면 API 호출 없이 취소됩니다.
       </p>
+      {validationError && <div className="toast error">{validationError}</div>}
       {activeWarning && <div className="warning-banner">{activeWarning}</div>}
     </div>
   );

@@ -17,6 +17,8 @@ pub enum AudioError {
     DeviceConfig(String),
     #[error("마이크 녹음을 시작할 수 없습니다: {0}")]
     StreamBuild(String),
+    #[error("녹음 중 오디오 장치 오류가 발생했습니다: {0}")]
+    DeviceStream(String),
     #[error("녹음이 이미 진행 중입니다.")]
     AlreadyRecording,
     #[error("진행 중인 녹음이 없습니다.")]

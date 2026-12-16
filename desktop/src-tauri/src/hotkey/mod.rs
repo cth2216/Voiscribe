@@ -1,9 +1,37 @@
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use tauri::{AppHandle, Runtime};
-use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
+use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Shortcut, ShortcutState};
 
 pub const CANCEL_SHORTCUT: &str = "Escape";
+
+fn parse_shortcut_normalized(normalized: &str) -> Result<Shortcut, String> {
+    if normalized == "AltRight" {
+        return Ok(Shortcut::new(None, Code::AltRight));
+    }
+    normalized
+        .parse::<Shortcut>()
+        .map_err(|_| format!("지원하지 않는 단축키 형식입니다: {normalized}"))
+}
+
+fn is_modifier_token(token: &str) -> bool {
+    matches!(token, "Control" | "Shift" | "Alt" | "Super")
+}
+
+fn is_allowed_standalone_key(key: &str) -> bool {
+    // Allow F1..F24 function keys
+    if let Some(rest) = key.strip_prefix('F') {
+        if let Ok(n) = rest.parse::<u8>() {
+            if (1..=24).contains(&n) {
+                return true;
+            }
+        }
+    }
+    matches!(
+        key,
+        "AltRight" | "Pause" | "ScrollLock" | "PrintScreen" | "Insert"
+    )
+}
 
 pub fn normalize_hotkey_string(raw: &str) -> Result<String, String> {
     let parts: Vec<String> = raw
@@ -15,6 +43,7 @@ pub fn normalize_hotkey_string(raw: &str) -> Result<String, String> {
             "shift" => "Shift".to_string(),
             "alt" => "Alt".to_string(),
             "meta" | "win" | "super" => "Super".to_string(),
+            "rightalt" | "altright" | "한/영" => "AltRight".to_string(),
             "space" | " " => "Space".to_string(),
             "esc" | "escape" => "Escape".to_string(),
             other => {
@@ -35,9 +64,24 @@ pub fn normalize_hotkey_string(raw: &str) -> Result<String, String> {
         return Err("단축키가 비어 있습니다.".to_string());
     }
 
+    let has_modifier = parts.iter().any(|p| is_modifier_token(p));
+    let non_modifiers: Vec<&String> = parts.iter().filter(|p| !is_modifier_token(p)).collect();
+
+    if non_modifiers.is_empty() {
+        return Err("단축키에 일반 키(예: Space, V, F9)를 함께 지정해 주세요.".to_string());
+    }
+
+    if !has_modifier
+        && (non_modifiers.len() != 1 || !is_allowed_standalone_key(non_modifiers[0]))
+    {
+        return Err(
+            "일반 문자 키는 단독으로 등록할 수 없습니다. Ctrl/Shift/Alt 조합 또는 F1~F12·특수키를 사용해 주세요."
+                .to_string(),
+        );
+    }
+
     let normalized = parts.join("+");
-    normalized
-        .parse::<Shortcut>()
+    parse_shortcut_normalized(&normalized)
         .map_err(|_| format!("지원하지 않는 단축키 형식입니다: {raw}"))?;
     Ok(normalized)
 }
@@ -70,6 +114,8 @@ impl HotkeyManager {
         Self::default()
     }
 
+    /// Registers a new global toggle hotkey. If registration of the new hotkey fails,
+    /// automatically rolls back and restores the previous hotkey so the user never loses it.
     pub fn register_toggle<R: Runtime, F>(
         &self,
         app: &AppHandle<R>,
@@ -80,9 +126,10 @@ impl HotkeyManager {
         F: Fn() + Send + Sync + 'static,
     {
         let normalized = normalize_hotkey_string(hotkey)?;
-        let shortcut: Shortcut = normalized
-            .parse()
+        let shortcut = parse_shortcut_normalized(&normalized)
             .map_err(|_| format!("단축키를 해석할 수 없습니다: {hotkey}"))?;
+
+        let trigger = Arc::new(on_trigger);
 
         let old = self
             .current_toggle
@@ -90,19 +137,37 @@ impl HotkeyManager {
             .map_err(|_| "단축키 상태 잠금 오류".to_string())?
             .clone();
 
-        if let Some(prev) = old {
-            if let Ok(prev_sc) = prev.parse::<Shortcut>() {
+        if let Some(ref prev) = old {
+            if let Ok(prev_sc) = parse_shortcut_normalized(prev) {
                 let _ = app.global_shortcut().unregister(prev_sc);
             }
         }
 
-        app.global_shortcut()
+        let trigger_new = Arc::clone(&trigger);
+        if let Err(err) = app
+            .global_shortcut()
             .on_shortcut(shortcut, move |_app, _shortcut, event| {
                 if event.state == ShortcutState::Pressed {
-                    on_trigger();
+                    trigger_new();
                 }
             })
-            .map_err(|e| format!("전역 단축키({normalized}) 등록 실패: {e}"))?;
+        {
+            // Roll back to previous hotkey if one existed
+            if let Some(ref prev) = old {
+                if let Ok(prev_sc) = parse_shortcut_normalized(prev) {
+                    let trigger_prev = Arc::clone(&trigger);
+                    let _ = app.global_shortcut().on_shortcut(
+                        prev_sc,
+                        move |_app, _shortcut, event| {
+                            if event.state == ShortcutState::Pressed {
+                                trigger_prev();
+                            }
+                        },
+                    );
+                }
+            }
+            return Err(format!("전역 단축키({normalized}) 등록 실패: {err}"));
+        }
 
         if let Ok(mut guard) = self.current_toggle.lock() {
             *guard = Some(normalized.clone());
@@ -110,30 +175,33 @@ impl HotkeyManager {
         Ok(normalized)
     }
 
-    pub fn register_cancel_esc<R: Runtime, F>(&self, app: &AppHandle<R>, on_cancel: F)
+    pub fn register_cancel_esc<R: Runtime, F>(
+        &self,
+        app: &AppHandle<R>,
+        on_cancel: F,
+    ) -> Result<(), String>
     where
         F: Fn() + Send + Sync + 'static,
     {
-        let Ok(mut registered) = self.esc_registered.lock() else {
-            return;
-        };
+        let mut registered = self
+            .esc_registered
+            .lock()
+            .map_err(|_| "Esc 단축키 상태 잠금 오류".to_string())?;
         if *registered {
-            return;
+            return Ok(());
         }
-        let Ok(esc) = CANCEL_SHORTCUT.parse::<Shortcut>() else {
-            return;
-        };
-        if app
-            .global_shortcut()
+        let esc = CANCEL_SHORTCUT
+            .parse::<Shortcut>()
+            .map_err(|_| "Esc 단축키 해석 실패".to_string())?;
+        app.global_shortcut()
             .on_shortcut(esc, move |_app, _shortcut, event| {
                 if event.state == ShortcutState::Pressed {
                     on_cancel();
                 }
             })
-            .is_ok()
-        {
-            *registered = true;
-        }
+            .map_err(|e| format!("Esc 취소 단축키 등록 실패: {e}"))?;
+        *registered = true;
+        Ok(())
     }
 
     pub fn unregister_cancel_esc<R: Runtime>(&self, app: &AppHandle<R>) {
@@ -155,7 +223,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn normalizes_common_hotkeys() {
+    fn normalizes_common_hotkeys_and_function_keys() {
         assert_eq!(
             normalize_hotkey_string("Ctrl+Shift+Space").unwrap(),
             "Control+Shift+Space"
@@ -164,12 +232,22 @@ mod tests {
             normalize_hotkey_string("alt + shift + v").unwrap(),
             "Alt+Shift+V"
         );
+        assert_eq!(normalize_hotkey_string("F9").unwrap(), "F9");
+        assert_eq!(normalize_hotkey_string("RightAlt").unwrap(), "AltRight");
+    }
+
+    #[test]
+    fn rejects_unmodified_regular_keys() {
+        assert!(normalize_hotkey_string("A").is_err());
+        assert!(normalize_hotkey_string("Space").is_err());
+        assert!(normalize_hotkey_string("Ctrl").is_err());
     }
 
     #[test]
     fn warns_on_korean_106_key_conflicts() {
         assert!(check_korean_hotkey_warning("Ctrl+Space").is_some());
         assert!(check_korean_hotkey_warning("RightAlt").is_some());
+        assert!(check_korean_hotkey_warning("AltRight").is_some());
         assert!(check_korean_hotkey_warning("Ctrl+Shift+Space").is_none());
     }
 }

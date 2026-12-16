@@ -128,9 +128,15 @@ pub fn trim_silence_vad(samples: &[i16], config: VadConfig) -> VadResult {
         .map(|f| frame_rms_i16(f) >= config.speech_rms_threshold)
         .collect();
 
-    let active_frames = is_speech.iter().filter(|&&b| b).count();
-    let active_speech_ms = (active_frames * FRAME_MS) as u32;
-    if (active_speech_ms as usize) < config.min_speech_ms {
+    let active_samples: usize = frames
+        .iter()
+        .zip(is_speech.iter())
+        .filter(|(_, &speech)| speech)
+        .map(|(frame, _)| frame.len())
+        .sum();
+    let min_speech_samples = (TARGET_SAMPLE_RATE as usize * config.min_speech_ms) / 1000;
+    let active_speech_ms = ((active_samples as u64 * 1000) / TARGET_SAMPLE_RATE as u64) as u32;
+    if active_samples < min_speech_samples {
         return VadResult::NoSpeech;
     }
 
@@ -286,6 +292,27 @@ mod tests {
             trim_silence_vad(&short, VadConfig::default()),
             VadResult::NoSpeech
         ));
+    }
+
+    #[test]
+    fn vad_min_speech_boundary_399ms_vs_400ms() {
+        // 399ms = 6384 samples (< 6400 samples for 400ms) -> must be NoSpeech
+        let speech_399 = tone_ms(399, 8000);
+        assert_eq!(speech_399.len(), 6384);
+        assert!(matches!(
+            trim_silence_vad(&speech_399, VadConfig::default()),
+            VadResult::NoSpeech
+        ));
+
+        // 400ms = 6400 samples -> must be Speech
+        let speech_400 = tone_ms(400, 8000);
+        assert_eq!(speech_400.len(), 6400);
+        match trim_silence_vad(&speech_400, VadConfig::default()) {
+            VadResult::Speech {
+                active_speech_ms, ..
+            } => assert_eq!(active_speech_ms, 400),
+            VadResult::NoSpeech => panic!("400ms speech must be detected"),
+        }
     }
 
     #[test]

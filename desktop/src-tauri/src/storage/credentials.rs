@@ -99,6 +99,18 @@ mod win_impl {
         OsStr::new(s).encode_wide().chain(Some(0)).collect()
     }
 
+    struct CredGuard(*mut CREDENTIALW);
+
+    impl Drop for CredGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    CredFree(self.0.cast());
+                }
+            }
+        }
+    }
+
     impl SecretStore for WindowsCredentialStore {
         fn save_api_key(&self, api_key: &str) -> Result<(), StorageError> {
             let trimmed = api_key.trim();
@@ -152,7 +164,8 @@ mod win_impl {
                 )));
             }
 
-            let result = unsafe {
+            let _guard = CredGuard(cred_ptr);
+            unsafe {
                 let cred = &*cred_ptr;
                 if cred.CredentialBlob.is_null() || cred.CredentialBlobSize == 0 {
                     Ok(None)
@@ -167,9 +180,7 @@ mod win_impl {
                     })?;
                     Ok(Some(Zeroizing::new(text)))
                 }
-            };
-            unsafe { CredFree(cred_ptr.cast()) };
-            result
+            }
         }
 
         fn delete_api_key(&self) -> Result<(), StorageError> {

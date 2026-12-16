@@ -6,13 +6,80 @@ use std::time::{Duration, Instant};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::SampleFormat;
 use serde::Serialize;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use super::dsp::{
     compute_rms_f32, f32_to_i16_pcm, mixdown_to_mono, resample_linear, zeroize_f32_vec,
     TARGET_SAMPLE_RATE,
 };
 use super::AudioError;
+
+const CHUNK_LEN: usize = 4096;
+
+/// Fixed-size chunked sample buffer that never reallocates/copies previously recorded PCM
+/// onto a new heap allocation, and zeroizes every chunk on drop.
+struct ChunkedF32Buffer {
+    chunks: Vec<Box<[f32; CHUNK_LEN]>>,
+    tail_len: usize,
+    total_len: usize,
+}
+
+impl ChunkedF32Buffer {
+    fn new() -> Self {
+        Self {
+            chunks: Vec::new(),
+            tail_len: CHUNK_LEN,
+            total_len: 0,
+        }
+    }
+
+    fn push_slice(&mut self, mut src: &[f32]) {
+        while !src.is_empty() {
+            if self.tail_len == CHUNK_LEN {
+                self.chunks.push(Box::new([0.0f32; CHUNK_LEN]));
+                self.tail_len = 0;
+            }
+            let chunk = self.chunks.last_mut().expect("chunk exists");
+            let space = CHUNK_LEN - self.tail_len;
+            let n = space.min(src.len());
+            chunk[self.tail_len..self.tail_len + n].copy_from_slice(&src[..n]);
+            self.tail_len += n;
+            self.total_len += n;
+            src = &src[n..];
+        }
+    }
+
+    /// Copies all chunks into a single exact-capacity `Vec<f32>` (zero reallocations)
+    /// and zeroizes all source chunks when dropped.
+    fn into_flat_exact(self) -> Vec<f32> {
+        let mut out = Vec::with_capacity(self.total_len);
+        let chunk_count = self.chunks.len();
+        for (idx, chunk) in self.chunks.iter().enumerate() {
+            let valid = if idx + 1 == chunk_count {
+                self.tail_len
+            } else {
+                CHUNK_LEN
+            };
+            out.extend_from_slice(&chunk[..valid]);
+        }
+        out
+    }
+
+    fn clear_and_zeroize(&mut self) {
+        for chunk in &mut self.chunks {
+            chunk.as_mut_slice().zeroize();
+        }
+        self.chunks.clear();
+        self.tail_len = CHUNK_LEN;
+        self.total_len = 0;
+    }
+}
+
+impl Drop for ChunkedF32Buffer {
+    fn drop(&mut self) {
+        self.clear_and_zeroize();
+    }
+}
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -199,15 +266,22 @@ where
     let sample_format = supported.sample_format();
     let stream_config: cpal::StreamConfig = supported.into();
 
-    let raw_samples: Arc<Mutex<Vec<f32>>> = Arc::new(Mutex::new(Vec::with_capacity(
-        sample_rate as usize * channels * 10,
-    )));
+    let raw_samples: Arc<Mutex<ChunkedF32Buffer>> = Arc::new(Mutex::new(ChunkedF32Buffer::new()));
     let recent_rms: Arc<Mutex<f32>> = Arc::new(Mutex::new(0.0));
+    let device_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
 
     let buf_ref = Arc::clone(&raw_samples);
     let rms_ref = Arc::clone(&recent_rms);
-    let err_fn = |err| {
+    let err_slot = Arc::clone(&device_error);
+    let stop_on_err = Arc::clone(&stop_flag);
+    let err_fn = move |err: cpal::StreamError| {
         tracing::warn!("cpal input stream error: {err}");
+        if let Ok(mut slot) = err_slot.lock() {
+            if slot.is_none() {
+                *slot = Some(err.to_string());
+            }
+        }
+        stop_on_err.store(true, Ordering::SeqCst);
     };
 
     let stream = match sample_format {
@@ -218,7 +292,7 @@ where
                     *rms = compute_rms_f32(data);
                 }
                 if let Ok(mut buf) = buf_ref.lock() {
-                    buf.extend_from_slice(data);
+                    buf.push_slice(data);
                 }
             },
             err_fn,
@@ -227,13 +301,17 @@ where
         SampleFormat::I16 => device.build_input_stream(
             &stream_config,
             move |data: &[i16], _| {
-                let converted: Vec<f32> = data.iter().map(|&s| s as f32 / i16::MAX as f32).collect();
+                let mut converted = Vec::with_capacity(data.len());
+                for &s in data {
+                    converted.push(s as f32 / i16::MAX as f32);
+                }
                 if let Ok(mut rms) = rms_ref.lock() {
                     *rms = compute_rms_f32(&converted);
                 }
                 if let Ok(mut buf) = buf_ref.lock() {
-                    buf.extend_from_slice(&converted);
+                    buf.push_slice(&converted);
                 }
+                zeroize_f32_vec(converted);
             },
             err_fn,
             None,
@@ -241,16 +319,17 @@ where
         SampleFormat::U16 => device.build_input_stream(
             &stream_config,
             move |data: &[u16], _| {
-                let converted: Vec<f32> = data
-                    .iter()
-                    .map(|&s| (s as f32 - 32768.0) / 32768.0)
-                    .collect();
+                let mut converted = Vec::with_capacity(data.len());
+                for &s in data {
+                    converted.push((s as f32 - 32768.0) / 32768.0);
+                }
                 if let Ok(mut rms) = rms_ref.lock() {
                     *rms = compute_rms_f32(&converted);
                 }
                 if let Ok(mut buf) = buf_ref.lock() {
-                    buf.extend_from_slice(&converted);
+                    buf.push_slice(&converted);
                 }
+                zeroize_f32_vec(converted);
             },
             err_fn,
             None,
@@ -285,6 +364,9 @@ where
 
     while !stop_flag.load(Ordering::SeqCst) {
         thread::sleep(Duration::from_millis(60));
+        if stop_flag.load(Ordering::SeqCst) {
+            break;
+        }
         let elapsed = started.elapsed();
         let elapsed_secs = elapsed.as_secs_f32();
         let remaining_secs = max_duration_secs.saturating_sub(elapsed.as_secs() as u32);
@@ -307,20 +389,34 @@ where
 
     drop(stream);
 
+    // If a device stream error occurred, drop & zeroize all partial audio and abort!
+    let stream_err = device_error.lock().ok().and_then(|mut g| g.take());
+    if let Some(err_msg) = stream_err {
+        if let Ok(mut guard) = raw_samples.lock() {
+            guard.clear_and_zeroize();
+        }
+        // Notify auto-stop handler so UI/session state cleans up if error happened asynchronously
+        if let Some(cb) = auto_stop_callback.take() {
+            cb();
+        }
+        return Err(AudioError::DeviceStream(err_msg));
+    }
+
     let captured = {
         let mut guard = raw_samples
             .lock()
             .map_err(|_| AudioError::StreamBuild("버퍼 잠금 오류".into()))?;
-        std::mem::take(&mut *guard)
+        std::mem::replace(&mut *guard, ChunkedF32Buffer::new())
     };
 
     if cancel_flag.load(Ordering::SeqCst) {
-        zeroize_f32_vec(captured);
+        drop(captured);
         return Err(AudioError::NoSpeechDetected);
     }
 
-    let mono = mixdown_to_mono(&captured, channels);
-    zeroize_f32_vec(captured);
+    let flat = captured.into_flat_exact();
+    let mono = mixdown_to_mono(&flat, channels);
+    zeroize_f32_vec(flat);
     let resampled = resample_linear(&mono, sample_rate, TARGET_SAMPLE_RATE);
     zeroize_f32_vec(mono);
     let pcm = f32_to_i16_pcm(&resampled);
@@ -331,4 +427,25 @@ where
         pcm_16khz_mono: pcm,
         duration_ms,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chunked_buffer_preserves_samples_across_chunk_boundaries() {
+        let mut buf = ChunkedF32Buffer::new();
+        let data: Vec<f32> = (0..(CHUNK_LEN * 2 + 123))
+            .map(|i| (i as f32) * 0.001)
+            .collect();
+        buf.push_slice(&data[..500]);
+        buf.push_slice(&data[500..]);
+        assert_eq!(buf.chunks.len(), 3);
+        let flat = buf.into_flat_exact();
+        assert_eq!(flat.len(), data.len());
+        assert_eq!(flat[0], data[0]);
+        assert_eq!(flat[CHUNK_LEN], data[CHUNK_LEN]);
+        assert_eq!(flat.last(), data.last());
+    }
 }
