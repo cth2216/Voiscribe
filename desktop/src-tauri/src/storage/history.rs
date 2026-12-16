@@ -495,28 +495,49 @@ impl UsageHistoryStore {
         Ok(ledger.monthly_totals_map())
     }
 
-    /// Backs up any corrupt `usage_events.json` / `budget_ledger.json` files to `*.corrupt.<ts>.bak`
-    /// and re-initializes clean empty files so the user can recover safely without losing raw backups.
+    /// Selectively inspects `usage_events.json` and `budget_ledger.json` and ONLY backs up & resets
+    /// files that actually fail to read or parse. Valid files (especially `budget_ledger.json`) are
+    /// NEVER touched so monthly budget tracking is preserved.
     pub fn recover_corrupt_usage_files(&self) -> Result<Vec<String>, StorageError> {
         let stamp = Utc::now().timestamp();
         let mut backed_up = Vec::new();
 
-        for path in [&self.usage_path, &self.ledger_path] {
-            if path.exists() {
+        // 1. Check usage_events.json independently
+        if self.usage_path.exists() && self.list_usage_events().is_err() {
+            let bak_name = format!(
+                "{}.corrupt.{stamp}.bak",
+                self.usage_path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("usage_events.json")
+            );
+            let bak_path = self.usage_path.with_file_name(bak_name.clone());
+            fs::rename(&self.usage_path, &bak_path)?;
+            self.save_usage_events(&[])?;
+            backed_up.push(bak_name);
+        }
+
+        // 2. Check budget_ledger.json independently (parse directly so valid ledger is never reset)
+        if self.ledger_path.exists() {
+            let ledger_corrupt = match fs::read_to_string(&self.ledger_path) {
+                Ok(raw) => serde_json::from_str::<BudgetLedger>(&raw).is_err(),
+                Err(_) => true,
+            };
+            if ledger_corrupt {
                 let bak_name = format!(
                     "{}.corrupt.{stamp}.bak",
-                    path.file_name()
+                    self.ledger_path
+                        .file_name()
                         .and_then(|n| n.to_str())
-                        .unwrap_or("data.json")
+                        .unwrap_or("budget_ledger.json")
                 );
-                let bak_path = path.with_file_name(bak_name.clone());
-                fs::rename(path, &bak_path)?;
+                let bak_path = self.ledger_path.with_file_name(bak_name.clone());
+                fs::rename(&self.ledger_path, &bak_path)?;
+                self.save_budget_ledger(&BudgetLedger::default())?;
                 backed_up.push(bak_name);
             }
         }
 
-        self.save_usage_events(&[])?;
-        self.save_budget_ledger(&BudgetLedger::default())?;
         Ok(backed_up)
     }
 }
@@ -636,10 +657,11 @@ mod tests {
         assert!(store.list_usage_events().is_err());
         assert!(store.monthly_budget_spent_usd("2026-12").is_err());
 
-        // Backup + recovery restores clean state
+        // Selective recovery backs up ONLY corrupt usage_events.json while preserving valid budget_ledger.json!
         let backups = store.recover_corrupt_usage_files().unwrap();
-        assert_eq!(backups.len(), 2);
-        assert_eq!(store.monthly_budget_spent_usd("2026-12").unwrap(), 0.0);
+        assert_eq!(backups.len(), 1);
+        assert!(backups[0].starts_with("usage_events.json.corrupt."));
+        assert!((store.monthly_budget_spent_usd("2026-12").unwrap() - 1.5).abs() < 1e-9);
     }
 
     #[test]

@@ -95,6 +95,7 @@ pub struct AppState {
     pub config_store: ConfigStore,
     pub config: Arc<Mutex<AppConfig>>,
     pub config_load_error: Mutex<Option<String>>,
+    pub budget_write_failed: Mutex<Option<String>>,
     pub secret_store: Arc<dyn SecretStore>,
     pub sync_token_store: Arc<dyn SecretStore>,
     pub dictionary_store: DictionaryStore,
@@ -161,6 +162,7 @@ impl AppState {
             config_store,
             config: Arc::new(Mutex::new(config)),
             config_load_error: Mutex::new(config_load_error),
+            budget_write_failed: Mutex::new(None),
             secret_store: Arc::new(WindowsCredentialStore::new()),
             sync_token_store,
             dictionary_store,
@@ -186,12 +188,23 @@ impl AppState {
         self.config.lock().map(|g| g.clone()).unwrap_or_default()
     }
 
-    /// Serializes budget check with sync merges under `sync_merge_lock` and fails closed on IO/parse error.
+    /// Serializes budget check with sync merges under `sync_merge_lock` and fails closed on IO/parse error
+    /// or an active `budget_write_failed` latch from a previous failed persistence.
     fn check_budget_fail_closed(&self, cfg: &AppConfig, month_key: &str) -> Result<BudgetStatus, String> {
         let _guard = self
             .sync_merge_lock
             .lock()
             .map_err(|_| "예산 잠금 오류로 안전을 위해 API 호출을 차단했습니다.".to_string())?;
+        if let Some(latch_err) = self
+            .budget_write_failed
+            .lock()
+            .map_err(|_| "예산 오류 래치 잠금 오류".to_string())?
+            .clone()
+        {
+            return Err(format!(
+                "이전 사용량/예산 저장 실패로 후속 API 호출이 차단되었습니다({latch_err}). 저장소 복구 후 다시 시도하세요."
+            ));
+        }
         let spent = self
             .usage_history_store
             .monthly_budget_spent_usd(month_key)
@@ -720,9 +733,18 @@ fn finish_recording_for_session(app: &AppHandle, expected_session_id: u64) {
                 ) {
                     err_acc = Some(format!("사용량/기록 저장 실패: {err}"));
                 }
+                if let Ok(mut latch) = st.budget_write_failed.lock() {
+                    *latch = err_acc.clone();
+                }
                 err_acc
             }
-            Err(_) => Some("사용량/예산 저장 잠금 오류가 발생했습니다.".to_string()),
+            Err(_) => {
+                let msg = "사용량/예산 저장 잠금 오류가 발생했습니다.".to_string();
+                if let Ok(mut latch) = st.budget_write_failed.lock() {
+                    *latch = Some(msg.clone());
+                }
+                Some(msg)
+            }
         };
 
         let text_to_inject = output.final_text.clone();
@@ -865,10 +887,20 @@ fn get_app_snapshot(state: State<'_, AppState>) -> Result<AppSnapshot, String> {
     let hotkey_warning = check_korean_hotkey_warning(&config.hotkey);
     let last_result = state.last_result.lock().ok().and_then(|g| g.clone());
 
-    // Keep UI accessible even when usage_events.json / budget_ledger.json is corrupt:
-    // surface `dashboard_error` with a recovery action while API calls remain strictly fail-closed.
+    let latch_error = state
+        .budget_write_failed
+        .lock()
+        .ok()
+        .and_then(|g| g.clone());
     let (dashboard, dashboard_error) = match state.compute_dashboard() {
-        Ok(stats) => (stats, None),
+        Ok(stats) => (
+            stats,
+            latch_error.map(|e| {
+                format!(
+                    "이전 사용량/예산 저장 실패로 후속 API 호출이 차단되었습니다({e}). 아래 버튼으로 복구할 수 있습니다."
+                )
+            }),
+        ),
         Err(err) => (
             aggregate_usage_dashboard(
                 &[],
@@ -1106,13 +1138,17 @@ fn recover_usage_storage(state: State<'_, AppState>) -> Result<String, String> {
             .sync_merge_lock
             .lock()
             .map_err(|_| "복구 잠금 오류".to_string())?;
-        state
+        let backed = state
             .usage_history_store
             .recover_corrupt_usage_files()
-            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())?;
+        if let Ok(mut latch) = state.budget_write_failed.lock() {
+            *latch = None;
+        }
+        backed
     };
     if backups.is_empty() {
-        Ok("사용량·예산 저장소를 초기화했습니다.".to_string())
+        Ok("사용량·예산 저장소 상태가 정상이며 오류 잠금을 해제했습니다.".to_string())
     } else {
         Ok(format!(
             "손상된 파일을 백업({})한 뒤 사용량·예산 저장소를 복구했습니다.",
@@ -1344,5 +1380,43 @@ mod tests {
         let (cfg, err) = load_config_fail_closed(&store);
         assert!(!cfg.sync_history);
         assert!(err.is_some());
+    }
+
+    #[test]
+    fn budget_write_failed_latch_blocks_subsequent_calls_until_cleared() {
+        let dir = tempdir().expect("tempdir");
+        let cfg = AppConfig::default();
+        let (shutdown_tx, _rx) = tokio::sync::watch::channel(false);
+        let state = AppState {
+            config_store: ConfigStore::new(dir.path().join("config.json")),
+            config: Arc::new(Mutex::new(cfg.clone())),
+            config_load_error: Mutex::new(None),
+            budget_write_failed: Mutex::new(Some("disk full".into())),
+            secret_store: Arc::new(crate::storage::MemorySecretStore::new()),
+            sync_token_store: Arc::new(crate::storage::MemorySecretStore::new()),
+            dictionary_store: DictionaryStore::new(dir.path().join("dictionary.json")),
+            usage_history_store: UsageHistoryStore::new(dir.path().to_path_buf()),
+            sync_server: Arc::new(SyncServerManager::new()),
+            sync_merge_lock: Arc::new(Mutex::new(())),
+            recorder: Arc::new(AudioRecorder::new()),
+            hotkeys: Arc::new(HotkeyManager::new()),
+            overlay: Arc::new(OverlayController::new()),
+            pricing: PricingTable::load_embedded(),
+            remote_files: RemoteFileRegistry::new(),
+            active_target: Mutex::new(ForegroundTarget::default()),
+            recording_session_id: AtomicU64::new(0),
+            processing: AtomicBool::new(false),
+            shutting_down: AtomicBool::new(false),
+            shutdown_tx,
+            last_result: Mutex::new(None),
+            active_pairing_clipboard: Mutex::new(None),
+        };
+
+        let blocked = state.check_budget_fail_closed(&cfg, "2026-12");
+        assert!(blocked.is_err());
+        assert!(blocked.unwrap_err().contains("disk full"));
+
+        *state.budget_write_failed.lock().unwrap() = None;
+        assert!(state.check_budget_fail_closed(&cfg, "2026-12").is_ok());
     }
 }

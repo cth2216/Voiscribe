@@ -233,6 +233,8 @@ pub struct SyncPayload {
     pub sent_at: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub since_created_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before_created_at: Option<String>,
     #[serde(default)]
     pub truncated: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -322,13 +324,15 @@ fn parse_rfc3339_millis(ts: &str) -> Option<i64> {
         .map(|dt| dt.timestamp_millis())
 }
 
-/// Filters response events using optional `since_created_at` cursor (always retaining current-month
-/// events for accurate $10 monthly hard cap) and trims oldest history / non-current-month events to stay
-/// under `max_bytes`. Never truncates current-month budget events; explicitly sets `truncated` and `next_cursor`.
+/// Filters response events using optional `since_created_at` (lower bound) and `before_created_at`
+/// (upper bound for paginating truncated older items, always retaining current-month events for accurate
+/// $10 monthly hard cap) and trims oldest history / non-current-month events to stay under `max_bytes`.
+/// Never truncates current-month budget events; explicitly sets `truncated` and `next_cursor`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_bounded_sync_response(
     device_id: String,
     since_created_at: Option<&str>,
+    before_created_at: Option<&str>,
     current_month: &str,
     monthly_budget_totals: HashMap<String, f64>,
     dictionary: Vec<DictionaryEntry>,
@@ -346,11 +350,22 @@ pub(crate) fn build_bounded_sync_response(
         });
     }
 
+    if let Some(before_ms) = before_created_at.and_then(parse_rfc3339_millis) {
+        usage_events.retain(|ev| {
+            ev.month_key == current_month
+                || parse_rfc3339_millis(&ev.created_at).unwrap_or(i64::MIN) <= before_ms
+        });
+        history_items.retain(|item| {
+            parse_rfc3339_millis(&item.created_at).unwrap_or(i64::MIN) <= before_ms
+        });
+    }
+
     let mut payload = SyncPayload {
         schema_version: SYNC_SCHEMA_VERSION,
         device_id,
         sent_at: Utc::now().to_rfc3339(),
         since_created_at: since_created_at.map(str::to_string),
+        before_created_at: before_created_at.map(str::to_string),
         truncated: false,
         next_cursor: None,
         monthly_budget_totals,
@@ -542,6 +557,7 @@ async fn handle_sync(
     let serialized = match build_bounded_sync_response(
         device_id,
         incoming.since_created_at.as_deref(),
+        incoming.before_created_at.as_deref(),
         &current_month_key(),
         monthly_budget_totals,
         merged_dictionary,
@@ -801,6 +817,7 @@ mod tests {
             device_id: "android-s24".into(),
             sent_at: Utc::now().to_rfc3339(),
             since_created_at: None,
+            before_created_at: None,
             truncated: false,
             next_cursor: None,
             monthly_budget_totals: HashMap::new(),
@@ -853,6 +870,7 @@ mod tests {
             device_id: "android-s24".into(),
             sent_at: Utc::now().to_rfc3339(),
             since_created_at: None,
+            before_created_at: None,
             truncated: false,
             next_cursor: None,
             monthly_budget_totals: HashMap::new(),
@@ -944,20 +962,22 @@ mod tests {
 
     #[test]
     fn bounded_sync_response_trims_history_before_current_month_budget_events() {
+        // Build 10 newest-first history items so pagination with `before_created_at = next_cursor`
+        // retrieves all older items across pages without losing any item.
         let mut history = Vec::new();
-        for i in 0..20 {
+        for i in (0..10).rev() {
             history.push(HistoryItem {
-                event_id: format!("h-{i}"),
+                event_id: format!("h-{i:02}"),
                 device_id: "d".into(),
                 created_at: format!("2026-12-17T00:{:02}:00Z", i),
                 platform: "windows".into(),
                 target_app: None,
                 mode: "light".into(),
                 model: "gemini-3.8-flash".into(),
-                raw_text: "x".repeat(500),
-                polished_text: "y".repeat(500),
+                raw_text: "x".repeat(350),
+                polished_text: "y".repeat(350),
                 word_count: 1,
-                char_count: 500,
+                char_count: 350,
                 stt_input_tokens: 10,
                 stt_output_tokens: 10,
                 polish_input_tokens: 10,
@@ -993,25 +1013,44 @@ mod tests {
         let mut ledger_totals = HashMap::new();
         ledger_totals.insert("2026-12".to_string(), 9.25);
 
-        // Tight 4 KiB cap forces trimming history while preserving current-month budget event & setting truncated/next_cursor
-        let bytes = build_bounded_sync_response(
-            "d".into(),
-            None,
-            "2026-12",
-            ledger_totals,
-            vec![],
-            vec![current_ev],
-            history,
-            4096,
-        )
-        .expect("bounded response");
-        assert!(bytes.len() <= 4096);
-        let parsed: SyncPayload = serde_json::from_slice(&bytes).unwrap();
-        assert!(parsed.truncated);
-        assert!(parsed.next_cursor.is_some());
-        assert_eq!(parsed.usage_events.len(), 1);
-        assert!(parsed.history_items.len() < 20);
-        assert!((parsed.monthly_budget_totals["2026-12"] - 9.25).abs() < 1e-9);
+        let mut collected_ids = std::collections::HashSet::new();
+        let mut before_cursor: Option<String> = None;
+        let mut pages = 0;
+
+        loop {
+            pages += 1;
+            assert!(pages <= 10, "pagination must converge quickly");
+            let bytes = build_bounded_sync_response(
+                "d".into(),
+                None,
+                before_cursor.as_deref(),
+                "2026-12",
+                ledger_totals.clone(),
+                vec![],
+                vec![current_ev.clone()],
+                history.clone(),
+                4096,
+            )
+            .expect("bounded response");
+            assert!(bytes.len() <= 4096);
+            let parsed: SyncPayload = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(parsed.usage_events.len(), 1);
+            assert!((parsed.monthly_budget_totals["2026-12"] - 9.25).abs() < 1e-9);
+            for item in &parsed.history_items {
+                collected_ids.insert(item.event_id.clone());
+            }
+            if !parsed.truncated {
+                break;
+            }
+            before_cursor = parsed.next_cursor;
+            assert!(before_cursor.is_some());
+        }
+
+        assert!(pages >= 2);
+        assert_eq!(collected_ids.len(), 10);
+        for i in 0..10 {
+            assert!(collected_ids.contains(&format!("h-{i:02}")));
+        }
     }
 
     #[test]
