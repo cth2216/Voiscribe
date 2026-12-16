@@ -1,0 +1,73 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://voiscribe.local/schema/dictionary.v1.schema.json",
+  "title": "voiscribe Personal Dictionary v1",
+  "description": "PC(Windows) 및 Android 공통 개인 사전 데이터 스키마",
+  "type": "object",
+  "required": ["schemaVersion", "updatedAt", "entries"],
+  "additionalProperties": false,
+  "properties": {
+    "schemaVersion": {
+      "type": "integer",
+      "const": 1,
+      "description": "스키마 버전 (고정값 1)"
+    },
+    "updatedAt": {
+      "type": "string",
+      "format": "date-time",
+      "description": "사전 전체 마지막 수정 시각 (ISO 8601)"
+    },
+    "entries": {
+      "type": "array",
+      "description": "개인 사전 용어 목록",
+      "items": {
+        "type": "object",
+        "required": ["id", "term", "aliases", "updatedAt"],
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "type": "string",
+            "minLength": 1,
+            "description": "항목 고유 식별자 (UUID v4 권장)"
+          },
+          "term": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 120,
+            "description": "정확히 표기할 표준 용어"
+          },
+          "aliases": {
+            "type": "array",
+            "description": "음성 인식 시 오인식되기 쉬운 발음·별칭 목록",
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 120
+            },
+            "uniqueItems": true
+          },
+          "category": {
+            "type": "string",
+            "maxLength": 64,
+            "description": "분류 (예: app, person, dev, acronym)"
+          },
+          "note": {
+            "type": "string",
+            "maxLength": 300,
+            "description": "교정 모델에 전달할 표기 메모"
+          },
+          "updatedAt": {
+            "type": "string",
+            "format": "date-time",
+            "description": "항목 마지막 수정 시각 (ISO 8601, LWW 병합 기준)"
+          },
+          "deletedAt": {
+            "type": ["string", "null"],
+            "format": "date-time",
+            "description": "삭제 시각 tombstone (null 또는 미지정 시 활성 항목)"
+          }
+        }
+      }
+    }
+  }
+}

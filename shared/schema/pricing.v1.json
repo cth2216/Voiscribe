@@ -1,0 +1,49 @@
+{
+  "schemaVersion": 1,
+  "currency": "USD",
+  "defaultKrwPerUsd": 1450,
+  "models": {
+    "gemini-transcribe-1": {
+      "role": "stt",
+      "unit": "per_1m_tokens",
+      "schedules": [
+        {
+          "effectiveFrom": "2026-01-01",
+          "effectiveThrough": null,
+          "inputPer1mUsd": 1.25,
+          "outputPer1mUsd": 7.5
+        }
+      ]
+    },
+    "gemini-3.8-flash": {
+      "role": "polisher",
+      "unit": "per_1m_tokens",
+      "schedules": [
+        {
+          "effectiveFrom": "2026-01-01",
+          "effectiveThrough": "2026-12-31",
+          "inputPer1mUsd": 0.75,
+          "outputPer1mUsd": 3.75
+        },
+        {
+          "effectiveFrom": "2027-01-01",
+          "effectiveThrough": null,
+          "inputPer1mUsd": 1.5,
+          "outputPer1mUsd": 7.5
+        }
+      ]
+    },
+    "gemini-3.5-flash-lite": {
+      "role": "polisher",
+      "unit": "per_1m_tokens",
+      "schedules": [
+        {
+          "effectiveFrom": "2026-01-01",
+          "effectiveThrough": null,
+          "inputPer1mUsd": 0.3,
+          "outputPer1mUsd": 2.5
+        }
+      ]
+    }
+  }
+}

@@ -1,0 +1,278 @@
+use chrono::Local;
+use serde::Serialize;
+
+use crate::storage::{PolishMode, PolisherModel};
+
+use super::gemini::STT_MODEL_ID;
+use super::pricing::{count_words_and_chars, CostBreakdown, PricingTable};
+use super::traits::{
+    PolishRequest, PolisherProvider, ProviderError, SttProvider, SttRequest, TokenUsage,
+};
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DictationOutput {
+    pub final_text: String,
+    pub raw_text: String,
+    pub mode: PolishMode,
+    pub polisher_model: PolisherModel,
+    pub polisher_fallback: bool,
+    pub warning: Option<String>,
+    pub word_count: u32,
+    pub char_count: u32,
+    pub stt_usage: TokenUsage,
+    pub polish_usage: TokenUsage,
+    pub total_tokens: u64,
+    pub cost: CostBreakdown,
+    pub stt_latency_ms: u64,
+    pub polish_latency_ms: u64,
+    pub total_latency_ms: u64,
+}
+
+pub struct DictationPipeline<S: SttProvider, P: PolisherProvider> {
+    stt: S,
+    polisher: P,
+    pricing: PricingTable,
+}
+
+impl<S: SttProvider, P: PolisherProvider> DictationPipeline<S, P> {
+    pub fn new(stt: S, polisher: P, pricing: PricingTable) -> Self {
+        Self {
+            stt,
+            polisher,
+            pricing,
+        }
+    }
+
+    pub async fn run(
+        &self,
+        stt_request: SttRequest,
+        mode: PolishMode,
+        model: PolisherModel,
+        app_context: Option<String>,
+        custom_vocabulary: Vec<String>,
+    ) -> Result<DictationOutput, ProviderError> {
+        let stt_result = self.stt.transcribe(stt_request).await?;
+        let today = Local::now().date_naive();
+
+        if mode == PolishMode::Raw {
+            let (word_count, char_count) = count_words_and_chars(&stt_result.raw_text);
+            let cost = self.pricing.calculate_breakdown(
+                STT_MODEL_ID,
+                &stt_result.usage,
+                None,
+                today,
+            );
+            return Ok(DictationOutput {
+                final_text: stt_result.raw_text.clone(),
+                raw_text: stt_result.raw_text,
+                mode,
+                polisher_model: model,
+                polisher_fallback: false,
+                warning: None,
+                word_count,
+                char_count,
+                total_tokens: stt_result.usage.total_tokens,
+                stt_usage: stt_result.usage,
+                polish_usage: TokenUsage::default(),
+                cost,
+                stt_latency_ms: stt_result.latency_ms,
+                polish_latency_ms: 0,
+                total_latency_ms: stt_result.latency_ms,
+            });
+        }
+
+        let polish_res = self
+            .polisher
+            .polish(PolishRequest {
+                raw_text: stt_result.raw_text.clone(),
+                mode,
+                model,
+                app_context,
+                custom_vocabulary,
+            })
+            .await;
+
+        let (final_text, polish_usage, polish_latency_ms, polisher_fallback, warning) =
+            match polish_res {
+                Ok(p) => (p.polished_text, p.usage, p.latency_ms, false, None),
+                Err(_) => (
+                    stt_result.raw_text.clone(),
+                    TokenUsage::default(),
+                    0,
+                    true,
+                    Some("교정 실패 — 원문으로 입력됨".to_string()),
+                ),
+            };
+
+        let (word_count, char_count) = count_words_and_chars(&final_text);
+        let polish_cost_input = if polisher_fallback {
+            None
+        } else {
+            Some((model.as_str(), &polish_usage))
+        };
+        let cost = self.pricing.calculate_breakdown(
+            STT_MODEL_ID,
+            &stt_result.usage,
+            polish_cost_input,
+            today,
+        );
+
+        let total_tokens = stt_result
+            .usage
+            .total_tokens
+            .saturating_add(polish_usage.total_tokens);
+
+        Ok(DictationOutput {
+            final_text,
+            raw_text: stt_result.raw_text,
+            mode,
+            polisher_model: model,
+            polisher_fallback,
+            warning,
+            word_count,
+            char_count,
+            stt_usage: stt_result.usage,
+            polish_usage,
+            total_tokens,
+            cost,
+            stt_latency_ms: stt_result.latency_ms,
+            polish_latency_ms,
+            total_latency_ms: stt_result.latency_ms.saturating_add(polish_latency_ms),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use async_trait::async_trait;
+    use zeroize::Zeroizing;
+
+    use super::*;
+    use crate::providers::traits::{PolishResult, SttResult};
+
+    struct StubStt {
+        text: String,
+    }
+
+    #[async_trait]
+    impl SttProvider for StubStt {
+        async fn transcribe(&self, _request: SttRequest) -> Result<SttResult, ProviderError> {
+            Ok(SttResult {
+                raw_text: self.text.clone(),
+                usage: TokenUsage::normalized(500, 30, None),
+                latency_ms: 420,
+            })
+        }
+    }
+
+    struct StubPolisher {
+        fail: bool,
+    }
+
+    #[async_trait]
+    impl PolisherProvider for StubPolisher {
+        async fn polish(&self, request: PolishRequest) -> Result<PolishResult, ProviderError> {
+            if self.fail {
+                return Err(ProviderError::Timeout("timeout".into()));
+            }
+            Ok(PolishResult {
+                polished_text: format!("교정됨: {}", request.raw_text),
+                usage: TokenUsage::normalized(100, 20, None),
+                latency_ms: 180,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn raw_mode_skips_polisher() {
+        let pipeline = DictationPipeline::new(
+            StubStt {
+                text: "원문 그대로 테스트".into(),
+            },
+            StubPolisher { fail: true },
+            PricingTable::load_embedded(),
+        );
+        let out = pipeline
+            .run(
+                SttRequest {
+                    audio_wav: Zeroizing::new(vec![0u8; 4]),
+                    mime_type: "audio/wav".into(),
+                    custom_vocabulary: vec![],
+                },
+                PolishMode::Raw,
+                PolisherModel::Gemini38Flash,
+                None,
+                vec![],
+            )
+            .await
+            .expect("raw run");
+
+        assert_eq!(out.final_text, "원문 그대로 테스트");
+        assert!(!out.polisher_fallback);
+        assert!(out.warning.is_none());
+        assert_eq!(out.polish_usage.total_tokens, 0);
+        assert_eq!(out.word_count, 3);
+    }
+
+    #[tokio::test]
+    async fn polisher_failure_falls_back_to_raw_text_with_warning() {
+        let pipeline = DictationPipeline::new(
+            StubStt {
+                text: "폴백 원문 텍스트".into(),
+            },
+            StubPolisher { fail: true },
+            PricingTable::load_embedded(),
+        );
+        let out = pipeline
+            .run(
+                SttRequest {
+                    audio_wav: Zeroizing::new(vec![0u8; 4]),
+                    mime_type: "audio/wav".into(),
+                    custom_vocabulary: vec![],
+                },
+                PolishMode::Light,
+                PolisherModel::Gemini38Flash,
+                None,
+                vec![],
+            )
+            .await
+            .expect("fallback run");
+
+        assert_eq!(out.final_text, "폴백 원문 텍스트");
+        assert!(out.polisher_fallback);
+        assert_eq!(out.warning.as_deref(), Some("교정 실패 — 원문으로 입력됨"));
+    }
+
+    #[tokio::test]
+    async fn two_stage_success_aggregates_tokens_and_cost() {
+        let pipeline = DictationPipeline::new(
+            StubStt {
+                text: "목요일 아니 금요일".into(),
+            },
+            StubPolisher { fail: false },
+            PricingTable::load_embedded(),
+        );
+        let out = pipeline
+            .run(
+                SttRequest {
+                    audio_wav: Zeroizing::new(vec![0u8; 4]),
+                    mime_type: "audio/wav".into(),
+                    custom_vocabulary: vec![],
+                },
+                PolishMode::Light,
+                PolisherModel::Gemini38Flash,
+                None,
+                vec![],
+            )
+            .await
+            .expect("two stage");
+
+        assert_eq!(out.final_text, "교정됨: 목요일 아니 금요일");
+        assert!(!out.polisher_fallback);
+        assert_eq!(out.total_tokens, 650);
+        assert!(out.cost.total_usd > 0.0);
+        assert!(out.cost.total_krw > 0.0);
+        assert_eq!(out.total_latency_ms, 600);
+    }
+}

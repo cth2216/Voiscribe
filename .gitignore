@@ -21,6 +21,7 @@ signing.properties
 *.pcm
 *.webm
 dictionary*.json
+!shared/schema/dictionary.v1.schema.json
 history*.json
 usage*.json
 *.db

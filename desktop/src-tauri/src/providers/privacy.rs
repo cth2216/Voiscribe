@@ -1,0 +1,110 @@
+/// Redacts API keys and sensitive tokens from strings before logging or returning errors.
+pub fn redact_secrets(input: &str, known_secret: Option<&str>) -> String {
+    let mut out = input.to_string();
+    if let Some(secret) = known_secret {
+        let trimmed = secret.trim();
+        if !trimmed.is_empty() {
+            out = out.replace(trimmed, "[REDACTED_KEY]");
+        }
+    }
+
+    // Mask Google API key patterns (AIza...)
+    out = redact_prefix_token(&out, "AIza", "[REDACTED_KEY]");
+    // Mask query parameter patterns (?key=... or &key=...)
+    out = redact_query_param(&out, "?key=");
+    out = redact_query_param(&out, "&key=");
+    out
+}
+
+fn redact_prefix_token(input: &str, prefix: &str, replacement: &str) -> String {
+    let mut result = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(pos) = rest.find(prefix) {
+        result.push_str(&rest[..pos]);
+        let after = &rest[pos..];
+        let token_len = after
+            .bytes()
+            .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'-')
+            .count();
+        if token_len >= 12 {
+            result.push_str(replacement);
+            rest = &after[token_len..];
+        } else {
+            result.push_str(prefix);
+            rest = &after[prefix.len()..];
+        }
+    }
+    result.push_str(rest);
+    result
+}
+
+fn redact_query_param(input: &str, key_eq: &str) -> String {
+    let mut result = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(pos) = rest.find(key_eq) {
+        let end_key = pos + key_eq.len();
+        result.push_str(&rest[..end_key]);
+        let after = &rest[end_key..];
+        let val_len = after
+            .bytes()
+            .take_while(|b| !b.is_ascii_whitespace() && *b != b'&' && *b != b'"' && *b != b'\'')
+            .count();
+        result.push_str("[REDACTED]");
+        rest = &after[val_len..];
+    }
+    result.push_str(rest);
+    result
+}
+
+pub fn friendly_http_error(status: u16) -> String {
+    match status {
+        401 | 403 => {
+            "API 키가 올바르지 않거나 권한이 없습니다. 설정에서 Gemini API 키를 확인해 주세요."
+                .to_string()
+        }
+        429 => {
+            "요청 한도를 초과했습니다. 잠시 후 다시 시도하거나 Google AI Studio 할당량을 확인해 주세요."
+                .to_string()
+        }
+        500..=599 => {
+            "Gemini 서버가 일시적으로 불안정합니다. 잠시 후 다시 시도해 주세요.".to_string()
+        }
+        _ => format!("요청 처리 중 오류가 발생했습니다 (HTTP {status})."),
+    }
+}
+
+pub fn friendly_network_error(is_timeout: bool) -> String {
+    if is_timeout {
+        "응답 시간이 초과되었습니다. 네트워크 상태를 확인하고 다시 시도해 주세요.".to_string()
+    } else {
+        "네트워크에 연결할 수 없습니다. 인터넷 연결을 확인해 주세요.".to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn redacts_known_and_pattern_api_keys() {
+        let fake_key = "AIzaSyFakeTestKey1234567890abcd";
+        let raw = format!(
+            "HTTP error for x-goog-api-key={fake_key} url=https://example.com?key=secret999&foo=1"
+        );
+        let cleaned = redact_secrets(&raw, Some(fake_key));
+        assert!(!cleaned.contains(fake_key));
+        assert!(!cleaned.contains("secret999"));
+        assert!(cleaned.contains("[REDACTED_KEY]"));
+        assert!(cleaned.contains("key=[REDACTED]&foo=1"));
+    }
+
+    #[test]
+    fn friendly_messages_are_korean_and_clear() {
+        assert!(friendly_http_error(401).contains("API 키"));
+        assert!(friendly_http_error(403).contains("API 키"));
+        assert!(friendly_http_error(429).contains("한도"));
+        assert!(friendly_http_error(503).contains("불안정"));
+        assert!(friendly_network_error(true).contains("시간"));
+        assert!(friendly_network_error(false).contains("네트워크"));
+    }
+}
