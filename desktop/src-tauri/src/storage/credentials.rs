@@ -6,6 +6,7 @@ use super::StorageError;
 
 pub const CREDENTIAL_SERVICE: &str = "com.cth2216.voiscribe";
 const CREDENTIAL_TARGET: &str = "com.cth2216.voiscribe/gemini_api_key";
+pub const SYNC_TOKEN_CREDENTIAL_TARGET: &str = "com.cth2216.voiscribe/sync_bearer_token";
 
 pub trait SecretStore: Send + Sync {
     fn save_api_key(&self, api_key: &str) -> Result<(), StorageError>;
@@ -77,6 +78,16 @@ impl WindowsCredentialStore {
         Self {
             target_name: CREDENTIAL_TARGET.to_string(),
         }
+    }
+
+    pub fn for_sync_token() -> Self {
+        Self {
+            target_name: SYNC_TOKEN_CREDENTIAL_TARGET.to_string(),
+        }
+    }
+
+    pub fn target_name(&self) -> &str {
+        &self.target_name
     }
 }
 

@@ -11,6 +11,7 @@ const ALLOWED_STANDALONE_KEYS = new Set([
   "ScrollLock",
   "PrintScreen",
   "Insert",
+  "RightAlt",
 ]);
 
 function isFunctionKey(key: string): boolean {
@@ -23,12 +24,8 @@ type FormatResult =
   | { kind: "combo"; value: string };
 
 function formatKeyFromEvent(e: KeyboardEvent<HTMLButtonElement>): FormatResult {
-  if (e.code === "AltRight") {
-    return {
-      kind: "error",
-      message:
-        "단독 Right Alt는 Phase 2 저수준 훅에서 지원됩니다. 조합 단축키 또는 F1~F12를 선택해 주세요.",
-    };
+  if (e.code === "AltRight" || e.key === "HangulMode") {
+    return { kind: "combo", value: "RightAlt" };
   }
 
   if (
@@ -69,7 +66,7 @@ function formatKeyFromEvent(e: KeyboardEvent<HTMLButtonElement>): FormatResult {
     return {
       kind: "error",
       message:
-        "일반 키는 단독으로 등록할 수 없습니다. Ctrl/Shift/Alt 조합 또는 F1~F12·특수키를 눌러주세요.",
+        "일반 키는 단독으로 등록할 수 없습니다. Ctrl/Shift/Alt 조합 또는 F1~F12·RightAlt·특수키를 눌러주세요.",
     };
   }
 
@@ -133,7 +130,9 @@ export function HotkeyRecorder({
           onKeyDown={handleKeyDown}
           onBlur={() => setCapturing(false)}
         >
-          {capturing ? "원하는 키 조합을 눌러주세요... (Esc 취소)" : value}
+          {capturing
+            ? "원하는 키 조합(또는 F1~F12 / RightAlt)을 눌러주세요... (Esc 취소)"
+            : value}
         </button>
         <button
           type="button"
@@ -147,7 +146,7 @@ export function HotkeyRecorder({
         </button>
       </div>
       <p className="hint-text">
-        한 번 누르면 녹음 시작, 다시 누르면 종료·입력됩니다. 녹음 중{" "}
+        조합 키, 단독 <kbd>F1~F12</kbd>, 한국어 106키 <kbd>RightAlt</kbd>를 지원합니다. 녹음 중{" "}
         <kbd>Esc</kbd>를 누르면 API 호출 없이 취소됩니다.
       </p>
       {validationError && <div className="toast error">{validationError}</div>}

@@ -1,0 +1,730 @@
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::{Arc, Mutex};
+
+use axum::extract::{ConnectInfo, DefaultBodyLimit, State};
+use axum::http::{header, HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use chrono::Utc;
+use qrcode::render::svg;
+use qrcode::QrCode;
+use serde::{Deserialize, Serialize};
+use subtle::ConstantTimeEq;
+use tokio::net::TcpListener;
+use tokio::sync::oneshot;
+use zeroize::Zeroizing;
+
+use crate::storage::{
+    AppConfig, DictionaryEntry, DictionaryStore, HistoryItem, SecretStore, UsageEvent,
+    UsageHistoryStore,
+};
+
+pub const SYNC_SCHEMA_VERSION: u32 = 1;
+pub const MAX_SYNC_BODY_BYTES: usize = 5 * 1024 * 1024; // 5 MiB
+pub const PAIRING_CLIPBOARD_CLEAR_SECS: u64 = 60;
+
+/// Checks whether a peer IP belongs to loopback (`127.0.0.1`, `::1`),
+/// Tailscale IPv4 CGNAT (`100.64.0.0/10`), or Tailscale IPv6 (`fd7a:115c:a1e0::/48`).
+pub fn is_allowed_sync_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_allowed_ipv4(v4),
+        IpAddr::V6(v6) => {
+            if let Some(mapped_v4) = v6.to_ipv4_mapped() {
+                return is_allowed_ipv4(mapped_v4);
+            }
+            is_allowed_ipv6(v6)
+        }
+    }
+}
+
+fn is_allowed_ipv4(v4: Ipv4Addr) -> bool {
+    if v4.is_loopback() {
+        return true;
+    }
+    let octets = v4.octets();
+    // 100.64.0.0/10 -> first octet 100, top 2 bits of second octet == 01 (64..=127)
+    octets[0] == 100 && (octets[1] & 0b1100_0000) == 64
+}
+
+fn is_allowed_ipv6(v6: Ipv6Addr) -> bool {
+    if v6.is_loopback() {
+        return true;
+    }
+    let segs = v6.segments();
+    // fd7a:115c:a1e0::/48
+    segs[0] == 0xfd7a && segs[1] == 0x115c && segs[2] == 0xa1e0
+}
+
+/// Generates a cryptographically secure 256-bit (64 hex chars) Bearer token.
+pub fn generate_sync_token() -> Result<Zeroizing<String>, String> {
+    let mut bytes = Zeroizing::new([0u8; 32]);
+    getrandom::getrandom(bytes.as_mut())
+        .map_err(|e| format!("보안 동기화 토큰 생성 실패: {e}"))?;
+    let mut hex = String::with_capacity(64);
+    for b in bytes.iter() {
+        hex.push_str(&format!("{b:02x}"));
+    }
+    Ok(Zeroizing::new(hex))
+}
+
+/// Constant-time Bearer token verification using `subtle::ConstantTimeEq`.
+pub fn verify_bearer_token(auth_header: Option<&str>, expected_token: &str) -> bool {
+    let Some(header_val) = auth_header else {
+        return false;
+    };
+    let Some(provided) = header_val.strip_prefix("Bearer ") else {
+        return false;
+    };
+    let provided = provided.trim();
+    if provided.is_empty() || expected_token.is_empty() {
+        return false;
+    }
+    bool::from(provided.as_bytes().ct_eq(expected_token.as_bytes()))
+}
+
+pub fn ensure_sync_token(store: &dyn SecretStore) -> Result<Zeroizing<String>, String> {
+    if let Some(existing) = store.get_api_key().map_err(|e| e.to_string())? {
+        if !existing.trim().is_empty() {
+            return Ok(existing);
+        }
+    }
+    let fresh = generate_sync_token()?;
+    store
+        .save_api_key(fresh.as_str())
+        .map_err(|e| e.to_string())?;
+    Ok(fresh)
+}
+
+pub fn regenerate_sync_token(store: &dyn SecretStore) -> Result<Zeroizing<String>, String> {
+    let fresh = generate_sync_token()?;
+    store
+        .save_api_key(fresh.as_str())
+        .map_err(|e| e.to_string())?;
+    Ok(fresh)
+}
+
+pub fn build_pairing_uri(host: &str, port: u16, token: &str, device_id: &str) -> String {
+    format!(
+        "voiscribe://pair?host={}&port={port}&token={}&deviceId={}",
+        host.trim(),
+        token.trim(),
+        device_id.trim()
+    )
+}
+
+pub fn render_pairing_qr_svg(uri: &str) -> Result<String, String> {
+    let code = QrCode::new(uri.as_bytes()).map_err(|e| format!("QR 코드 생성 실패: {e}"))?;
+    let svg_str = code
+        .render::<svg::Color<'_>>()
+        .min_dimensions(220, 220)
+        .dark_color(svg::Color("#0f1219"))
+        .light_color(svg::Color("#ffffff"))
+        .build();
+    Ok(svg_str)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TailscaleStatus {
+    pub connected: bool,
+    pub tailscale_ip: Option<String>,
+    pub host_name: Option<String>,
+    pub dns_name: Option<String>,
+    pub detail: String,
+}
+
+pub fn detect_tailscale_status() -> TailscaleStatus {
+    let mut cmd = std::process::Command::new("tailscale");
+    cmd.args(["status", "--json"]);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    let output = match cmd.output() {
+        Ok(out) => out,
+        Err(_) => {
+            return TailscaleStatus {
+                connected: false,
+                tailscale_ip: None,
+                host_name: None,
+                dns_name: None,
+                detail: "Tailscale CLI를 찾을 수 없습니다. Tailscale 설치 및 로그인 상태를 확인하세요."
+                    .to_string(),
+            };
+        }
+    };
+
+    if !output.status.success() {
+        return TailscaleStatus {
+            connected: false,
+            tailscale_ip: None,
+            host_name: None,
+            dns_name: None,
+            detail: "Tailscale이 연결되어 있지 않습니다.".to_string(),
+        };
+    }
+
+    let Ok(val) = serde_json::from_slice::<serde_json::Value>(&output.stdout) else {
+        return TailscaleStatus {
+            connected: false,
+            tailscale_ip: None,
+            host_name: None,
+            dns_name: None,
+            detail: "Tailscale 상태 응답을 해석할 수 없습니다.".to_string(),
+        };
+    };
+
+    let backend_state = val
+        .get("BackendState")
+        .and_then(|v| v.as_str())
+        .unwrap_or("Unknown");
+    let self_node = val.get("Self");
+    let tailscale_ip = self_node
+        .and_then(|s| s.get("TailscaleIPs"))
+        .and_then(|arr| arr.as_array())
+        .and_then(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str())
+                .find(|ip| ip.parse::<Ipv4Addr>().is_ok())
+                .or_else(|| arr.first().and_then(|v| v.as_str()))
+        })
+        .map(str::to_string);
+    let host_name = self_node
+        .and_then(|s| s.get("HostName"))
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    let dns_name = self_node
+        .and_then(|s| s.get("DNSName"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim_end_matches('.').to_string());
+
+    let connected = backend_state.eq_ignore_ascii_case("Running") && tailscale_ip.is_some();
+    let detail = if connected {
+        format!(
+            "Tailscale 연결됨 ({})",
+            tailscale_ip.as_deref().unwrap_or("IP 확인 불가")
+        )
+    } else {
+        format!("Tailscale 상태: {backend_state}")
+    };
+
+    TailscaleStatus {
+        connected,
+        tailscale_ip,
+        host_name,
+        dns_name,
+        detail,
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SyncPayload {
+    pub schema_version: u32,
+    pub device_id: String,
+    pub sent_at: String,
+    #[serde(default)]
+    pub dictionary: Vec<DictionaryEntry>,
+    #[serde(default)]
+    pub usage_events: Vec<UsageEvent>,
+    #[serde(default)]
+    pub history_items: Vec<HistoryItem>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncHealthResponse {
+    pub status: String,
+    pub schema_version: u32,
+    pub device_id: String,
+    pub sync_history_enabled: bool,
+    pub timestamp: String,
+}
+
+#[derive(Clone)]
+pub struct SyncServiceState {
+    pub dictionary: DictionaryStore,
+    pub usage_history: UsageHistoryStore,
+    pub sync_token_store: Arc<dyn SecretStore>,
+    pub config: Arc<Mutex<AppConfig>>,
+    pub merge_lock: Arc<Mutex<()>>,
+    pub on_sync_applied: Option<Arc<dyn Fn() + Send + Sync>>,
+}
+
+fn authorize_request(
+    peer: SocketAddr,
+    headers: &HeaderMap,
+    token_store: &dyn SecretStore,
+) -> Result<(), Response> {
+    if !is_allowed_sync_ip(peer.ip()) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "Forbidden: only Tailscale or loopback addresses are allowed",
+        )
+            .into_response());
+    }
+
+    let expected = match token_store.get_api_key() {
+        Ok(Some(t)) => t,
+        _ => {
+            return Err((
+                StatusCode::UNAUTHORIZED,
+                "Unauthorized: sync token not configured",
+            )
+                .into_response());
+        }
+    };
+
+    let auth_header = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok());
+
+    if !verify_bearer_token(auth_header, expected.as_str()) {
+        return Err((StatusCode::UNAUTHORIZED, "Unauthorized: invalid bearer token").into_response());
+    }
+
+    Ok(())
+}
+
+async fn handle_health(
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    State(state): State<SyncServiceState>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(resp) = authorize_request(peer, &headers, state.sync_token_store.as_ref()) {
+        return resp;
+    }
+
+    let (device_id, sync_history_enabled) = state
+        .config
+        .lock()
+        .map(|cfg| (cfg.device_id.clone(), cfg.sync_history))
+        .unwrap_or_else(|_| (String::new(), true));
+
+    Json(SyncHealthResponse {
+        status: "ok".to_string(),
+        schema_version: SYNC_SCHEMA_VERSION,
+        device_id,
+        sync_history_enabled,
+        timestamp: Utc::now().to_rfc3339(),
+    })
+    .into_response()
+}
+
+async fn handle_sync(
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    State(state): State<SyncServiceState>,
+    headers: HeaderMap,
+    Json(incoming): Json<SyncPayload>,
+) -> Response {
+    if let Err(resp) = authorize_request(peer, &headers, state.sync_token_store.as_ref()) {
+        return resp;
+    }
+
+    if incoming.schema_version != SYNC_SCHEMA_VERSION {
+        return (
+            StatusCode::BAD_REQUEST,
+            format!("Unsupported sync schemaVersion: {}", incoming.schema_version),
+        )
+            .into_response();
+    }
+
+    let (device_id, sync_history_enabled) = state
+        .config
+        .lock()
+        .map(|cfg| (cfg.device_id.clone(), cfg.sync_history))
+        .unwrap_or_else(|_| (String::new(), true));
+
+    let response_payload = {
+        let Ok(_guard) = state.merge_lock.lock() else {
+            return (StatusCode::INTERNAL_SERVER_ERROR, "Sync lock poisoned").into_response();
+        };
+
+        if let Err(err) = state.dictionary.merge_entries(&incoming.dictionary) {
+            return (StatusCode::BAD_REQUEST, format!("Dictionary merge error: {err}"))
+                .into_response();
+        }
+        if let Err(err) = state
+            .usage_history
+            .merge_usage_events(&incoming.usage_events)
+        {
+            return (StatusCode::INTERNAL_SERVER_ERROR, format!("Usage merge error: {err}"))
+                .into_response();
+        }
+        if sync_history_enabled {
+            if let Err(err) = state
+                .usage_history
+                .merge_history_items(&incoming.history_items)
+            {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("History merge error: {err}"),
+                )
+                    .into_response();
+            }
+        }
+
+        let merged_dictionary = match state.dictionary.list_all_with_tombstones() {
+            Ok(d) => d,
+            Err(e) => {
+                return (StatusCode::INTERNAL_SERVER_ERROR, format!("Dictionary read error: {e}"))
+                    .into_response();
+            }
+        };
+        let merged_usage = match state.usage_history.list_usage_events() {
+            Ok(u) => u,
+            Err(e) => {
+                return (StatusCode::INTERNAL_SERVER_ERROR, format!("Usage read error: {e}"))
+                    .into_response();
+            }
+        };
+        let merged_history = if sync_history_enabled {
+            match state.usage_history.list_history_items() {
+                Ok(h) => h,
+                Err(e) => {
+                    return (StatusCode::INTERNAL_SERVER_ERROR, format!("History read error: {e}"))
+                        .into_response();
+                }
+            }
+        } else {
+            Vec::new()
+        };
+
+        SyncPayload {
+            schema_version: SYNC_SCHEMA_VERSION,
+            device_id,
+            sent_at: Utc::now().to_rfc3339(),
+            dictionary: merged_dictionary,
+            usage_events: merged_usage,
+            history_items: merged_history,
+        }
+    };
+
+    if let Some(cb) = &state.on_sync_applied {
+        cb();
+    }
+
+    let serialized = match serde_json::to_vec(&response_payload) {
+        Ok(b) => b,
+        Err(_) => {
+            return (StatusCode::INTERNAL_SERVER_ERROR, "Failed to serialize sync payload")
+                .into_response();
+        }
+    };
+
+    if serialized.len() > MAX_SYNC_BODY_BYTES {
+        return (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "Sync response exceeded 5 MiB limit",
+        )
+            .into_response();
+    }
+
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "application/json")],
+        serialized,
+    )
+        .into_response()
+}
+
+pub fn build_sync_router(state: SyncServiceState) -> Router {
+    Router::new()
+        .route("/api/v1/health", get(handle_health))
+        .route("/api/v1/sync", post(handle_sync))
+        .layer(DefaultBodyLimit::max(MAX_SYNC_BODY_BYTES))
+        .with_state(state)
+}
+
+#[derive(Default)]
+pub struct SyncServerManager {
+    shutdown_tx: Mutex<Option<oneshot::Sender<()>>>,
+    bound_port: Mutex<Option<u16>>,
+    last_error: Mutex<Option<String>>,
+}
+
+impl SyncServerManager {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn running_port(&self) -> Option<u16> {
+        self.bound_port.lock().ok().and_then(|g| *g)
+    }
+
+    pub fn last_error(&self) -> Option<String> {
+        self.last_error.lock().ok().and_then(|g| g.clone())
+    }
+
+    pub fn stop(&self) {
+        if let Ok(mut guard) = self.shutdown_tx.lock() {
+            if let Some(tx) = guard.take() {
+                let _ = tx.send(());
+            }
+        }
+        if let Ok(mut guard) = self.bound_port.lock() {
+            *guard = None;
+        }
+    }
+
+    pub async fn start_or_restart(
+        &self,
+        port: u16,
+        state: SyncServiceState,
+    ) -> Result<u16, String> {
+        self.stop();
+
+        let addr = SocketAddr::from(([0, 0, 0, 0], port));
+        let listener = match TcpListener::bind(addr).await {
+            Ok(l) => l,
+            Err(err) => {
+                let msg = format!("동기화 서버 포트({port}) 바인딩 실패: {err}");
+                if let Ok(mut g) = self.last_error.lock() {
+                    *g = Some(msg.clone());
+                }
+                return Err(msg);
+            }
+        };
+
+        let actual_port = listener.local_addr().map(|a| a.port()).unwrap_or(port);
+        let (tx, rx) = oneshot::channel::<()>();
+
+        if let Ok(mut g) = self.shutdown_tx.lock() {
+            *g = Some(tx);
+        }
+        if let Ok(mut g) = self.bound_port.lock() {
+            *g = Some(actual_port);
+        }
+        if let Ok(mut g) = self.last_error.lock() {
+            *g = None;
+        }
+
+        let router = build_sync_router(state);
+        tokio::spawn(async move {
+            let server = axum::serve(
+                listener,
+                router.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .with_graceful_shutdown(async move {
+                let _ = rx.await;
+            });
+            if let Err(err) = server.await {
+                tracing::warn!("sync server stopped with error: {err}");
+            }
+        });
+
+        Ok(actual_port)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::storage::{DictionaryUpsertInput, MemorySecretStore};
+    use tempfile::tempdir;
+
+    #[test]
+    fn tailscale_ip_filter_allows_only_cgnat_ula_and_loopback() {
+        // Allowed
+        assert!(is_allowed_sync_ip("127.0.0.1".parse().unwrap()));
+        assert!(is_allowed_sync_ip("::1".parse().unwrap()));
+        assert!(is_allowed_sync_ip("100.64.0.1".parse().unwrap()));
+        assert!(is_allowed_sync_ip("100.100.42.7".parse().unwrap()));
+        assert!(is_allowed_sync_ip("100.127.255.254".parse().unwrap()));
+        assert!(is_allowed_sync_ip("::ffff:100.80.1.2".parse().unwrap()));
+        assert!(is_allowed_sync_ip("fd7a:115c:a1e0::1".parse().unwrap()));
+
+        // Blocked
+        assert!(!is_allowed_sync_ip("100.63.255.255".parse().unwrap()));
+        assert!(!is_allowed_sync_ip("100.128.0.1".parse().unwrap()));
+        assert!(!is_allowed_sync_ip("192.168.1.10".parse().unwrap()));
+        assert!(!is_allowed_sync_ip("10.0.0.5".parse().unwrap()));
+        assert!(!is_allowed_sync_ip("8.8.8.8".parse().unwrap()));
+        assert!(!is_allowed_sync_ip("fd7a:115c:a1e1::1".parse().unwrap()));
+    }
+
+    #[test]
+    fn constant_time_bearer_token_verification() {
+        let token = generate_sync_token().expect("generate token");
+        assert_eq!(token.len(), 64);
+
+        let header = format!("Bearer {}", token.as_str());
+        assert!(verify_bearer_token(Some(&header), token.as_str()));
+        assert!(!verify_bearer_token(None, token.as_str()));
+        assert!(!verify_bearer_token(Some("Basic abc"), token.as_str()));
+        assert!(!verify_bearer_token(Some("Bearer wrong"), token.as_str()));
+
+        let mut flipped = token.as_str().to_string();
+        let last = flipped.pop().unwrap();
+        flipped.push(if last == 'a' { 'b' } else { 'a' });
+        assert!(!verify_bearer_token(
+            Some(&format!("Bearer {flipped}")),
+            token.as_str()
+        ));
+    }
+
+    #[tokio::test]
+    async fn sync_endpoint_enforces_auth_merges_idempotently_and_excludes_api_key() {
+        let dir = tempdir().expect("tempdir");
+        let dict_store = DictionaryStore::new(dir.path().join("dictionary.json"));
+        let usage_store = UsageHistoryStore::new(dir.path().to_path_buf());
+        let token_store = Arc::new(MemorySecretStore::new());
+        let token = ensure_sync_token(token_store.as_ref()).expect("sync token");
+
+        dict_store
+            .upsert_entry(DictionaryUpsertInput {
+                id: Some("win-1".into()),
+                term: "voiscribe".into(),
+                aliases: vec!["보이스크라이브".into()],
+                category: Some("app".into()),
+                note: None,
+            })
+            .unwrap();
+
+        let cfg = Arc::new(Mutex::new(AppConfig {
+            device_id: "win-device".into(),
+            sync_history: true,
+            ..Default::default()
+        }));
+
+        let state = SyncServiceState {
+            dictionary: dict_store.clone(),
+            usage_history: usage_store.clone(),
+            sync_token_store: token_store,
+            config: cfg,
+            merge_lock: Arc::new(Mutex::new(())),
+            on_sync_applied: None,
+        };
+
+        let server = SyncServerManager::new();
+        let port = server.start_or_restart(0, state).await.expect("bind port 0");
+        let base_url = format!("http://127.0.0.1:{port}");
+        let client = reqwest::Client::new();
+
+        // 1. Unauthenticated health & sync must return 401
+        let unauth_health = client
+            .get(format!("{base_url}/api/v1/health"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unauth_health.status().as_u16(), 401);
+
+        let auth_header = format!("Bearer {}", token.as_str());
+        let ok_health = client
+            .get(format!("{base_url}/api/v1/health"))
+            .header("Authorization", &auth_header)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok_health.status().as_u16(), 200);
+
+        // 2. Bi-directional sync merges Android entries + usage + history without duplicates
+        let android_payload = SyncPayload {
+            schema_version: 1,
+            device_id: "android-s24".into(),
+            sent_at: Utc::now().to_rfc3339(),
+            dictionary: vec![DictionaryEntry {
+                id: "and-1".into(),
+                term: "Tailscale".into(),
+                aliases: vec!["테일스케일".into()],
+                category: Some("app".into()),
+                note: None,
+                updated_at: "2026-12-17T03:00:00Z".into(),
+                deleted_at: None,
+            }],
+            usage_events: vec![UsageEvent {
+                event_id: "ev-and-1".into(),
+                device_id: "android-s24".into(),
+                created_at: "2026-12-17T03:00:00Z".into(),
+                month_key: "2026-12".into(),
+                platform: "android".into(),
+                target_app: Some("com.kakao.talk".into()),
+                mode: "light".into(),
+                model: "gemini-3.8-flash".into(),
+                word_count: 15,
+                char_count: 45,
+                audio_duration_sec: 4.0,
+                stt_latency_ms: 350,
+                polish_latency_ms: 150,
+                stt_input_tokens: 600,
+                stt_output_tokens: 40,
+                polish_input_tokens: 120,
+                polish_output_tokens: 35,
+                estimated_cost_usd: 0.004,
+                status: "ok".into(),
+            }],
+            history_items: vec![HistoryItem {
+                event_id: "ev-and-1".into(),
+                device_id: "android-s24".into(),
+                created_at: "2026-12-17T03:00:00Z".into(),
+                platform: "android".into(),
+                target_app: Some("com.kakao.talk".into()),
+                mode: "light".into(),
+                model: "gemini-3.8-flash".into(),
+                raw_text: "어 테일스케일 테스트".into(),
+                polished_text: "Tailscale 테스트".into(),
+                word_count: 2,
+                char_count: 13,
+                stt_input_tokens: 600,
+                stt_output_tokens: 40,
+                polish_input_tokens: 120,
+                polish_output_tokens: 35,
+                estimated_cost_usd: 0.004,
+                estimated_cost_krw: 5.8,
+                total_latency_ms: 500,
+                status: "ok".into(),
+            }],
+        };
+
+        let resp1 = client
+            .post(format!("{base_url}/api/v1/sync"))
+            .header("Authorization", &auth_header)
+            .json(&android_payload)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp1.status().as_u16(), 200);
+        let raw_body = resp1.text().await.unwrap();
+        assert!(!raw_body.contains("apiKey"));
+        assert!(!raw_body.contains("gemini_api_key"));
+        let merged1: SyncPayload = serde_json::from_str(&raw_body).unwrap();
+        assert_eq!(merged1.dictionary.len(), 2);
+        assert_eq!(merged1.usage_events.len(), 1);
+        assert_eq!(merged1.history_items.len(), 1);
+
+        // 3. Re-sending exact same payload is idempotent (no duplicates)
+        let resp2 = client
+            .post(format!("{base_url}/api/v1/sync"))
+            .header("Authorization", &auth_header)
+            .json(&android_payload)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp2.status().as_u16(), 200);
+        let merged2: SyncPayload = resp2.json().await.unwrap();
+        assert_eq!(merged2.dictionary.len(), 2);
+        assert_eq!(merged2.usage_events.len(), 1);
+        assert_eq!(merged2.history_items.len(), 1);
+
+        server.stop();
+    }
+
+    #[test]
+    fn authorize_request_returns_403_for_non_tailscale_ip() {
+        let token_store = MemorySecretStore::new();
+        let token = ensure_sync_token(&token_store).unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::AUTHORIZATION,
+            format!("Bearer {}", token.as_str()).parse().unwrap(),
+        );
+        let public_peer: SocketAddr = "8.8.8.8:44321".parse().unwrap();
+        let err_resp = authorize_request(public_peer, &headers, &token_store)
+            .expect_err("non-tailscale IP must be rejected");
+        assert_eq!(err_resp.status(), StatusCode::FORBIDDEN);
+    }
+}

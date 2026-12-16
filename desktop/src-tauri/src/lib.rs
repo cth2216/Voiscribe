@@ -1,23 +1,33 @@
 pub mod audio;
+pub mod budget;
 pub mod hotkey;
 pub mod injector;
 pub mod overlay;
 pub mod providers;
 pub mod storage;
+pub mod sync;
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+use chrono::Local;
 use serde::Serialize;
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
+use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow, WindowEvent};
+use uuid::Uuid;
 
 use crate::audio::{
     encode_wav_16khz_mono, trim_silence_vad, AudioRecorder, MicStatus, VadConfig, VadResult,
 };
+use crate::budget::{
+    aggregate_usage_dashboard, check_budget_before_api_call, BudgetLevel, UsageDashboardStats,
+};
 use crate::hotkey::{check_korean_hotkey_warning, HotkeyManager};
-use crate::injector::{capture_foreground_target, inject_text, ForegroundTarget, InjectionOutcome};
+use crate::injector::{
+    capture_foreground_target, copy_secret_with_auto_clear, inject_text_with_override,
+    ForegroundTarget, InjectionOutcome,
+};
 use crate::overlay::{OverlayController, OverlayPhase, OverlayStatePayload};
 use crate::providers::{
     delete_remote_file_with_retry, redact_secrets, DictationOutput, DictationPipeline,
@@ -25,11 +35,19 @@ use crate::providers::{
     DEFAULT_GEMINI_BASE_URL, SHUTDOWN_DRAIN_TIMEOUT_SECS,
 };
 use crate::storage::{
-    mask_api_key, AppConfig, ConfigStore, SecretStore, WindowsCredentialStore,
+    current_date_prefix, current_month_key, mask_api_key, AppConfig, ConfigStore, DictionaryEntry,
+    DictionaryImportMode, DictionaryMergeReport, DictionaryStore, DictionaryUpsertInput,
+    HistoryItem, SecretStore, UsageEvent, UsageHistoryStore, WindowsCredentialStore,
+};
+use crate::sync::{
+    build_pairing_uri, detect_tailscale_status, ensure_sync_token, regenerate_sync_token,
+    render_pairing_qr_svg, SyncServerManager, SyncServiceState, TailscaleStatus,
+    PAIRING_CLIPBOARD_CLEAR_SECS,
 };
 
 pub const RESULT_EVENT_NAME: &str = "voiscribe://dictation-result";
 pub const STATE_EVENT_NAME: &str = "voiscribe://recording-state";
+pub const DATA_UPDATED_EVENT_NAME: &str = "voiscribe://data-updated";
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -49,6 +67,7 @@ pub struct AppSnapshot {
     pub is_recording: bool,
     pub hotkey_warning: Option<String>,
     pub last_result: Option<LastDictationSummary>,
+    pub dashboard: UsageDashboardStats,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -58,10 +77,26 @@ pub struct ConfigUpdateResponse {
     pub hotkey_warning: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncStatusInfo {
+    pub server_running: bool,
+    pub port: u16,
+    pub last_error: Option<String>,
+    pub token_masked: Option<String>,
+    pub tailscale: TailscaleStatus,
+    pub device_id: String,
+}
+
 pub struct AppState {
     pub config_store: ConfigStore,
-    pub config: Mutex<AppConfig>,
+    pub config: Arc<Mutex<AppConfig>>,
     pub secret_store: Arc<dyn SecretStore>,
+    pub sync_token_store: Arc<dyn SecretStore>,
+    pub dictionary_store: DictionaryStore,
+    pub usage_history_store: UsageHistoryStore,
+    pub sync_server: Arc<SyncServerManager>,
+    pub sync_merge_lock: Arc<Mutex<()>>,
     pub recorder: Arc<AudioRecorder>,
     pub hotkeys: Arc<HotkeyManager>,
     pub overlay: Arc<OverlayController>,
@@ -81,12 +116,31 @@ impl AppState {
             ConfigStore::new(std::env::temp_dir().join("voiscribe").join("config.json"))
         });
         let config = config_store.load().unwrap_or_default();
+        let dictionary_store = DictionaryStore::default_location().unwrap_or_else(|_| {
+            DictionaryStore::new(
+                std::env::temp_dir()
+                    .join("voiscribe")
+                    .join("dictionary.json"),
+            )
+        });
+        let usage_history_store = UsageHistoryStore::default_location()
+            .unwrap_or_else(|_| UsageHistoryStore::new(std::env::temp_dir().join("voiscribe")));
+
+        let sync_token_store: Arc<dyn SecretStore> =
+            Arc::new(WindowsCredentialStore::for_sync_token());
+        let _ = ensure_sync_token(sync_token_store.as_ref());
+
         let (shutdown_tx, _rx) = tokio::sync::watch::channel(false);
 
         Self {
             config_store,
-            config: Mutex::new(config),
+            config: Arc::new(Mutex::new(config)),
             secret_store: Arc::new(WindowsCredentialStore::new()),
+            sync_token_store,
+            dictionary_store,
+            usage_history_store,
+            sync_server: Arc::new(SyncServerManager::new()),
+            sync_merge_lock: Arc::new(Mutex::new(())),
             recorder: Arc::new(AudioRecorder::new()),
             hotkeys: Arc::new(HotkeyManager::new()),
             overlay: Arc::new(OverlayController::new()),
@@ -103,6 +157,36 @@ impl AppState {
 
     fn current_config(&self) -> AppConfig {
         self.config.lock().map(|g| g.clone()).unwrap_or_default()
+    }
+
+    fn compute_dashboard(&self) -> UsageDashboardStats {
+        let cfg = self.current_config();
+        let events = self
+            .usage_history_store
+            .list_usage_events()
+            .unwrap_or_default();
+        aggregate_usage_dashboard(
+            &events,
+            &current_date_prefix(),
+            &current_month_key(),
+            cfg.monthly_budget_usd,
+            cfg.budget_warn_percent,
+            self.pricing.default_krw_per_usd,
+        )
+    }
+
+    fn sync_service_state(&self, app: &AppHandle) -> SyncServiceState {
+        let app_clone = app.clone();
+        SyncServiceState {
+            dictionary: self.dictionary_store.clone(),
+            usage_history: self.usage_history_store.clone(),
+            sync_token_store: Arc::clone(&self.sync_token_store),
+            config: Arc::clone(&self.config),
+            merge_lock: Arc::clone(&self.sync_merge_lock),
+            on_sync_applied: Some(Arc::new(move || {
+                let _ = app_clone.emit(DATA_UPDATED_EVENT_NAME, true);
+            })),
+        }
     }
 }
 
@@ -124,6 +208,41 @@ fn show_error_overlay(state: &AppState, app: &AppHandle, message: String) {
     );
 }
 
+fn register_configured_hotkey(app: &AppHandle, cfg: &AppConfig) -> Result<String, String> {
+    let state = app.state::<AppState>();
+    let app_start = app.clone();
+    let app_stop = app.clone();
+    let app_toggle = app.clone();
+    state.hotkeys.register_hotkey(
+        app,
+        &cfg.hotkey,
+        cfg.trigger_mode,
+        move || handle_start_recording(&app_start),
+        move || handle_stop_recording(&app_stop),
+        move || handle_toggle_recording(&app_toggle),
+    )
+}
+
+pub fn handle_start_recording(app: &AppHandle) {
+    let state = app.state::<AppState>();
+    if state.shutting_down.load(Ordering::SeqCst) || state.processing.load(Ordering::SeqCst) {
+        return;
+    }
+    if state.recorder.active_session_id().is_none() {
+        start_recording(app);
+    }
+}
+
+pub fn handle_stop_recording(app: &AppHandle) {
+    let state = app.state::<AppState>();
+    if state.shutting_down.load(Ordering::SeqCst) || state.processing.load(Ordering::SeqCst) {
+        return;
+    }
+    if let Some(session_id) = state.recorder.active_session_id() {
+        finish_recording_for_session(app, session_id);
+    }
+}
+
 pub fn handle_toggle_recording(app: &AppHandle) {
     let state = app.state::<AppState>();
 
@@ -142,12 +261,33 @@ fn start_recording(app: &AppHandle) {
     let state = app.state::<AppState>();
 
     if state.shutting_down.load(Ordering::SeqCst) {
+        state.hotkeys.notify_recording_stopped();
+        return;
+    }
+
+    let cfg = state.current_config();
+
+    // Budget hard cap guard before recording starts (0 API requests when exceeded)
+    let events = state
+        .usage_history_store
+        .list_usage_events()
+        .unwrap_or_default();
+    if let Err(budget_msg) = check_budget_before_api_call(
+        &events,
+        &current_month_key(),
+        cfg.monthly_budget_usd,
+        cfg.budget_warn_percent,
+        state.pricing.default_krw_per_usd,
+    ) {
+        state.hotkeys.notify_recording_stopped();
+        show_error_overlay(&state, app, budget_msg);
         return;
     }
 
     match state.secret_store.get_api_key() {
         Ok(Some(_)) => {}
         Ok(None) => {
+            state.hotkeys.notify_recording_stopped();
             show_error_overlay(
                 &state,
                 app,
@@ -156,12 +296,12 @@ fn start_recording(app: &AppHandle) {
             return;
         }
         Err(e) => {
+            state.hotkeys.notify_recording_stopped();
             show_error_overlay(&state, app, e.to_string());
             return;
         }
     }
 
-    let cfg = state.current_config();
     let target = capture_foreground_target();
     if let Ok(mut guard) = state.active_target.lock() {
         *guard = target;
@@ -223,6 +363,7 @@ fn start_recording(app: &AppHandle) {
 
     if let Err(err) = start_res {
         state.hotkeys.unregister_cancel_esc(app);
+        state.hotkeys.notify_recording_stopped();
         show_error_overlay(&state, app, err.to_string());
         return;
     }
@@ -245,6 +386,7 @@ pub fn handle_cancel_recording(app: &AppHandle) {
     let state = app.state::<AppState>();
     state.recording_session_id.fetch_add(1, Ordering::SeqCst);
     state.hotkeys.unregister_cancel_esc(app);
+    state.hotkeys.notify_recording_stopped();
     if state.recorder.cancel() {
         emit_recording_state(app, false);
         state.overlay.hide(app);
@@ -271,6 +413,7 @@ fn finish_recording_for_session(app: &AppHandle, expected_session_id: u64) {
         }
         Err(err) => {
             state.hotkeys.unregister_cancel_esc(app);
+            state.hotkeys.notify_recording_stopped();
             state.processing.store(false, Ordering::SeqCst);
             emit_recording_state(app, false);
             show_error_overlay(&state, app, err.to_string());
@@ -279,6 +422,7 @@ fn finish_recording_for_session(app: &AppHandle, expected_session_id: u64) {
     };
 
     state.hotkeys.unregister_cancel_esc(app);
+    state.hotkeys.notify_recording_stopped();
     emit_recording_state(app, false);
 
     let cfg = state.current_config();
@@ -288,23 +432,45 @@ fn finish_recording_for_session(app: &AppHandle, expected_session_id: u64) {
         .map(|g| g.clone())
         .unwrap_or_default();
 
+    let audio_duration_sec = (recorded.pcm_16khz_mono.len() as f64) / 16_000.0;
+
     let app_handle = app.clone();
     tauri::async_runtime::spawn(async move {
         let st = app_handle.state::<AppState>();
 
-        let trimmed = match trim_silence_vad(recorded.pcm_16khz_mono.as_slice(), VadConfig::default())
-        {
-            VadResult::Speech { samples, .. } => samples,
-            VadResult::NoSpeech => {
-                st.processing.store(false, Ordering::SeqCst);
-                show_error_overlay(&st, &app_handle, "음성이 감지되지 않았습니다.".to_string());
-                return;
-            }
-        };
+        let trimmed =
+            match trim_silence_vad(recorded.pcm_16khz_mono.as_slice(), VadConfig::default()) {
+                VadResult::Speech { samples, .. } => samples,
+                VadResult::NoSpeech => {
+                    st.processing.store(false, Ordering::SeqCst);
+                    show_error_overlay(&st, &app_handle, "음성이 감지되지 않았습니다.".to_string());
+                    return;
+                }
+            };
 
         let wav_bytes = encode_wav_16khz_mono(trimmed.as_slice());
         drop(trimmed);
         drop(recorded);
+
+        // Strict budget hard-cap guard immediately before Gemini API call (0 network requests if exceeded)
+        let current_events = st
+            .usage_history_store
+            .list_usage_events()
+            .unwrap_or_default();
+        let pre_budget = match check_budget_before_api_call(
+            &current_events,
+            &current_month_key(),
+            cfg.monthly_budget_usd,
+            cfg.budget_warn_percent,
+            st.pricing.default_krw_per_usd,
+        ) {
+            Ok(b) => b,
+            Err(budget_msg) => {
+                st.processing.store(false, Ordering::SeqCst);
+                show_error_overlay(&st, &app_handle, budget_msg);
+                return;
+            }
+        };
 
         let api_key = match st.secret_store.get_api_key() {
             Ok(Some(k)) => k,
@@ -365,21 +531,26 @@ fn finish_recording_for_session(app: &AppHandle, expected_session_id: u64) {
             }
         };
 
+        let effective_mode = cfg.resolve_polish_mode(
+            target.process_name.as_deref(),
+            target.window_title.as_deref(),
+        );
+        let stt_vocab = st.dictionary_store.stt_custom_vocabulary();
+        let polisher_vocab = st.dictionary_store.polisher_vocabulary();
+
         let pipeline = DictationPipeline::new(stt, polisher, st.pricing.clone());
         let app_for_stage = app_handle.clone();
-        // Phase 1 boundary: custom_vocabulary is intentionally empty here and will be populated
-        // from the Personal Dictionary CRUD store in Phase 2.
         let pipeline_res = pipeline
             .run_with_stage_callback(
                 SttRequest {
                     audio_wav: wav_bytes,
                     mime_type: "audio/wav".to_string(),
-                    custom_vocabulary: Vec::new(),
+                    custom_vocabulary: stt_vocab,
                 },
-                cfg.polish_mode,
+                effective_mode,
                 cfg.polisher_model,
                 target.process_name.clone(),
-                Vec::new(),
+                polisher_vocab,
                 move || {
                     let stage_state = app_for_stage.state::<AppState>();
                     stage_state.overlay.show_state(
@@ -407,11 +578,79 @@ fn finish_recording_for_session(app: &AppHandle, expected_session_id: u64) {
             }
         };
 
+        // Persist anonymous UsageEvent (always) + text-only HistoryItem (if save_history == true)
+        let now = Local::now();
+        let event_id = Uuid::new_v4().to_string();
+        let created_at = now.to_rfc3339();
+        let month_key = now.format("%Y-%m").to_string();
+        let status_str = if output.polisher_fallback {
+            "polisher_fallback".to_string()
+        } else {
+            "ok".to_string()
+        };
+
+        let usage_event = UsageEvent {
+            event_id: event_id.clone(),
+            device_id: cfg.device_id.clone(),
+            created_at: created_at.clone(),
+            month_key,
+            platform: "windows".to_string(),
+            target_app: target.process_name.clone(),
+            mode: output.mode.as_str().to_string(),
+            model: output.polisher_model.as_str().to_string(),
+            word_count: output.word_count,
+            char_count: output.char_count,
+            audio_duration_sec,
+            stt_latency_ms: output.stt_latency_ms,
+            polish_latency_ms: output.polish_latency_ms,
+            stt_input_tokens: output.stt_usage.input_tokens,
+            stt_output_tokens: output.stt_usage.output_tokens,
+            polish_input_tokens: output.polish_usage.input_tokens,
+            polish_output_tokens: output.polish_usage.output_tokens,
+            estimated_cost_usd: output.cost.total_usd,
+            status: status_str.clone(),
+        };
+
+        let history_item = HistoryItem {
+            event_id,
+            device_id: cfg.device_id.clone(),
+            created_at: created_at.clone(),
+            platform: "windows".to_string(),
+            target_app: target.process_name.clone(),
+            mode: output.mode.as_str().to_string(),
+            model: output.polisher_model.as_str().to_string(),
+            raw_text: output.raw_text.clone(),
+            polished_text: output.final_text.clone(),
+            word_count: output.word_count,
+            char_count: output.char_count,
+            stt_input_tokens: output.stt_usage.input_tokens,
+            stt_output_tokens: output.stt_usage.output_tokens,
+            polish_input_tokens: output.polish_usage.input_tokens,
+            polish_output_tokens: output.polish_usage.output_tokens,
+            estimated_cost_usd: output.cost.total_usd,
+            estimated_cost_krw: output.cost.total_krw,
+            total_latency_ms: output.total_latency_ms,
+            status: status_str,
+        };
+
+        if let Ok(_guard) = st.sync_merge_lock.lock() {
+            if let Err(err) =
+                st.usage_history_store
+                    .record_dictation(usage_event, Some(history_item), cfg.save_history)
+            {
+                tracing::warn!("failed to persist usage/history record: {err}");
+            }
+        }
+
         let text_to_inject = output.final_text.clone();
         let target_clone = target.clone();
         let term_mode = cfg.terminal_paste_mode;
+        let paste_override = cfg.resolve_paste_mode_override(
+            target.process_name.as_deref(),
+            target.window_title.as_deref(),
+        );
         let injection = tokio::task::spawn_blocking(move || {
-            inject_text(&text_to_inject, &target_clone, term_mode)
+            inject_text_with_override(&text_to_inject, &target_clone, term_mode, paste_override)
         })
         .await
         .unwrap_or(InjectionOutcome {
@@ -428,10 +667,18 @@ fn finish_recording_for_session(app: &AppHandle, expected_session_id: u64) {
             OverlayPhase::Done
         };
 
+        let budget_warn_msg = if pre_budget.level == BudgetLevel::Warning {
+            pre_budget.message.clone()
+        } else {
+            None
+        };
+
         let overlay_msg = if let Some(notice) = &injection.notice {
             notice.clone()
         } else if let Some(warn) = &output.warning {
             warn.clone()
+        } else if let Some(bwarn) = &budget_warn_msg {
+            bwarn.clone()
         } else {
             "입력 완료".to_string()
         };
@@ -451,12 +698,13 @@ fn finish_recording_for_session(app: &AppHandle, expected_session_id: u64) {
         let summary = LastDictationSummary {
             output,
             injection,
-            timestamp_iso: chrono::Local::now().to_rfc3339(),
+            timestamp_iso: created_at,
         };
         if let Ok(mut guard) = st.last_result.lock() {
             *guard = Some(summary.clone());
         }
         let _ = app_handle.emit(RESULT_EVENT_NAME, &summary);
+        let _ = app_handle.emit(DATA_UPDATED_EVENT_NAME, true);
 
         st.processing.store(false, Ordering::SeqCst);
     });
@@ -467,7 +715,8 @@ async fn graceful_shutdown_and_flush(app: &AppHandle) {
     // 1. Signal shutdown with send_replace(true) so the state persists even with 0 active receivers
     state.shutting_down.store(true, Ordering::SeqCst);
     state.shutdown_tx.send_replace(true);
-    state.hotkeys.unregister_cancel_esc(app);
+    state.hotkeys.shutdown(app);
+    state.sync_server.stop();
     let _ = state.recorder.cancel();
 
     // 2. Wait up to SHUTDOWN_DRAIN_TIMEOUT_SECS (exceeding finalize grace + DELETE retries)
@@ -515,6 +764,7 @@ fn get_app_snapshot(state: State<'_, AppState>) -> Result<AppSnapshot, String> {
     let api_key_masked = api_key.as_ref().map(|k| mask_api_key(k.as_str()));
     let hotkey_warning = check_korean_hotkey_warning(&config.hotkey);
     let last_result = state.last_result.lock().ok().and_then(|g| g.clone());
+    let dashboard = state.compute_dashboard();
 
     Ok(AppSnapshot {
         config,
@@ -524,6 +774,7 @@ fn get_app_snapshot(state: State<'_, AppState>) -> Result<AppSnapshot, String> {
         is_recording: state.recorder.is_recording(),
         hotkey_warning,
         last_result,
+        dashboard,
     })
 }
 
@@ -545,37 +796,26 @@ fn delete_api_key(state: State<'_, AppState>) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn update_config(
+async fn update_config(
     app: AppHandle,
     state: State<'_, AppState>,
     config: AppConfig,
 ) -> Result<ConfigUpdateResponse, String> {
     let prev = state.current_config();
     let sanitized = config.sanitized();
-    let hotkey_changed = sanitized.hotkey != prev.hotkey;
+    let hotkey_changed =
+        sanitized.hotkey != prev.hotkey || sanitized.trigger_mode != prev.trigger_mode;
+    let sync_port_changed = sanitized.sync_port != prev.sync_port;
 
     if hotkey_changed {
-        let app_clone = app.clone();
-        state
-            .hotkeys
-            .register_toggle(&app, &sanitized.hotkey, move || {
-                handle_toggle_recording(&app_clone);
-            })?;
+        register_configured_hotkey(&app, &sanitized)?;
     }
 
     let saved = match state.config_store.save(&sanitized) {
         Ok(s) => s,
         Err(err) => {
-            // Roll back hotkey registration if persisting config.json failed and report rollback failure if any
             if hotkey_changed {
-                let app_rollback = app.clone();
-                if let Err(rb_err) =
-                    state
-                        .hotkeys
-                        .register_toggle(&app, &prev.hotkey, move || {
-                            handle_toggle_recording(&app_rollback);
-                        })
-                {
+                if let Err(rb_err) = register_configured_hotkey(&app, &prev) {
                     return Err(format!(
                         "{err} (이전 단축키 '{}' 복구도 실패했습니다: {rb_err})",
                         prev.hotkey
@@ -588,6 +828,14 @@ fn update_config(
 
     if let Ok(mut guard) = state.config.lock() {
         *guard = saved.clone();
+    }
+
+    if sync_port_changed {
+        let sync_state = state.sync_service_state(&app);
+        let _ = state
+            .sync_server
+            .start_or_restart(saved.sync_port, sync_state)
+            .await;
     }
 
     let hotkey_warning = check_korean_hotkey_warning(&saved.hotkey);
@@ -610,6 +858,196 @@ fn toggle_recording(app: AppHandle) {
 #[tauri::command]
 fn cancel_recording(app: AppHandle) {
     handle_cancel_recording(&app);
+}
+
+// --- Personal Dictionary Commands ---
+
+#[tauri::command]
+fn list_dictionary(state: State<'_, AppState>) -> Result<Vec<DictionaryEntry>, String> {
+    state
+        .dictionary_store
+        .list_active()
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn upsert_dictionary_entry(
+    state: State<'_, AppState>,
+    input: DictionaryUpsertInput,
+) -> Result<DictionaryEntry, String> {
+    let _guard = state
+        .sync_merge_lock
+        .lock()
+        .map_err(|_| "사전 잠금 오류".to_string())?;
+    state
+        .dictionary_store
+        .upsert_entry(input)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn delete_dictionary_entry(state: State<'_, AppState>, id: String) -> Result<bool, String> {
+    let _guard = state
+        .sync_merge_lock
+        .lock()
+        .map_err(|_| "사전 잠금 오류".to_string())?;
+    state
+        .dictionary_store
+        .delete_entry(&id)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn export_dictionary_json(state: State<'_, AppState>) -> Result<String, String> {
+    state
+        .dictionary_store
+        .export_v1_json()
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn import_dictionary_json(
+    state: State<'_, AppState>,
+    json_text: String,
+    mode: DictionaryImportMode,
+) -> Result<DictionaryMergeReport, String> {
+    let _guard = state
+        .sync_merge_lock
+        .lock()
+        .map_err(|_| "사전 잠금 오류".to_string())?;
+    state
+        .dictionary_store
+        .import_v1_json(&json_text, mode)
+        .map_err(|e| e.to_string())
+}
+
+// --- Usage Dashboard & History Commands ---
+
+#[tauri::command]
+fn get_usage_dashboard(state: State<'_, AppState>) -> UsageDashboardStats {
+    state.compute_dashboard()
+}
+
+#[tauri::command]
+fn list_history(state: State<'_, AppState>) -> Result<Vec<HistoryItem>, String> {
+    state
+        .usage_history_store
+        .list_history_items()
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn delete_history_item(state: State<'_, AppState>, event_id: String) -> Result<bool, String> {
+    let _guard = state
+        .sync_merge_lock
+        .lock()
+        .map_err(|_| "기록 잠금 오류".to_string())?;
+    state
+        .usage_history_store
+        .delete_history_item(&event_id)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn clear_history(state: State<'_, AppState>) -> Result<(), String> {
+    let _guard = state
+        .sync_merge_lock
+        .lock()
+        .map_err(|_| "기록 잠금 오류".to_string())?;
+    state
+        .usage_history_store
+        .clear_history()
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn reset_usage_stats(state: State<'_, AppState>) -> Result<UsageDashboardStats, String> {
+    {
+        let _guard = state
+            .sync_merge_lock
+            .lock()
+            .map_err(|_| "통계 잠금 오류".to_string())?;
+        state
+            .usage_history_store
+            .reset_usage_stats()
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(state.compute_dashboard())
+}
+
+#[tauri::command]
+fn copy_text_to_clipboard(text: String) -> Result<(), String> {
+    // Copy history text safely with Win+V exclusion (no auto-clear since user intentionally copied text)
+    copy_secret_with_auto_clear(&text, 0).map(|_| ())
+}
+
+// --- Tailscale Sync & Safe Pairing Commands ---
+
+#[tauri::command]
+fn get_sync_status(state: State<'_, AppState>) -> Result<SyncStatusInfo, String> {
+    let cfg = state.current_config();
+    let token_masked = state
+        .sync_token_store
+        .get_api_key()
+        .map_err(|e| e.to_string())?
+        .map(|t| mask_api_key(t.as_str()));
+    let tailscale = detect_tailscale_status();
+    let running_port = state.sync_server.running_port();
+    Ok(SyncStatusInfo {
+        server_running: running_port.is_some(),
+        port: running_port.unwrap_or(cfg.sync_port),
+        last_error: state.sync_server.last_error(),
+        token_masked,
+        tailscale,
+        device_id: cfg.device_id,
+    })
+}
+
+#[tauri::command]
+fn regenerate_sync_token_cmd(state: State<'_, AppState>) -> Result<String, String> {
+    let fresh = regenerate_sync_token(state.sync_token_store.as_ref())?;
+    Ok(mask_api_key(fresh.as_str()))
+}
+
+#[tauri::command]
+fn copy_pairing_code(state: State<'_, AppState>) -> Result<String, String> {
+    let cfg = state.current_config();
+    let token = ensure_sync_token(state.sync_token_store.as_ref())?;
+    let ts = detect_tailscale_status();
+    let host = ts
+        .tailscale_ip
+        .or(ts.dns_name)
+        .unwrap_or_else(|| "127.0.0.1".to_string());
+    let port = state.sync_server.running_port().unwrap_or(cfg.sync_port);
+    let uri = build_pairing_uri(&host, port, token.as_str(), &cfg.device_id);
+    copy_secret_with_auto_clear(&uri, PAIRING_CLIPBOARD_CLEAR_SECS)?;
+    Ok(format!(
+        "페어링 연결 코드가 복사되었습니다(Win+V 제외 · {PAIRING_CLIPBOARD_CLEAR_SECS}초 후 자동 삭제)."
+    ))
+}
+
+#[tauri::command]
+fn get_pairing_qr_svg(state: State<'_, AppState>) -> Result<String, String> {
+    let cfg = state.current_config();
+    if !cfg.allow_remote_qr {
+        return Err("QR 코드 표시가 비활성화되어 있습니다. 먼저 QR 표시 토글을 켜주세요.".to_string());
+    }
+    let token = ensure_sync_token(state.sync_token_store.as_ref())?;
+    let ts = detect_tailscale_status();
+    let host = ts
+        .tailscale_ip
+        .or(ts.dns_name)
+        .unwrap_or_else(|| "127.0.0.1".to_string());
+    let port = state.sync_server.running_port().unwrap_or(cfg.sync_port);
+    let uri = build_pairing_uri(&host, port, token.as_str(), &cfg.device_id);
+    render_pairing_qr_svg(&uri)
+}
+
+#[tauri::command]
+fn set_window_content_protected(window: WebviewWindow, protected: bool) -> Result<(), String> {
+    window
+        .set_content_protected(protected)
+        .map_err(|e| format!("화면 캡처 보호 설정 실패: {e}"))
 }
 
 fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
@@ -684,15 +1122,19 @@ pub fn run() {
             state.overlay.configure_window(handle);
 
             let cfg = state.current_config();
-            let handle_for_hotkey = handle.clone();
-            if let Err(err) = state
-                .hotkeys
-                .register_toggle(handle, &cfg.hotkey, move || {
-                    handle_toggle_recording(&handle_for_hotkey);
-                })
-            {
+            if let Err(err) = register_configured_hotkey(handle, &cfg) {
                 tracing::warn!("initial global hotkey registration failed: {err}");
             }
+
+            // Start Tailscale local sync host
+            let sync_port = cfg.sync_port;
+            let sync_state = state.sync_service_state(handle);
+            let sync_manager = Arc::clone(&state.sync_server);
+            tauri::async_runtime::spawn(async move {
+                if let Err(err) = sync_manager.start_or_restart(sync_port, sync_state).await {
+                    tracing::warn!("initial sync server startup failed: {err}");
+                }
+            });
 
             if let Err(err) = setup_tray(handle) {
                 tracing::warn!("system tray setup failed: {err}");
@@ -715,7 +1157,23 @@ pub fn run() {
             update_config,
             check_mic_status,
             toggle_recording,
-            cancel_recording
+            cancel_recording,
+            list_dictionary,
+            upsert_dictionary_entry,
+            delete_dictionary_entry,
+            export_dictionary_json,
+            import_dictionary_json,
+            get_usage_dashboard,
+            list_history,
+            delete_history_item,
+            clear_history,
+            reset_usage_stats,
+            copy_text_to_clipboard,
+            get_sync_status,
+            regenerate_sync_token_cmd,
+            copy_pairing_code,
+            get_pairing_qr_svg,
+            set_window_content_protected
         ])
         .run(tauri::generate_context!())
         .expect("error while running voiscribe desktop application");

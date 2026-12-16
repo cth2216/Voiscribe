@@ -25,6 +25,7 @@ const TERMINAL_PROCESS_NAMES: &[&str] = &[
 pub struct ForegroundTarget {
     pub hwnd: isize,
     pub process_name: Option<String>,
+    pub window_title: Option<String>,
     pub is_terminal: bool,
     pub is_elevated: bool,
 }
@@ -144,6 +145,21 @@ pub fn resolve_paste_shortcut(
     is_terminal: bool,
     terminal_mode: TerminalPasteMode,
 ) -> PasteShortcut {
+    resolve_paste_shortcut_with_override(is_terminal, terminal_mode, None)
+}
+
+pub fn resolve_paste_shortcut_with_override(
+    is_terminal: bool,
+    terminal_mode: TerminalPasteMode,
+    app_override: Option<TerminalPasteMode>,
+) -> PasteShortcut {
+    if let Some(mode) = app_override {
+        return match mode {
+            TerminalPasteMode::CtrlV => PasteShortcut::CtrlV,
+            TerminalPasteMode::CtrlShiftV => PasteShortcut::CtrlShiftV,
+            TerminalPasteMode::ShiftInsert => PasteShortcut::ShiftInsert,
+        };
+    }
     if !is_terminal {
         return PasteShortcut::CtrlV;
     }
@@ -218,12 +234,12 @@ mod win_impl {
         VK_CONTROL, VK_INSERT, VK_SHIFT, VK_V,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, DestroyWindow, GetForegroundWindow,
-        GetWindowThreadProcessId, RegisterClassW, HWND_MESSAGE, WNDCLASSW,
+        CreateWindowExW, DefWindowProcW, DestroyWindow, GetForegroundWindow, GetWindowTextLengthW,
+        GetWindowTextW, GetWindowThreadProcessId, RegisterClassW, HWND_MESSAGE, WNDCLASSW,
     };
 
     use super::{
-        has_unsupported_clipboard_format, is_terminal_process, resolve_paste_shortcut,
+        has_unsupported_clipboard_format, is_terminal_process, resolve_paste_shortcut_with_override,
         should_restore_clipboard, should_skip_auto_paste, BoundedReadResult, ClipboardGuardFlags,
         ClipboardSnapshot, ForegroundTarget, InjectionOutcome, PasteShortcut,
         CLIPBOARD_HTML_FORMAT_NAME, CLIPBOARD_RESTORE_DELAY_MS, MAX_CLIPBOARD_SNAPSHOT_BYTES,
@@ -271,17 +287,41 @@ mod win_impl {
         }
     }
 
+    fn read_window_title(hwnd: HWND) -> Option<String> {
+        unsafe {
+            let len = GetWindowTextLengthW(hwnd);
+            if len <= 0 {
+                return None;
+            }
+            let mut buf = vec![0u16; (len as usize).saturating_add(1)];
+            let copied = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+            if copied <= 0 {
+                return None;
+            }
+            let title = String::from_utf16_lossy(&buf[..copied as usize])
+                .trim()
+                .to_string();
+            if title.is_empty() {
+                None
+            } else {
+                Some(title)
+            }
+        }
+    }
+
     pub fn capture_foreground_target() -> ForegroundTarget {
         unsafe {
             let hwnd = GetForegroundWindow();
             if hwnd.is_null() {
                 return ForegroundTarget::default();
             }
+            let window_title = read_window_title(hwnd);
             let mut pid: u32 = 0;
             GetWindowThreadProcessId(hwnd, &mut pid);
             if pid == 0 {
                 return ForegroundTarget {
                     hwnd: hwnd as isize,
+                    window_title,
                     is_elevated: true, // Fail-closed when PID cannot be resolved
                     ..Default::default()
                 };
@@ -293,6 +333,7 @@ mod win_impl {
                 return ForegroundTarget {
                     hwnd: hwnd as isize,
                     process_name: None,
+                    window_title,
                     is_terminal: false,
                     is_elevated: err == ERROR_ACCESS_DENIED || err != 0,
                 };
@@ -319,6 +360,7 @@ mod win_impl {
             ForegroundTarget {
                 hwnd: hwnd as isize,
                 process_name,
+                window_title,
                 is_terminal,
                 is_elevated,
             }
@@ -719,6 +761,15 @@ mod win_impl {
         target: &ForegroundTarget,
         terminal_mode: TerminalPasteMode,
     ) -> InjectionOutcome {
+        inject_text_with_override(text, target, terminal_mode, None)
+    }
+
+    pub fn inject_text_with_override(
+        text: &str,
+        target: &ForegroundTarget,
+        terminal_mode: TerminalPasteMode,
+        app_paste_override: Option<TerminalPasteMode>,
+    ) -> InjectionOutcome {
         let owner_window = MessageOwnerWindow::create();
         let owner_hwnd = owner_window
             .as_ref()
@@ -764,7 +815,11 @@ mod win_impl {
                 snapshot,
                 sequence: expected_seq,
             }) => {
-                let shortcut = resolve_paste_shortcut(target.is_terminal, terminal_mode);
+                let shortcut = resolve_paste_shortcut_with_override(
+                    target.is_terminal,
+                    terminal_mode,
+                    app_paste_override,
+                );
                 if send_paste_shortcut(shortcut) {
                     thread::sleep(Duration::from_millis(CLIPBOARD_RESTORE_DELAY_MS));
                     let restored = atomic_verify_and_restore(owner_hwnd, expected_seq, &snapshot);
@@ -841,6 +896,61 @@ mod win_impl {
             }
         }
     }
+    /// Copies sensitive text (e.g. pairing code) to clipboard with Win+V history exclusion
+    /// and schedules automatic sequence-verified clearing after `clear_after_secs`.
+    pub fn copy_secret_with_auto_clear(text: &str, clear_after_secs: u64) -> Result<u32, String> {
+        let owner_window = MessageOwnerWindow::create();
+        let owner_hwnd = owner_window
+            .as_ref()
+            .map(|w| w.hwnd)
+            .unwrap_or(ptr::null_mut());
+
+        let flags = ClipboardGuardFlags::default();
+        let hist_fmt = register_format_required(flags.exclude_history_format)?;
+        let cloud_fmt = register_format_required(flags.exclude_cloud_monitor_format)?;
+
+        let seq = {
+            let _lock = ClipboardLock::acquire(owner_hwnd)
+                .ok_or_else(|| "클립보드를 열 수 없습니다.".to_string())?;
+            unsafe {
+                if EmptyClipboard() == 0 {
+                    return Err("클립보드 초기화 실패".into());
+                }
+            }
+            let wide = to_wide_null(text);
+            let byte_slice =
+                unsafe { std::slice::from_raw_parts(wide.as_ptr() as *const u8, wide.len() * 2) };
+
+            // Write privacy flags BEFORE CF_UNICODETEXT
+            set_clipboard_bytes(hist_fmt, &flags.exclude_history_value.to_le_bytes())?;
+            set_clipboard_bytes(cloud_fmt, &flags.exclude_cloud_monitor_value.to_le_bytes())?;
+            set_clipboard_bytes(CF_UNICODETEXT, byte_slice)?;
+
+            unsafe { GetClipboardSequenceNumber() }
+        };
+
+        if clear_after_secs > 0 {
+            thread::spawn(move || {
+                thread::sleep(Duration::from_secs(clear_after_secs));
+                let clear_owner = MessageOwnerWindow::create();
+                let clear_hwnd = clear_owner
+                    .as_ref()
+                    .map(|w| w.hwnd)
+                    .unwrap_or(ptr::null_mut());
+                let Some(_lock) = ClipboardLock::acquire(clear_hwnd) else {
+                    return;
+                };
+                let current_seq = unsafe { GetClipboardSequenceNumber() };
+                if should_restore_clipboard(seq, current_seq, true) {
+                    unsafe {
+                        let _ = EmptyClipboard();
+                    }
+                }
+            });
+        }
+
+        Ok(seq)
+    }
 }
 
 #[cfg(not(windows))]
@@ -865,9 +975,27 @@ mod win_impl {
             clipboard_restored: false,
         }
     }
+
+    pub fn inject_text_with_override(
+        text: &str,
+        target: &ForegroundTarget,
+        terminal_mode: TerminalPasteMode,
+        _app_paste_override: Option<TerminalPasteMode>,
+    ) -> InjectionOutcome {
+        inject_text(text, target, terminal_mode)
+    }
+
+    pub fn copy_secret_with_auto_clear(
+        _text: &str,
+        _clear_after_secs: u64,
+    ) -> Result<u32, String> {
+        Err("Windows 클립보드 보안 복사는 Windows에서만 지원됩니다.".to_string())
+    }
 }
 
-pub use win_impl::{capture_foreground_target, inject_text};
+pub use win_impl::{
+    capture_foreground_target, copy_secret_with_auto_clear, inject_text, inject_text_with_override,
+};
 
 #[cfg(test)]
 mod tests {
@@ -978,6 +1106,14 @@ mod tests {
         );
         assert_eq!(
             resolve_paste_shortcut(true, TerminalPasteMode::ShiftInsert),
+            PasteShortcut::ShiftInsert
+        );
+        assert_eq!(
+            resolve_paste_shortcut_with_override(
+                false,
+                TerminalPasteMode::CtrlV,
+                Some(TerminalPasteMode::ShiftInsert)
+            ),
             PasteShortcut::ShiftInsert
         );
     }
