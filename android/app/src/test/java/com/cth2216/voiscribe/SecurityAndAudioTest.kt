@@ -1,0 +1,98 @@
+package com.cth2216.voiscribe
+
+import com.cth2216.voiscribe.audio.AudioSafetyRules
+import com.cth2216.voiscribe.security.InMemoryEncryptedSecretVault
+import com.cth2216.voiscribe.security.JvmAesGcmCrypto
+import com.cth2216.voiscribe.security.SecretRedactor
+import java.io.File
+import java.nio.file.Files
+import kotlinx.coroutines.test.runTest
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class SecurityAndAudioTest {
+
+    @Test
+    fun aesGcmCryptoRoundTripUsesUniqueIvAndSeparatesVaultKeys() = runTest {
+        val crypto = JvmAesGcmCrypto()
+        val c1 = crypto.encrypt("AIzaSyFakeSecretValue123456789")
+        val c2 = crypto.encrypt("AIzaSyFakeSecretValue123456789")
+        assertNotEquals("Each AES-GCM encryption must use a fresh random IV", c1, c2)
+        assertEquals("AIzaSyFakeSecretValue123456789", crypto.decrypt(c1))
+        assertEquals("AIzaSyFakeSecretValue123456789", crypto.decrypt(c2))
+
+        val vault = InMemoryEncryptedSecretVault(crypto)
+        vault.saveGeminiApiKey("AIzaSyTestGeminiKey1234567890")
+        vault.saveSyncBearerToken("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+
+        assertEquals("AIzaSyTestGeminiKey1234567890", vault.getGeminiApiKey())
+        assertEquals(
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            vault.getSyncBearerToken(),
+        )
+        // Stored ciphertext must never contain plaintext
+        assertFalse(vault.rawCiphertextForTest("gemini")!!.contains("AIzaSy"))
+        assertFalse(vault.rawCiphertextForTest("sync")!!.contains("0123456789abcdef"))
+
+        // Clearing Gemini key must NOT affect Sync token
+        vault.clearGeminiApiKey()
+        assertNull(vault.getGeminiApiKey())
+        assertEquals(
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            vault.getSyncBearerToken(),
+        )
+    }
+
+    @Test
+    fun secretRedactorMasksApiKeysBearerTokensAndQueryParams() {
+        val fakeKey = "AIzaSyFakeTestKey1234567890abcd"
+        val fakeToken = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
+        val raw = "Failed x-goog-api-key=$fakeKey Authorization: Bearer $fakeToken url=https://ex.com?key=secret123&token=tok999"
+        val cleaned = SecretRedactor.redact(raw, fakeKey, fakeToken)
+
+        assertFalse(cleaned.contains(fakeKey))
+        assertFalse(cleaned.contains(fakeToken))
+        assertFalse(cleaned.contains("secret123"))
+        assertFalse(cleaned.contains("tok999"))
+        assertTrue(cleaned.contains("[REDACTED_KEY]"))
+        assertTrue(cleaned.contains("key=[REDACTED]"))
+        assertTrue(cleaned.contains("token=[REDACTED]"))
+
+        assertTrue(SecretRedactor.friendlyHttpError(401).contains("API 키"))
+        assertTrue(SecretRedactor.friendlyHttpError(403).contains("API 키"))
+        assertTrue(SecretRedactor.friendlyHttpError(429).contains("한도"))
+        assertTrue(SecretRedactor.friendlyHttpError(503).contains("불안정"))
+        assertTrue(SecretRedactor.friendlyNetworkError(true).contains("시간"))
+        assertTrue(SecretRedactor.friendlyNetworkError(false).contains("네트워크"))
+    }
+
+    @Test
+    fun audioSafetyRulesSkipShortOrSilentAndPurgeOrphanedCacheFiles() {
+        assertTrue(AudioSafetyRules.shouldSkipAsSilent(durationSec = 0.35, maxAmplitude = 5000))
+        assertTrue(AudioSafetyRules.shouldSkipAsSilent(durationSec = 2.0, maxAmplitude = 100))
+        assertFalse(AudioSafetyRules.shouldSkipAsSilent(durationSec = 1.2, maxAmplitude = 2000))
+
+        assertNull(AudioSafetyRules.computeCountdownRemaining(elapsedSec = 100, maxRecordingSec = 180))
+        assertEquals(10, AudioSafetyRules.computeCountdownRemaining(elapsedSec = 170, maxRecordingSec = 180))
+        assertEquals(1, AudioSafetyRules.computeCountdownRemaining(elapsedSec = 179, maxRecordingSec = 180))
+
+        val tempDir = Files.createTempDirectory("voiscribe_audio_test").toFile()
+        try {
+            val rec1 = File(tempDir, "${AudioSafetyRules.CACHE_FILE_PREFIX}1.m4a").apply { writeBytes(ByteArray(128) { 7 }) }
+            val rec2 = File(tempDir, "${AudioSafetyRules.CACHE_FILE_PREFIX}2.m4a").apply { writeBytes(ByteArray(64) { 9 }) }
+            val keep = File(tempDir, "other_file.txt").apply { writeText("keep") }
+
+            val removed = AudioSafetyRules.purgeOrphanedRecordings(tempDir)
+            assertEquals(2, removed)
+            assertFalse(rec1.exists())
+            assertFalse(rec2.exists())
+            assertTrue(keep.exists())
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+}
