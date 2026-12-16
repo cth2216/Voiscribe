@@ -22,6 +22,8 @@ signing.properties
 *.webm
 dictionary*.json
 !shared/schema/dictionary.v1.schema.json
+!shared/fixtures/dictionary_sample.v1.json
+!shared/fixtures/*.json
 history*.json
 usage*.json
 *.db

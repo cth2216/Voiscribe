@@ -1,6 +1,7 @@
 package com.cth2216.voiscribe
 
 import com.cth2216.voiscribe.audio.AudioSafetyRules
+import com.cth2216.voiscribe.security.DataStoreSecretVault
 import com.cth2216.voiscribe.security.InMemoryEncryptedSecretVault
 import com.cth2216.voiscribe.security.JvmAesGcmCrypto
 import com.cth2216.voiscribe.security.SecretRedactor
@@ -8,6 +9,8 @@ import com.cth2216.voiscribe.security.StoredPairingRecord
 import java.io.File
 import java.nio.file.Files
 import kotlinx.coroutines.test.runTest
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
@@ -80,6 +83,47 @@ class SecurityAndAudioTest {
         // Cross-slot substitution into pairing slot must fail dedicated AAD verification
         vault.overwriteRawCiphertextForTest("pairing", syncCipher)
         assertNull("Cross-slot ciphertext into pairing slot must fail AAD check", vault.getPairingRecord())
+    }
+
+    @Test
+    fun pairingSlotRejectsValidPairingJsonEncryptedWithDifferentSlotAad() = runTest {
+        val crypto = JvmAesGcmCrypto()
+        val vault = InMemoryEncryptedSecretVault(crypto)
+        val json = Json { ignoreUnknownKeys = false; encodeDefaults = true }
+        val validRecord = StoredPairingRecord(
+            host = "100.100.3.30",
+            port = 48215,
+            token = "valid-pairing-token-0123456789abcdef",
+            peerDeviceId = "win-vivo-aad-test",
+        )
+        val validPairingJson = json.encodeToString(validRecord)
+
+        // Encrypt the EXACT valid pairing JSON with OTHER slot AADs (sync, gemini, empty)
+        val cipherWithSyncAad = crypto.encrypt(validPairingJson, DataStoreSecretVault.AAD_SYNC_BEARER_TOKEN)
+        val cipherWithGeminiAad = crypto.encrypt(validPairingJson, DataStoreSecretVault.AAD_GEMINI_API_KEY)
+        val cipherWithEmptyAad = crypto.encrypt(validPairingJson, ByteArray(0))
+
+        // Confirm the ciphertext indeed decrypts to valid StoredPairingRecord JSON under its own AAD
+        assertEquals(
+            validRecord,
+            json.decodeFromString<StoredPairingRecord>(
+                crypto.decrypt(cipherWithSyncAad, DataStoreSecretVault.AAD_SYNC_BEARER_TOKEN),
+            ),
+        )
+
+        // Writing any wrong-AAD ciphertext into the pairing slot MUST be rejected by AAD verification
+        for (wrongAadCipher in listOf(cipherWithSyncAad, cipherWithGeminiAad, cipherWithEmptyAad)) {
+            vault.overwriteRawCiphertextForTest("pairing", wrongAadCipher)
+            assertNull(
+                "Valid pairing JSON encrypted with non-pairing AAD must be rejected",
+                vault.getPairingRecord(),
+            )
+        }
+
+        // Control check: the exact same JSON encrypted with AAD_PAIRING_CONFIG succeeds
+        val cipherWithPairingAad = crypto.encrypt(validPairingJson, DataStoreSecretVault.AAD_PAIRING_CONFIG)
+        vault.overwriteRawCiphertextForTest("pairing", cipherWithPairingAad)
+        assertEquals(validRecord, vault.getPairingRecord())
     }
 
     @Test
