@@ -175,10 +175,10 @@ mod win_impl {
                         cred.CredentialBlobSize as usize,
                     );
                     let raw = Zeroizing::new(slice.to_vec());
-                    let text = String::from_utf8(raw.to_vec()).map_err(|_| {
+                    let text = std::str::from_utf8(&raw).map_err(|_| {
                         StorageError::Credential("저장된 API 키 형식이 손상되었습니다.".into())
                     })?;
-                    Ok(Some(Zeroizing::new(text)))
+                    Ok(Some(Zeroizing::new(text.to_owned())))
                 }
             }
         }

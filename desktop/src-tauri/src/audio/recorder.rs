@@ -104,6 +104,7 @@ pub struct RecordedAudio {
 }
 
 struct ActiveCapture {
+    session_id: u64,
     stop_flag: Arc<AtomicBool>,
     cancel_flag: Arc<AtomicBool>,
     join_handle: JoinHandle<Result<RecordedAudio, AudioError>>,
@@ -140,8 +141,16 @@ impl AudioRecorder {
             .unwrap_or(false)
     }
 
+    pub fn active_session_id(&self) -> Option<u64> {
+        self.active
+            .lock()
+            .ok()
+            .and_then(|guard| guard.as_ref().map(|c| c.session_id))
+    }
+
     pub fn start<FLevel, FAutoStop>(
         &self,
+        session_id: u64,
         max_duration_secs: u32,
         on_level: FLevel,
         on_auto_stop: FAutoStop,
@@ -179,6 +188,7 @@ impl AudioRecorder {
         match ready_rx.recv() {
             Ok(Ok(())) => {
                 *guard = Some(ActiveCapture {
+                    session_id,
                     stop_flag,
                     cancel_flag,
                     join_handle,
@@ -198,19 +208,31 @@ impl AudioRecorder {
         }
     }
 
-    pub fn stop(&self) -> Result<RecordedAudio, AudioError> {
+    /// Atomically verifies `expected_session_id` and takes ownership of the active capture
+    /// inside a single mutex lock, returning `Ok(None)` if the session does not match.
+    pub fn stop_for_session(
+        &self,
+        expected_session_id: u64,
+    ) -> Result<Option<RecordedAudio>, AudioError> {
         let capture = {
             let mut guard = self
                 .active
                 .lock()
                 .map_err(|_| AudioError::StreamBuild("내부 잠금 오류".into()))?;
-            guard.take().ok_or(AudioError::NotRecording)?
+            match guard.as_ref() {
+                Some(cap) if cap.session_id == expected_session_id => guard.take(),
+                _ => return Ok(None),
+            }
+        };
+        let Some(capture) = capture else {
+            return Ok(None);
         };
         capture.stop_flag.store(true, Ordering::SeqCst);
         capture
             .join_handle
             .join()
             .map_err(|_| AudioError::StreamBuild("녹음 스레드 종료 오류".into()))?
+            .map(Some)
     }
 
     pub fn cancel(&self) -> bool {

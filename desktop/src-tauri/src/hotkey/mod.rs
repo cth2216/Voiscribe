@@ -1,39 +1,35 @@
 use std::sync::{Arc, Mutex};
 
 use tauri::{AppHandle, Runtime};
-use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Shortcut, ShortcutState};
+use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
 
 pub const CANCEL_SHORTCUT: &str = "Escape";
-
-fn parse_shortcut_normalized(normalized: &str) -> Result<Shortcut, String> {
-    if normalized == "AltRight" {
-        return Ok(Shortcut::new(None, Code::AltRight));
-    }
-    normalized
-        .parse::<Shortcut>()
-        .map_err(|_| format!("지원하지 않는 단축키 형식입니다: {normalized}"))
-}
 
 fn is_modifier_token(token: &str) -> bool {
     matches!(token, "Control" | "Shift" | "Alt" | "Super")
 }
 
 fn is_allowed_standalone_key(key: &str) -> bool {
-    // Allow F1..F24 function keys
+    // Allow F1..F12 function keys (consistent with UI HotkeyRecorder)
     if let Some(rest) = key.strip_prefix('F') {
         if let Ok(n) = rest.parse::<u8>() {
-            if (1..=24).contains(&n) {
+            if (1..=12).contains(&n) {
                 return true;
             }
         }
     }
-    matches!(
-        key,
-        "AltRight" | "Pause" | "ScrollLock" | "PrintScreen" | "Insert"
-    )
+    matches!(key, "Pause" | "ScrollLock" | "PrintScreen" | "Insert")
 }
 
 pub fn normalize_hotkey_string(raw: &str) -> Result<String, String> {
+    let raw_compact = raw.to_ascii_lowercase().replace(' ', "");
+    if raw_compact == "rightalt" || raw_compact == "altright" || raw_compact == "한/영" {
+        return Err(
+            "단독 Right Alt는 Phase 2 저수준 훅에서 지원됩니다. 조합 단축키 또는 F1~F12를 선택해 주세요."
+                .to_string(),
+        );
+    }
+
     let parts: Vec<String> = raw
         .split('+')
         .map(|p| p.trim())
@@ -43,7 +39,6 @@ pub fn normalize_hotkey_string(raw: &str) -> Result<String, String> {
             "shift" => "Shift".to_string(),
             "alt" => "Alt".to_string(),
             "meta" | "win" | "super" => "Super".to_string(),
-            "rightalt" | "altright" | "한/영" => "AltRight".to_string(),
             "space" | " " => "Space".to_string(),
             "esc" | "escape" => "Escape".to_string(),
             other => {
@@ -81,7 +76,8 @@ pub fn normalize_hotkey_string(raw: &str) -> Result<String, String> {
     }
 
     let normalized = parts.join("+");
-    parse_shortcut_normalized(&normalized)
+    normalized
+        .parse::<Shortcut>()
         .map_err(|_| format!("지원하지 않는 단축키 형식입니다: {raw}"))?;
     Ok(normalized)
 }
@@ -115,7 +111,7 @@ impl HotkeyManager {
     }
 
     /// Registers a new global toggle hotkey. If registration of the new hotkey fails,
-    /// automatically rolls back and restores the previous hotkey so the user never loses it.
+    /// attempts to roll back to the previous hotkey and reports any rollback failure explicitly.
     pub fn register_toggle<R: Runtime, F>(
         &self,
         app: &AppHandle<R>,
@@ -126,7 +122,8 @@ impl HotkeyManager {
         F: Fn() + Send + Sync + 'static,
     {
         let normalized = normalize_hotkey_string(hotkey)?;
-        let shortcut = parse_shortcut_normalized(&normalized)
+        let shortcut: Shortcut = normalized
+            .parse()
             .map_err(|_| format!("단축키를 해석할 수 없습니다: {hotkey}"))?;
 
         let trigger = Arc::new(on_trigger);
@@ -138,7 +135,7 @@ impl HotkeyManager {
             .clone();
 
         if let Some(ref prev) = old {
-            if let Ok(prev_sc) = parse_shortcut_normalized(prev) {
+            if let Ok(prev_sc) = prev.parse::<Shortcut>() {
                 let _ = app.global_shortcut().unregister(prev_sc);
             }
         }
@@ -152,18 +149,24 @@ impl HotkeyManager {
                 }
             })
         {
-            // Roll back to previous hotkey if one existed
             if let Some(ref prev) = old {
-                if let Ok(prev_sc) = parse_shortcut_normalized(prev) {
+                if let Ok(prev_sc) = prev.parse::<Shortcut>() {
                     let trigger_prev = Arc::clone(&trigger);
-                    let _ = app.global_shortcut().on_shortcut(
+                    if let Err(rb_err) = app.global_shortcut().on_shortcut(
                         prev_sc,
                         move |_app, _shortcut, event| {
                             if event.state == ShortcutState::Pressed {
                                 trigger_prev();
                             }
                         },
-                    );
+                    ) {
+                        if let Ok(mut guard) = self.current_toggle.lock() {
+                            *guard = None;
+                        }
+                        return Err(format!(
+                            "전역 단축키({normalized}) 등록 실패({err}) 및 이전 단축키({prev}) 복구 실패({rb_err})"
+                        ));
+                    }
                 }
             }
             return Err(format!("전역 단축키({normalized}) 등록 실패: {err}"));
@@ -223,7 +226,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn normalizes_common_hotkeys_and_function_keys() {
+    fn normalizes_common_hotkeys_and_f1_to_f12() {
         assert_eq!(
             normalize_hotkey_string("Ctrl+Shift+Space").unwrap(),
             "Control+Shift+Space"
@@ -232,12 +235,17 @@ mod tests {
             normalize_hotkey_string("alt + shift + v").unwrap(),
             "Alt+Shift+V"
         );
-        assert_eq!(normalize_hotkey_string("F9").unwrap(), "F9");
-        assert_eq!(normalize_hotkey_string("RightAlt").unwrap(), "AltRight");
+        assert_eq!(normalize_hotkey_string("F1").unwrap(), "F1");
+        assert_eq!(normalize_hotkey_string("F12").unwrap(), "F12");
+        // F13+ rejected for consistency with F1~F12 limit
+        assert!(normalize_hotkey_string("F13").is_err());
     }
 
     #[test]
-    fn rejects_unmodified_regular_keys() {
+    fn rejects_standalone_right_alt_in_phase1_and_unmodified_regular_keys() {
+        let err = normalize_hotkey_string("RightAlt").unwrap_err();
+        assert!(err.contains("Phase 2"));
+        assert!(normalize_hotkey_string("AltRight").is_err());
         assert!(normalize_hotkey_string("A").is_err());
         assert!(normalize_hotkey_string("Space").is_err());
         assert!(normalize_hotkey_string("Ctrl").is_err());
@@ -247,7 +255,6 @@ mod tests {
     fn warns_on_korean_106_key_conflicts() {
         assert!(check_korean_hotkey_warning("Ctrl+Space").is_some());
         assert!(check_korean_hotkey_warning("RightAlt").is_some());
-        assert!(check_korean_hotkey_warning("AltRight").is_some());
         assert!(check_korean_hotkey_warning("Ctrl+Shift+Space").is_none());
     }
 }

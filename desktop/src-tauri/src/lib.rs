@@ -70,6 +70,7 @@ pub struct AppState {
     pub active_target: Mutex<ForegroundTarget>,
     pub recording_session_id: AtomicU64,
     pub processing: AtomicBool,
+    pub shutting_down: AtomicBool,
     pub last_result: Mutex<Option<LastDictationSummary>>,
 }
 
@@ -92,6 +93,7 @@ impl AppState {
             active_target: Mutex::new(ForegroundTarget::default()),
             recording_session_id: AtomicU64::new(0),
             processing: AtomicBool::new(false),
+            shutting_down: AtomicBool::new(false),
             last_result: Mutex::new(None),
         }
     }
@@ -122,12 +124,11 @@ fn show_error_overlay(state: &AppState, app: &AppHandle, message: String) {
 pub fn handle_toggle_recording(app: &AppHandle) {
     let state = app.state::<AppState>();
 
-    if state.processing.load(Ordering::SeqCst) {
+    if state.shutting_down.load(Ordering::SeqCst) || state.processing.load(Ordering::SeqCst) {
         return;
     }
 
-    if state.recorder.is_recording() {
-        let session_id = state.recording_session_id.load(Ordering::SeqCst);
+    if let Some(session_id) = state.recorder.active_session_id() {
         finish_recording_for_session(app, session_id);
     } else {
         start_recording(app);
@@ -136,6 +137,10 @@ pub fn handle_toggle_recording(app: &AppHandle) {
 
 fn start_recording(app: &AppHandle) {
     let state = app.state::<AppState>();
+
+    if state.shutting_down.load(Ordering::SeqCst) {
+        return;
+    }
 
     match state.secret_store.get_api_key() {
         Ok(Some(_)) => {}
@@ -181,6 +186,7 @@ fn start_recording(app: &AppHandle) {
     let level_msg_default = base_recording_msg.clone();
 
     let start_res = state.recorder.start(
+        session_id,
         max_secs,
         move |level| {
             let st = app_for_level.state::<AppState>();
@@ -244,11 +250,6 @@ pub fn handle_cancel_recording(app: &AppHandle) {
 
 fn finish_recording_for_session(app: &AppHandle, expected_session_id: u64) {
     let state = app.state::<AppState>();
-    if state.recording_session_id.load(Ordering::SeqCst) != expected_session_id {
-        return;
-    }
-
-    state.hotkeys.unregister_cancel_esc(app);
 
     if state
         .processing
@@ -258,9 +259,15 @@ fn finish_recording_for_session(app: &AppHandle, expected_session_id: u64) {
         return;
     }
 
-    let recorded = match state.recorder.stop() {
-        Ok(audio) => audio,
+    // Atomically verify session ID and take active capture inside AudioRecorder's single lock
+    let recorded = match state.recorder.stop_for_session(expected_session_id) {
+        Ok(Some(audio)) => audio,
+        Ok(None) => {
+            state.processing.store(false, Ordering::SeqCst);
+            return;
+        }
         Err(err) => {
+            state.hotkeys.unregister_cancel_esc(app);
             state.processing.store(false, Ordering::SeqCst);
             emit_recording_state(app, false);
             show_error_overlay(&state, app, err.to_string());
@@ -268,6 +275,7 @@ fn finish_recording_for_session(app: &AppHandle, expected_session_id: u64) {
         }
     };
 
+    state.hotkeys.unregister_cancel_esc(app);
     emit_recording_state(app, false);
 
     let cfg = state.current_config();
@@ -447,8 +455,20 @@ fn finish_recording_for_session(app: &AppHandle, expected_session_id: u64) {
     });
 }
 
-async fn flush_pending_remote_files(app: &AppHandle) {
+async fn graceful_shutdown_and_flush(app: &AppHandle) {
     let state = app.state::<AppState>();
+    // 1. Block any new recording/processing immediately
+    state.shutting_down.store(true, Ordering::SeqCst);
+    state.hotkeys.unregister_cancel_esc(app);
+    let _ = state.recorder.cancel();
+
+    // 2. Wait up to 5 seconds for any in-flight upload/transcription/cleanup to finish
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    while state.processing.load(Ordering::SeqCst) && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+
+    // 3. Flush any remaining tracked remote Gemini Files API objects
     let pending = state.remote_files.snapshot();
     if pending.is_empty() {
         return;
@@ -536,14 +556,21 @@ fn update_config(
     let saved = match state.config_store.save(&sanitized) {
         Ok(s) => s,
         Err(err) => {
-            // Roll back hotkey registration if persisting config.json failed
+            // Roll back hotkey registration if persisting config.json failed and report rollback failure if any
             if hotkey_changed {
                 let app_rollback = app.clone();
-                let _ = state
-                    .hotkeys
-                    .register_toggle(&app, &prev.hotkey, move || {
-                        handle_toggle_recording(&app_rollback);
-                    });
+                if let Err(rb_err) =
+                    state
+                        .hotkeys
+                        .register_toggle(&app, &prev.hotkey, move || {
+                            handle_toggle_recording(&app_rollback);
+                        })
+                {
+                    return Err(format!(
+                        "{err} (이전 단축키 '{}' 복구도 실패했습니다: {rb_err})",
+                        prev.hotkey
+                    ));
+                }
             }
             return Err(err.to_string());
         }
@@ -599,7 +626,7 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
             "quit" => {
                 let app_exit = app.clone();
                 tauri::async_runtime::spawn(async move {
-                    flush_pending_remote_files(&app_exit).await;
+                    graceful_shutdown_and_flush(&app_exit).await;
                     app_exit.exit(0);
                 });
             }

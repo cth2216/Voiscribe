@@ -66,6 +66,13 @@ impl Default for ClipboardGuardFlags {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BoundedReadResult {
+    Found(Vec<u8>),
+    NotPresent,
+    ExceededLimit,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClipboardFormatEntry {
     pub format_id: u32,
     pub bytes: Vec<u8>,
@@ -76,21 +83,38 @@ pub struct ClipboardSnapshot {
     pub entries: Vec<ClipboardFormatEntry>,
     pub total_bytes: usize,
     pub exceeded_limit: bool,
+    pub was_originally_empty: bool,
 }
 
 impl ClipboardSnapshot {
-    pub fn try_push(&mut self, format_id: u32, bytes: Vec<u8>, max_bytes: usize) -> bool {
-        if self.total_bytes.saturating_add(bytes.len()) > max_bytes {
-            self.exceeded_limit = true;
-            return false;
+    pub fn apply_read_result(
+        &mut self,
+        format_id: u32,
+        read: BoundedReadResult,
+        max_bytes: usize,
+    ) {
+        match read {
+            BoundedReadResult::NotPresent => {}
+            BoundedReadResult::ExceededLimit => {
+                self.exceeded_limit = true;
+            }
+            BoundedReadResult::Found(bytes) => {
+                if self.total_bytes.saturating_add(bytes.len()) > max_bytes {
+                    self.exceeded_limit = true;
+                    return;
+                }
+                self.total_bytes += bytes.len();
+                self.entries.push(ClipboardFormatEntry { format_id, bytes });
+            }
         }
-        self.total_bytes += bytes.len();
-        self.entries.push(ClipboardFormatEntry { format_id, bytes });
-        true
     }
 
-    pub fn is_restorable(&self) -> bool {
-        !self.entries.is_empty() && !self.exceeded_limit
+    pub fn finalize_empty_flag(&mut self, any_format_existed: bool) {
+        self.was_originally_empty = !any_format_existed && !self.exceeded_limit;
+    }
+
+    pub fn can_restore_or_clear(&self) -> bool {
+        !self.exceeded_limit && (!self.entries.is_empty() || self.was_originally_empty)
     }
 }
 
@@ -133,9 +157,9 @@ pub fn resolve_paste_shortcut(
 pub fn should_restore_clipboard(
     expected_sequence: u32,
     current_sequence: u32,
-    has_restorable_snapshot: bool,
+    can_restore_or_clear: bool,
 ) -> bool {
-    has_restorable_snapshot && expected_sequence == current_sequence
+    can_restore_or_clear && expected_sequence == current_sequence
 }
 
 pub fn should_skip_auto_paste(target: &ForegroundTarget, current_foreground_hwnd: isize) -> bool {
@@ -159,8 +183,8 @@ mod win_impl {
         GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
     };
     use windows_sys::Win32::System::DataExchange::{
-        CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber,
-        OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
+        CloseClipboard, CountClipboardFormats, EmptyClipboard, GetClipboardData,
+        GetClipboardSequenceNumber, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
     };
     use windows_sys::Win32::System::Memory::{
         GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE,
@@ -180,9 +204,9 @@ mod win_impl {
 
     use super::{
         is_terminal_process, resolve_paste_shortcut, should_restore_clipboard,
-        should_skip_auto_paste, ClipboardGuardFlags, ClipboardSnapshot, ForegroundTarget,
-        InjectionOutcome, PasteShortcut, CLIPBOARD_HTML_FORMAT_NAME, CLIPBOARD_RESTORE_DELAY_MS,
-        MAX_CLIPBOARD_SNAPSHOT_BYTES,
+        should_skip_auto_paste, BoundedReadResult, ClipboardGuardFlags, ClipboardSnapshot,
+        ForegroundTarget, InjectionOutcome, PasteShortcut, CLIPBOARD_HTML_FORMAT_NAME,
+        CLIPBOARD_RESTORE_DELAY_MS, MAX_CLIPBOARD_SNAPSHOT_BYTES,
     };
     use crate::storage::TerminalPasteMode;
 
@@ -190,16 +214,25 @@ mod win_impl {
     const CF_UNICODETEXT: u32 = 13;
     const CF_HDROP: u32 = 15;
 
+    enum AtomicWriteStatus {
+        Written {
+            snapshot: ClipboardSnapshot,
+            sequence: u32,
+        },
+        SkippedOversizedOriginal,
+    }
+
     fn to_wide_null(s: &str) -> Vec<u16> {
         OsStr::new(s).encode_wide().chain(Some(0)).collect()
     }
 
-    fn query_process_elevation(process_handle: HANDLE) -> bool {
+    /// Fail-closed elevation check: any failure in `OpenProcessToken` or `GetTokenInformation`
+    /// treats the target process as elevated so `SendInput` is never attempted against UIPI-protected windows.
+    fn query_process_elevation_fail_closed(process_handle: HANDLE) -> bool {
         unsafe {
             let mut token: HANDLE = ptr::null_mut();
             if OpenProcessToken(process_handle, TOKEN_QUERY, &mut token) == 0 {
-                // ACCESS_DENIED on OpenProcessToken indicates a higher-privilege (elevated/UIPI) process
-                return GetLastError() == ERROR_ACCESS_DENIED;
+                return true;
             }
             let mut elevation = TOKEN_ELEVATION { TokenIsElevated: 0 };
             let mut ret_len: u32 = 0;
@@ -211,7 +244,10 @@ mod win_impl {
                 &mut ret_len,
             );
             CloseHandle(token);
-            ok != 0 && elevation.TokenIsElevated != 0
+            if ok == 0 {
+                return true;
+            }
+            elevation.TokenIsElevated != 0
         }
     }
 
@@ -226,6 +262,7 @@ mod win_impl {
             if pid == 0 {
                 return ForegroundTarget {
                     hwnd: hwnd as isize,
+                    is_elevated: true, // Fail-closed when PID cannot be resolved
                     ..Default::default()
                 };
             }
@@ -237,11 +274,11 @@ mod win_impl {
                     hwnd: hwnd as isize,
                     process_name: None,
                     is_terminal: false,
-                    is_elevated: err == ERROR_ACCESS_DENIED,
+                    is_elevated: err == ERROR_ACCESS_DENIED || err != 0,
                 };
             }
 
-            let is_elevated = query_process_elevation(handle);
+            let is_elevated = query_process_elevation_fail_closed(handle);
 
             let mut buf = vec![0u16; 1024];
             let mut size = buf.len() as u32;
@@ -353,24 +390,28 @@ mod win_impl {
         }
     }
 
-    /// Reads raw bytes for a clipboard format strictly bounded by `GlobalSize`.
-    fn read_clipboard_format_bounded(format: u32, max_bytes: usize) -> Option<Vec<u8>> {
+    /// Reads raw bytes for a clipboard format strictly bounded by `GlobalSize`,
+    /// distinguishing `ExceededLimit` from `NotPresent`.
+    fn read_clipboard_format_bounded(format: u32, max_bytes: usize) -> BoundedReadResult {
         unsafe {
             let handle = GetClipboardData(format);
             if handle.is_null() {
-                return None;
+                return BoundedReadResult::NotPresent;
             }
             let size = GlobalSize(handle);
-            if size == 0 || size > max_bytes {
-                return None;
+            if size == 0 {
+                return BoundedReadResult::NotPresent;
+            }
+            if size > max_bytes {
+                return BoundedReadResult::ExceededLimit;
             }
             let ptr = GlobalLock(handle) as *const u8;
             if ptr.is_null() {
-                return None;
+                return BoundedReadResult::ExceededLimit;
             }
             let bytes = std::slice::from_raw_parts(ptr, size).to_vec();
             GlobalUnlock(handle);
-            Some(bytes)
+            BoundedReadResult::Found(bytes)
         }
     }
 
@@ -389,7 +430,6 @@ mod win_impl {
             GlobalUnlock(hmem);
 
             if SetClipboardData(format, hmem).is_null() {
-                // Ownership was NOT transferred to Windows -> must free to avoid leak
                 GlobalFree(hmem);
                 return Err(format!("클립보드 포맷({format}) 기록 실패"));
             }
@@ -407,6 +447,24 @@ mod win_impl {
         }
     }
 
+    fn restore_snapshot_locked(snapshot: &ClipboardSnapshot) -> bool {
+        unsafe {
+            if EmptyClipboard() == 0 {
+                return false;
+            }
+        }
+        if snapshot.was_originally_empty {
+            return true;
+        }
+        let mut all_ok = true;
+        for entry in &snapshot.entries {
+            if set_clipboard_bytes(entry.format_id, &entry.bytes).is_err() {
+                all_ok = false;
+            }
+        }
+        all_ok
+    }
+
     /// Captures a bounded multi-format snapshot (text, HTML, image, files, and existing privacy flags)
     /// while the caller already holds `ClipboardLock`.
     fn snapshot_clipboard_locked(
@@ -415,6 +473,7 @@ mod win_impl {
         html_fmt: u32,
     ) -> ClipboardSnapshot {
         let mut snap = ClipboardSnapshot::default();
+        let existing_count = unsafe { CountClipboardFormats() };
         let formats = [
             CF_UNICODETEXT,
             html_fmt,
@@ -429,23 +488,35 @@ mod win_impl {
                 continue;
             }
             let remaining = MAX_CLIPBOARD_SNAPSHOT_BYTES.saturating_sub(snap.total_bytes);
-            if remaining == 0 {
-                snap.exceeded_limit = true;
+            let read_res = if remaining == 0 {
+                // Check if this format exists; if so, it exceeds our cap
+                if unsafe { GetClipboardData(fmt) }.is_null() {
+                    BoundedReadResult::NotPresent
+                } else {
+                    BoundedReadResult::ExceededLimit
+                }
+            } else {
+                read_clipboard_format_bounded(fmt, remaining)
+            };
+            snap.apply_read_result(fmt, read_res, MAX_CLIPBOARD_SNAPSHOT_BYTES);
+            if snap.exceeded_limit {
                 break;
             }
-            if let Some(bytes) = read_clipboard_format_bounded(fmt, remaining) {
-                snap.try_push(fmt, bytes, MAX_CLIPBOARD_SNAPSHOT_BYTES);
-            }
         }
+
+        // If formats existed on the clipboard that we could not capture at all (e.g. opaque binary formats),
+        // treat as incomplete so we don't silently destroy user clipboard data.
+        if existing_count > 0 && snap.entries.is_empty() && !snap.exceeded_limit {
+            snap.exceeded_limit = true;
+        }
+        snap.finalize_empty_flag(existing_count > 0);
         snap
     }
 
-    /// Atomically snapshots the current clipboard and writes the protected dictation text
-    /// inside a single `OpenClipboard` lock.
-    fn atomic_snapshot_and_write(
-        owner: HWND,
-        text: &str,
-    ) -> Result<(ClipboardSnapshot, u32), String> {
+    /// Atomically snapshots the current clipboard and writes privacy flags BEFORE `CF_UNICODETEXT`
+    /// inside a single `OpenClipboard` lock. On any write error, immediately restores the original
+    /// snapshot inside the same lock before returning `Err`.
+    fn atomic_snapshot_and_write(owner: HWND, text: &str) -> Result<AtomicWriteStatus, String> {
         let flags = ClipboardGuardFlags::default();
         let hist_fmt = register_format_required(flags.exclude_history_format)?;
         let cloud_fmt = register_format_required(flags.exclude_cloud_monitor_format)?;
@@ -458,6 +529,10 @@ mod win_impl {
             ClipboardLock::acquire(owner).ok_or_else(|| "클립보드를 열 수 없습니다.".to_string())?;
 
         let snapshot = snapshot_clipboard_locked(hist_fmt, cloud_fmt, html_fmt);
+        if snapshot.exceeded_limit {
+            // Never overwrite an oversized or uncapturable user clipboard
+            return Ok(AtomicWriteStatus::SkippedOversizedOriginal);
+        }
 
         unsafe {
             if EmptyClipboard() == 0 {
@@ -468,21 +543,34 @@ mod win_impl {
         let wide = to_wide_null(text);
         let byte_slice =
             unsafe { std::slice::from_raw_parts(wide.as_ptr() as *const u8, wide.len() * 2) };
-        set_clipboard_bytes(CF_UNICODETEXT, byte_slice)?;
-        set_clipboard_bytes(hist_fmt, &flags.exclude_history_value.to_le_bytes())?;
-        set_clipboard_bytes(cloud_fmt, &flags.exclude_cloud_monitor_value.to_le_bytes())?;
+
+        // Write privacy protection flags BEFORE CF_UNICODETEXT
+        let write_all = set_clipboard_bytes(hist_fmt, &flags.exclude_history_value.to_le_bytes())
+            .and_then(|()| {
+                set_clipboard_bytes(cloud_fmt, &flags.exclude_cloud_monitor_value.to_le_bytes())
+            })
+            .and_then(|()| set_clipboard_bytes(CF_UNICODETEXT, byte_slice));
+
+        if let Err(err) = write_all {
+            let _ = restore_snapshot_locked(&snapshot);
+            return Err(err);
+        }
 
         let seq = unsafe { GetClipboardSequenceNumber() };
-        Ok((snapshot, seq))
+        Ok(AtomicWriteStatus::Written {
+            snapshot,
+            sequence: seq,
+        })
     }
 
-    /// Atomically verifies clipboard sequence number and restores the snapshot inside a single lock.
+    /// Atomically verifies clipboard sequence number and restores the snapshot (or clears an
+    /// originally empty clipboard) inside a single lock.
     fn atomic_verify_and_restore(
         owner: HWND,
         expected_seq: u32,
         snapshot: &ClipboardSnapshot,
     ) -> bool {
-        if !snapshot.is_restorable() {
+        if !snapshot.can_restore_or_clear() {
             return false;
         }
         let Some(_lock) = ClipboardLock::acquire(owner) else {
@@ -490,22 +578,11 @@ mod win_impl {
         };
 
         let current_seq = unsafe { GetClipboardSequenceNumber() };
-        if !should_restore_clipboard(expected_seq, current_seq, snapshot.is_restorable()) {
+        if !should_restore_clipboard(expected_seq, current_seq, snapshot.can_restore_or_clear()) {
             return false;
         }
 
-        unsafe {
-            if EmptyClipboard() == 0 {
-                return false;
-            }
-        }
-        let mut all_ok = true;
-        for entry in &snapshot.entries {
-            if set_clipboard_bytes(entry.format_id, &entry.bytes).is_err() {
-                all_ok = false;
-            }
-        }
-        all_ok
+        restore_snapshot_locked(snapshot)
     }
 
     fn key_input(vk: u16, flags: u32) -> INPUT {
@@ -613,15 +690,25 @@ mod win_impl {
         let current_fg = unsafe { GetForegroundWindow() as isize };
 
         // If target HWND is unknown, UAC elevated (UIPI), or focus was lost:
-        // NEVER invoke SendInput and DO NOT restore clipboard (keep dictated text ready for manual paste).
+        // NEVER invoke SendInput and DO NOT restore clipboard.
         if should_skip_auto_paste(target, current_fg) {
             return match write_result {
-                Ok(_) => InjectionOutcome {
+                Ok(AtomicWriteStatus::Written { .. }) => InjectionOutcome {
                     method: "clipboard_only".to_string(),
                     clipboard_only: true,
                     failed: false,
                     notice: Some("클립보드에 복사됨 (Ctrl+V로 붙여넣으세요)".to_string()),
                     clipboard_restored: false,
+                },
+                Ok(AtomicWriteStatus::SkippedOversizedOriginal) => InjectionOutcome {
+                    method: "clipboard_preserved_oversized".to_string(),
+                    clipboard_only: false,
+                    failed: true,
+                    notice: Some(
+                        "기존 클립보드(10MB 초과/특수 포맷) 보호를 위해 덮어쓰기를 생략했습니다. 일반 입력창에서 다시 시도해 주세요."
+                            .to_string(),
+                    ),
+                    clipboard_restored: true,
                 },
                 Err(err) => InjectionOutcome {
                     method: "clipboard_failed".to_string(),
@@ -633,58 +720,86 @@ mod win_impl {
             };
         }
 
-        if let Ok((snapshot, expected_seq)) = write_result {
-            let shortcut = resolve_paste_shortcut(target.is_terminal, terminal_mode);
-            if send_paste_shortcut(shortcut) {
-                thread::sleep(Duration::from_millis(CLIPBOARD_RESTORE_DELAY_MS));
-                let restored = atomic_verify_and_restore(owner_hwnd, expected_seq, &snapshot);
-                return InjectionOutcome {
-                    method: format!("paste_{shortcut:?}"),
-                    clipboard_only: false,
+        match write_result {
+            Ok(AtomicWriteStatus::Written {
+                snapshot,
+                sequence: expected_seq,
+            }) => {
+                let shortcut = resolve_paste_shortcut(target.is_terminal, terminal_mode);
+                if send_paste_shortcut(shortcut) {
+                    thread::sleep(Duration::from_millis(CLIPBOARD_RESTORE_DELAY_MS));
+                    let restored = atomic_verify_and_restore(owner_hwnd, expected_seq, &snapshot);
+                    return InjectionOutcome {
+                        method: format!("paste_{shortcut:?}"),
+                        clipboard_only: false,
+                        failed: false,
+                        notice: None,
+                        clipboard_restored: restored,
+                    };
+                }
+
+                if send_unicode_fallback(text) {
+                    let restored = atomic_verify_and_restore(owner_hwnd, expected_seq, &snapshot);
+                    return InjectionOutcome {
+                        method: "send_input_unicode".to_string(),
+                        clipboard_only: false,
+                        failed: false,
+                        notice: None,
+                        clipboard_restored: restored,
+                    };
+                }
+
+                InjectionOutcome {
+                    method: "clipboard_only".to_string(),
+                    clipboard_only: true,
                     failed: false,
-                    notice: None,
-                    clipboard_restored: restored,
-                };
+                    notice: Some("클립보드에 복사됨 (Ctrl+V로 붙여넣으세요)".to_string()),
+                    clipboard_restored: false,
+                }
             }
-
-            // Paste SendInput failed -> try unicode typing fallback, otherwise keep clipboard text
-            if send_unicode_fallback(text) {
-                let restored = atomic_verify_and_restore(owner_hwnd, expected_seq, &snapshot);
-                return InjectionOutcome {
-                    method: "send_input_unicode".to_string(),
-                    clipboard_only: false,
-                    failed: false,
-                    notice: None,
-                    clipboard_restored: restored,
-                };
+            Ok(AtomicWriteStatus::SkippedOversizedOriginal) => {
+                // Preserve oversized/uncapturable original clipboard and type via KEYEVENTF_UNICODE
+                if send_unicode_fallback(text) {
+                    InjectionOutcome {
+                        method: "send_input_unicode_preserve_clipboard".to_string(),
+                        clipboard_only: false,
+                        failed: false,
+                        notice: None,
+                        clipboard_restored: true,
+                    }
+                } else {
+                    InjectionOutcome {
+                        method: "injection_failed".to_string(),
+                        clipboard_only: false,
+                        failed: true,
+                        notice: Some(
+                            "기존 클립보드 보호 중 직접 입력에 실패했습니다.".to_string(),
+                        ),
+                        clipboard_restored: true,
+                    }
+                }
             }
-
-            return InjectionOutcome {
-                method: "clipboard_only".to_string(),
-                clipboard_only: true,
-                failed: false,
-                notice: Some("클립보드에 복사됨 (Ctrl+V로 붙여넣으세요)".to_string()),
-                clipboard_restored: false,
-            };
-        }
-
-        // Clipboard write failed -> try SendInput(KEYEVENTF_UNICODE) directly
-        if send_unicode_fallback(text) {
-            return InjectionOutcome {
-                method: "send_input_unicode".to_string(),
-                clipboard_only: false,
-                failed: false,
-                notice: None,
-                clipboard_restored: false,
-            };
-        }
-
-        InjectionOutcome {
-            method: "injection_failed".to_string(),
-            clipboard_only: false,
-            failed: true,
-            notice: Some("텍스트 자동 입력 및 클립보드 복사에 실패했습니다.".to_string()),
-            clipboard_restored: false,
+            Err(_) => {
+                if send_unicode_fallback(text) {
+                    InjectionOutcome {
+                        method: "send_input_unicode".to_string(),
+                        clipboard_only: false,
+                        failed: false,
+                        notice: None,
+                        clipboard_restored: false,
+                    }
+                } else {
+                    InjectionOutcome {
+                        method: "injection_failed".to_string(),
+                        clipboard_only: false,
+                        failed: true,
+                        notice: Some(
+                            "텍스트 자동 입력 및 클립보드 복사에 실패했습니다.".to_string(),
+                        ),
+                        clipboard_restored: false,
+                    }
+                }
+            }
         }
     }
 }
@@ -733,22 +848,36 @@ mod tests {
 
     #[test]
     fn bounded_utf16_decoding_handles_missing_null_terminator() {
-        // Non-null-terminated UTF-16LE bytes for "AB"
         let raw = [0x41u8, 0x00, 0x42, 0x00];
         assert_eq!(decode_bounded_utf16_bytes(&raw), "AB");
 
-        // Stops at first null
         let with_null = [0x41u8, 0x00, 0x00, 0x00, 0x42, 0x00];
         assert_eq!(decode_bounded_utf16_bytes(&with_null), "A");
     }
 
     #[test]
-    fn snapshot_enforces_size_limit_for_multi_format_clipboard() {
-        let mut snap = ClipboardSnapshot::default();
-        assert!(snap.try_push(13, vec![1u8; 6], 10));
-        assert!(snap.is_restorable());
-        assert!(!snap.try_push(8, vec![2u8; 6], 10));
-        assert!(!snap.is_restorable());
+    fn snapshot_distinguishes_exceeded_limit_and_originally_empty_clipboard() {
+        // ExceededLimit directly marks snapshot as un-restorable
+        let mut oversized = ClipboardSnapshot::default();
+        oversized.apply_read_result(8, BoundedReadResult::ExceededLimit, 10);
+        oversized.finalize_empty_flag(true);
+        assert!(oversized.exceeded_limit);
+        assert!(!oversized.can_restore_or_clear());
+
+        // Originally empty clipboard is marked so paste cleanup empties dictated text
+        let mut empty = ClipboardSnapshot::default();
+        empty.apply_read_result(13, BoundedReadResult::NotPresent, 10);
+        empty.finalize_empty_flag(false);
+        assert!(empty.was_originally_empty);
+        assert!(empty.can_restore_or_clear());
+
+        // Multi-format cumulative overflow
+        let mut multi = ClipboardSnapshot::default();
+        multi.apply_read_result(13, BoundedReadResult::Found(vec![1u8; 6]), 10);
+        assert!(multi.can_restore_or_clear());
+        multi.apply_read_result(8, BoundedReadResult::Found(vec![2u8; 6]), 10);
+        assert!(multi.exceeded_limit);
+        assert!(!multi.can_restore_or_clear());
     }
 
     #[test]
@@ -768,8 +897,8 @@ mod tests {
             is_elevated: false,
             ..Default::default()
         };
-        assert!(should_skip_auto_paste(&normal, 200)); // focus lost
-        assert!(!should_skip_auto_paste(&normal, 100)); // safe to auto-paste
+        assert!(should_skip_auto_paste(&normal, 200));
+        assert!(!should_skip_auto_paste(&normal, 100));
     }
 
     #[test]

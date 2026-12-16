@@ -7,8 +7,6 @@ interface HotkeyRecorderProps {
 }
 
 const ALLOWED_STANDALONE_KEYS = new Set([
-  "RightAlt",
-  "AltRight",
   "Pause",
   "ScrollLock",
   "PrintScreen",
@@ -16,7 +14,7 @@ const ALLOWED_STANDALONE_KEYS = new Set([
 ]);
 
 function isFunctionKey(key: string): boolean {
-  return /^F([1-9]|1[0-9]|2[0-4])$/.test(key);
+  return /^F([1-9]|1[0-2])$/.test(key);
 }
 
 type FormatResult =
@@ -26,7 +24,11 @@ type FormatResult =
 
 function formatKeyFromEvent(e: KeyboardEvent<HTMLButtonElement>): FormatResult {
   if (e.code === "AltRight") {
-    return { kind: "combo", value: "RightAlt" };
+    return {
+      kind: "error",
+      message:
+        "단독 Right Alt는 Phase 2 저수준 훅에서 지원됩니다. 조합 단축키 또는 F1~F12를 선택해 주세요.",
+    };
   }
 
   if (
