@@ -245,19 +245,16 @@ class UsageHistoryStore(
     }
 
     /**
-     * Selectively recovers corrupt files WITHOUT allowing monthly cap bypass:
-     * - If `usage_events.json` is corrupt while `budget_ledger.json` is valid: backs up and resets `usage_events.json`.
-     * - If `budget_ledger.json` is corrupt: rebuilds from validated non-empty `usage_events.json` ONLY;
-     *   if prior spend cannot be proven (missing/empty/corrupt `usage_events.json`), refuses to reset to
-     *   an empty ledger and throws [StorageCorruptException] so fail-closed protection stays active.
+     * Selectively recovers corrupt `usage_events.json` while preserving valid `budget_ledger.json`.
+     * If `budget_ledger.json` itself is corrupt, refuses to rebuild from `usage_events.json` alone
+     * (which would lose `__remote_sync_floor__` and provisional costs) and keeps fail-closed protection
+     * by throwing [StorageCorruptException].
      */
     fun recoverCorruptUsageFiles(): List<String> = lock.withLock {
         val stamp = Instant.now().epochSecond
         val backedUp = mutableListOf<String>()
-        var usageWasCorrupt = false
 
         if (usageFile.exists() && runCatching { listUsageEvents().forEach { validateUsageEvent(it) } }.isFailure) {
-            usageWasCorrupt = true
             val bakName = "${usageFile.name}.corrupt.$stamp.bak"
             usageFile.renameTo(File(usageFile.parentFile, bakName))
             saveUsageEvents(emptyList())
@@ -271,30 +268,9 @@ class UsageHistoryStore(
             }.isFailure
 
             if (ledgerCorrupt) {
-                val validEvents = if (!usageWasCorrupt && usageFile.exists()) {
-                    runCatching {
-                        val list = listUsageEvents()
-                        list.forEach { validateUsageEvent(it) }
-                        list
-                    }.getOrNull()
-                } else {
-                    null
-                }
-
-                if (validEvents.isNullOrEmpty()) {
-                    throw StorageCorruptException(
-                        "유효한 사용량 기록으로 이전 지출을 증명할 수 없어 손상된 예산 원장을 빈 원장으로 초기화하지 않았습니다. 월간 한도 보호를 위해 API 차단을 유지합니다.",
-                    )
-                }
-
-                val rebuilt = BudgetLedger()
-                for (ev in validEvents) {
-                    rebuilt.entries[ev.eventId] = BudgetLedgerEntry(ev.monthKey, ev.estimatedCostUsd)
-                }
-                val bakName = "${ledgerFile.name}.corrupt.$stamp.bak"
-                ledgerFile.renameTo(File(ledgerFile.parentFile, bakName))
-                saveBudgetLedger(rebuilt)
-                backedUp.add(bakName)
+                throw StorageCorruptException(
+                    "예산 원장(budget_ledger.json)이 손상되어 자동 초기화하지 않았습니다. 원격 동기화 합계와 임시 비용 유실 방지를 위해 API 차단을 유지합니다.",
+                )
             }
         }
         backedUp

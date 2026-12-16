@@ -104,13 +104,18 @@ class BudgetAndDictionaryTest {
             }
             assertTrue("Corrupt ledger remains blocked fail-closed", runCatching { store.loadBudgetLedger() }.isFailure)
 
-            // 3. When valid non-empty usage_events exist, recovery rebuilds ledger preserving known costs
+            // 3. Even when valid usage_events exist, corrupt budget_ledger.json stays fail-closed
+            //    so __remote_sync_floor__ and provisional spend are never silently dropped
             store.usageFile.writeText(
-                """[{"eventId":"ev-1","deviceId":"d1","createdAt":"2026-12-17T01:00:00Z","monthKey":"2026-12","platform":"android","mode":"light","model":"gemini-3.8-flash","wordCount":5,"charCount":15,"audioDurationSec":2.0,"sttLatencyMs":100,"polishLatencyMs":50,"sttInputTokens":100,"sttOutputTokens":10,"polishInputTokens":50,"polishOutputTokens":10,"estimatedCostUsd":4.25,"status":"ok"}]""",
+                """[{"eventId":"ev-1","deviceId":"d1","createdAt":"2026-12-16T01:00:00Z","monthKey":"2026-12","platform":"android","mode":"light","model":"gemini-3.8-flash","wordCount":5,"charCount":15,"audioDurationSec":2.0,"sttLatencyMs":100,"polishLatencyMs":50,"sttInputTokens":100,"sttOutputTokens":10,"polishInputTokens":50,"polishOutputTokens":10,"estimatedCostUsd":4.25,"status":"ok"}]""",
             )
-            val backups = store.recoverCorruptUsageFiles()
-            assertEquals(1, backups.size)
-            assertEquals(4.25, store.monthlyBudgetSpentUsd("2026-12"), 1e-6)
+            try {
+                store.recoverCorruptUsageFiles()
+                fail("Corrupt budget_ledger.json must remain fail-closed even when usage_events exists")
+            } catch (_: StorageCorruptException) {
+                // expected
+            }
+            assertTrue(runCatching { store.loadBudgetLedger() }.isFailure)
 
             // 4. Streaming 2MiB reader rejects oversized SAF input
             val oversized = ByteArray(1024) { 'a'.code.toByte() }

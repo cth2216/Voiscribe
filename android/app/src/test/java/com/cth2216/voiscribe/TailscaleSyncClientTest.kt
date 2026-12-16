@@ -303,18 +303,21 @@ class TailscaleSyncClientTest {
         assertTrue("Oversized payload must split into multiple batches instead of dropping", batches.size >= 2)
         assertEquals(6, batches.sumOf { it.usageEvents.size })
 
-        // Repeated cursor must fail explicitly with SyncException (never silent success)
+        // Per-stream repeated cursor (usage repeats even while history advances) must fail immediately
         val bearerToken = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
+        var callCount = 0
         val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
         server.createContext("/api/v1/sync") { ex ->
             val ignored = ex.requestBody.readBytes()
             assertTrue(ignored.isNotEmpty())
+            callCount++
             val stuckResp = SyncPayload(
                 schemaVersion = 1,
                 deviceId = "win-vivo",
                 sentAt = "2026-12-17T03:00:00Z",
                 truncated = true,
-                nextUsageCursor = SyncPageCursor("2026-12-17T02:00:00Z", "stuck-id"),
+                nextUsageCursor = SyncPageCursor("2026-12-17T02:00:00Z", "stuck-usage-id"),
+                nextHistoryCursor = SyncPageCursor("2026-12-17T02:00:00Z", "advancing-hist-$callCount"),
             )
             val bytes = json.encodeToString(stuckResp).toByteArray(Charsets.UTF_8)
             ex.sendResponseHeaders(200, bytes.size.toLong())
@@ -326,18 +329,19 @@ class TailscaleSyncClientTest {
             val dictStore = DictionaryStore(File(dir, "dictionary.json"))
             val usageStore = UsageHistoryStore(dir)
             try {
-                TailscaleSyncClient(maxPages = 3).syncWithPeer(
+                TailscaleSyncClient(maxPages = 5).syncWithPeer(
                     host = "127.0.0.1",
                     port = server.address.port,
                     bearerToken = bearerToken,
                     localDeviceId = "android-s24",
-                    syncHistory = false,
+                    syncHistory = true,
                     dictionaryStore = dictStore,
                     usageHistoryStore = usageStore,
                 )
-                fail("Incomplete/stuck pagination must throw SyncException")
+                fail("Repeated single-stream cursor must throw SyncException immediately")
             } catch (e: SyncException) {
-                assertTrue(e.message!!.contains("일부 페이지만 완료"))
+                assertTrue(e.message!!.contains("반복"))
+                assertEquals("Must stop on 2nd page when usage cursor repeats", 2, callCount)
             }
         } finally {
             server.stop(0)

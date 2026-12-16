@@ -50,6 +50,17 @@ class SecurityAndAudioTest {
         val syncCipher = vault.rawCiphertextForTest("sync")!!
         vault.overwriteRawCiphertextForTest("gemini", syncCipher)
         assertNull("Cross-slot ciphertext substitution must fail AAD check", vault.getGeminiApiKey())
+
+        // Legacy no-AAD ciphertext migrates transparently to AAD-bound ciphertext on read
+        val legacyNoAadCipher = crypto.encrypt("AIzaSyLegacyKey1234567890", ByteArray(0))
+        vault.overwriteRawCiphertextForTest("gemini", legacyNoAadCipher)
+        assertEquals("AIzaSyLegacyKey1234567890", vault.getGeminiApiKey())
+        val upgradedCipher = vault.rawCiphertextForTest("gemini")!!
+        assertNotEquals("Legacy ciphertext must be re-encrypted with slot AAD", legacyNoAadCipher, upgradedCipher)
+        assertTrue(
+            "Upgraded ciphertext must fail empty-AAD decryption",
+            runCatching { crypto.decrypt(upgradedCipher, ByteArray(0)) }.isFailure,
+        )
     }
 
     @Test

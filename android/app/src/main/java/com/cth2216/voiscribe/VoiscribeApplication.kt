@@ -61,14 +61,27 @@ class VoiscribeAppContainer(context: Context) {
 
     /**
      * Verifies peer health FIRST, and ONLY AFTER health succeeds atomically updates
-     * SecretVault + SettingsRepository under [syncMutex]. On failure, existing pairing stays intact.
+     * SecretVault + SettingsRepository under [syncMutex]. Rolls back SecretVault if
+     * SettingsRepository write fails so host/token can never diverge.
      */
     suspend fun pairAtomically(pairingUri: String): Result<SyncHealthResponse> = runCatching {
         val parsed = PairingUriParser.parse(pairingUri)
         val health = syncClient.checkHealth(parsed.host, parsed.port, parsed.token)
         syncMutex.withLock {
+            val previousToken = secretVault.getSyncBearerToken()
             secretVault.saveSyncBearerToken(parsed.token)
-            settingsRepository.savePairing(parsed.host, parsed.port, health.deviceId)
+            try {
+                settingsRepository.savePairing(parsed.host, parsed.port, health.deviceId)
+            } catch (e: Exception) {
+                runCatching {
+                    if (previousToken.isNullOrBlank()) {
+                        secretVault.clearSyncBearerToken()
+                    } else {
+                        secretVault.saveSyncBearerToken(previousToken)
+                    }
+                }
+                throw e
+            }
         }
         notifyDataChanged()
         health

@@ -240,7 +240,10 @@ object OverlayCoordinator {
             recordingStartTarget = VoiscribeAccessibilityService.currentFocusTarget()
             val mgr = recorder ?: AudioRecorderManager(appContext).also { recorder = it }
 
-            startMicForegroundService(appContext)
+            if (!startMicForegroundService(appContext)) {
+                recordingStartTarget = null
+                return@launch
+            }
             _phase.value = DictationPhase.Recording(elapsedSec = 0, countdownSec = null)
 
             val started = mgr.start(
@@ -404,19 +407,27 @@ object OverlayCoordinator {
         }
     }
 
-    private fun startMicForegroundService(context: Context) {
+    private fun startMicForegroundService(context: Context): Boolean {
         val intent = Intent(context, RecordingForegroundService::class.java)
-        try {
+        return try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 context.startForegroundService(intent)
             } else {
                 context.startService(intent)
             }
+            true
+        } catch (_: SecurityException) {
+            onForegroundServiceFailed(
+                context,
+                "마이크 포그라운드 서비스 권한이 없어 녹음을 중단했습니다. 마이크 권한을 확인해 주세요.",
+            )
+            false
         } catch (_: IllegalStateException) {
             onForegroundServiceFailed(
                 context,
                 "백그라운드 마이크 서비스를 시작할 수 없습니다. 앱을 한 번 연 뒤 다시 시도해 주세요.",
             )
+            false
         }
     }
 

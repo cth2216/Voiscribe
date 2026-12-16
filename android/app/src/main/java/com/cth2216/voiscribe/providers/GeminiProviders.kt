@@ -119,12 +119,12 @@ internal object GeminiProtocolHelpers {
 
     /**
      * Strictly collects `steps[].content[].text` only when `step.type == "model_output"`
-     * (excluding thought parts). When `steps` is present, never falls back to other fields
-     * or thought text.
+     * (excluding thought parts). Whenever the `"steps"` key is present (even if null or
+     * non-array), never falls back to other fields or thought text.
      */
     fun extractInteractionsText(body: JsonObject): String? {
-        val steps = body["steps"] as? JsonArray
-        if (steps != null) {
+        if (body.containsKey("steps")) {
+            val steps = body["steps"] as? JsonArray ?: return null
             val parts = mutableListOf<String>()
             for (el in steps) {
                 val step = el as? JsonObject ?: continue

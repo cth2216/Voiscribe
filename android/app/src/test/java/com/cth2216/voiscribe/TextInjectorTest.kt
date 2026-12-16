@@ -150,9 +150,12 @@ class TextInjectorTest {
     }
 
     @Test
-    fun focusTargetMatcherDetectsAppAndWindowSwitchDuringRecording() {
+    fun focusTargetMatcherFailsClosedOnNullOrUnknownWindowAndDetectsSwitch() {
         val started = FocusTargetSnapshot("com.kakao.talk", windowId = 42, viewIdResourceName = "chat_input")
         assertTrue(FocusTargetMatcher.isSameTarget(started, started.copy()))
+        assertFalse(FocusTargetMatcher.isSameTarget(null, started))
+        assertFalse(FocusTargetMatcher.isSameTarget(started.copy(windowId = -1), started))
+        assertFalse(FocusTargetMatcher.isSameTarget(started, started.copy(windowId = -1)))
         assertFalse(
             FocusTargetMatcher.isSameTarget(
                 started,

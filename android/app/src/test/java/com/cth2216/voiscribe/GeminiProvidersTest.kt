@@ -316,18 +316,14 @@ class GeminiProvidersTest {
 
     @Test
     fun stepsPresentNeverFallsBackToThoughtOrOutputsAndUriOnlyFinalizeDeletesRemoteFile() = runTest {
-        // 1. steps present with only thought/user_input must return null (not fall back to top-level text/outputs)
-        val thoughtOnlyJson = Json.parseToJsonElement(
-            """
-            {
-              "steps": [
-                {"type": "model_output", "content": [{"type": "thought", "text": "secret chain of thought"}]}
-              ],
-              "text": "should not leak fallback"
-            }
-            """.trimIndent(),
-        ).jsonObject
-        assertNull(GeminiProtocolHelpers.extractInteractionsText(thoughtOnlyJson))
+        // 1. steps present with only thought/user_input, null, or non-array must return null
+        for (raw in listOf(
+            """{"steps":[{"type":"model_output","content":[{"type":"thought","text":"secret"}]}],"text":"leak"}""",
+            """{"steps":null,"text":"leak"}""",
+            """{"steps":"not-an-array","outputs":[{"text":"leak"}]}""",
+        )) {
+            assertNull(GeminiProtocolHelpers.extractInteractionsText(Json.parseToJsonElement(raw).jsonObject))
+        }
 
         // 2. Finalize returns ONLY uri (no name) -> must extract files/<id> from uri and DELETE
         var portHolder = 0

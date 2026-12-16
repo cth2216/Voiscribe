@@ -19,18 +19,15 @@ data class FocusTargetSnapshot(
 
 object FocusTargetMatcher {
     /**
-     * Returns true ONLY if the current focused input still belongs to the same app package
-     * and window captured when recording started. Prevents injecting into a wrong app/window
-     * if the user switched windows during transcription.
+     * Fail-closed target window check: returns true ONLY when both start and current snapshots
+     * identify a concrete non-empty package and valid windowId (!= -1) and match.
+     * Prevents mis-injecting into a different app when focus was unknown at recording start.
      */
     fun isSameTarget(started: FocusTargetSnapshot?, current: FocusTargetSnapshot?): Boolean {
-        if (started == null) return true
-        if (current == null) return false
-        if (started.packageName != current.packageName) return false
-        if (started.windowId != -1 && current.windowId != -1 && started.windowId != current.windowId) {
-            return false
-        }
-        return true
+        if (started == null || current == null) return false
+        if (started.packageName.isNullOrBlank() || current.packageName.isNullOrBlank()) return false
+        if (started.windowId == -1 || current.windowId == -1) return false
+        return started.packageName == current.packageName && started.windowId == current.windowId
     }
 }
 

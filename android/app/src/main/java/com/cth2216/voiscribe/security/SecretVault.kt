@@ -6,6 +6,7 @@ import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import javax.crypto.AEADBadTagException
 import kotlinx.coroutines.flow.first
 
 private val Context.secretVaultDataStore: DataStore<Preferences> by preferencesDataStore(
@@ -25,6 +26,7 @@ interface SecretVault {
 /**
  * Stores Gemini API key and Tailscale Sync Bearer token separately in Jetpack DataStore,
  * encrypted with Android Keystore AES-256-GCM bound to per-slot AAD to prevent cross-slot substitution.
+ * Transparently migrates legacy no-AAD ciphertexts on first read.
  */
 class DataStoreSecretVault(
     private val dataStore: DataStore<Preferences>,
@@ -50,9 +52,11 @@ class DataStoreSecretVault(
 
     override suspend fun getGeminiApiKey(): String? {
         val encrypted = dataStore.data.first()[KEY_GEMINI_API_KEY] ?: return null
-        return runCatching { crypto.decrypt(encrypted, AAD_GEMINI_API_KEY) }
-            .getOrNull()
-            ?.takeIf { it.isNotBlank() }
+        return decryptWithLegacyMigration(
+            encrypted = encrypted,
+            aad = AAD_GEMINI_API_KEY,
+            persistReencrypted = { reenc -> dataStore.edit { it[KEY_GEMINI_API_KEY] = reenc } },
+        )
     }
 
     override suspend fun clearGeminiApiKey() {
@@ -73,13 +77,37 @@ class DataStoreSecretVault(
 
     override suspend fun getSyncBearerToken(): String? {
         val encrypted = dataStore.data.first()[KEY_SYNC_BEARER_TOKEN] ?: return null
-        return runCatching { crypto.decrypt(encrypted, AAD_SYNC_BEARER_TOKEN) }
-            .getOrNull()
-            ?.takeIf { it.isNotBlank() }
+        return decryptWithLegacyMigration(
+            encrypted = encrypted,
+            aad = AAD_SYNC_BEARER_TOKEN,
+            persistReencrypted = { reenc -> dataStore.edit { it[KEY_SYNC_BEARER_TOKEN] = reenc } },
+        )
     }
 
     override suspend fun clearSyncBearerToken() {
         dataStore.edit { prefs -> prefs.remove(KEY_SYNC_BEARER_TOKEN) }
+    }
+
+    private suspend fun decryptWithLegacyMigration(
+        encrypted: String,
+        aad: ByteArray,
+        persistReencrypted: suspend (String) -> Unit,
+    ): String? {
+        return try {
+            crypto.decrypt(encrypted, aad).takeIf { it.isNotBlank() }
+        } catch (_: AEADBadTagException) {
+            val legacyPlain = runCatching { crypto.decrypt(encrypted, ByteArray(0)) }
+                .getOrNull()
+                ?.takeIf { it.isNotBlank() }
+                ?: return null
+            runCatching {
+                val upgraded = crypto.encrypt(legacyPlain, aad)
+                persistReencrypted(upgraded)
+            }
+            legacyPlain
+        } catch (_: Exception) {
+            null
+        }
     }
 
     companion object {
@@ -91,7 +119,7 @@ class DataStoreSecretVault(
 }
 
 /**
- * In-memory encrypted vault for JVM unit tests with per-slot AAD enforcement.
+ * In-memory encrypted vault for JVM unit tests with per-slot AAD enforcement and legacy migration.
  */
 class InMemoryEncryptedSecretVault(
     private val crypto: CryptoEngine = JvmAesGcmCrypto(),
@@ -109,9 +137,7 @@ class InMemoryEncryptedSecretVault(
 
     override suspend fun getGeminiApiKey(): String? {
         val enc = store["gemini"] ?: return null
-        return runCatching { crypto.decrypt(enc, DataStoreSecretVault.AAD_GEMINI_API_KEY) }
-            .getOrNull()
-            ?.takeIf { it.isNotBlank() }
+        return decryptWithMigration(enc, DataStoreSecretVault.AAD_GEMINI_API_KEY, "gemini")
     }
 
     override suspend fun clearGeminiApiKey() {
@@ -129,14 +155,26 @@ class InMemoryEncryptedSecretVault(
 
     override suspend fun getSyncBearerToken(): String? {
         val enc = store["sync"] ?: return null
-        return runCatching { crypto.decrypt(enc, DataStoreSecretVault.AAD_SYNC_BEARER_TOKEN) }
-            .getOrNull()
-            ?.takeIf { it.isNotBlank() }
+        return decryptWithMigration(enc, DataStoreSecretVault.AAD_SYNC_BEARER_TOKEN, "sync")
     }
 
     override suspend fun clearSyncBearerToken() {
         store.remove("sync")
     }
+
+    private fun decryptWithMigration(enc: String, aad: ByteArray, slot: String): String? =
+        try {
+            crypto.decrypt(enc, aad).takeIf { it.isNotBlank() }
+        } catch (_: AEADBadTagException) {
+            val legacyPlain = runCatching { crypto.decrypt(enc, ByteArray(0)) }
+                .getOrNull()
+                ?.takeIf { it.isNotBlank() }
+                ?: return null
+            store[slot] = crypto.encrypt(legacyPlain, aad)
+            legacyPlain
+        } catch (_: Exception) {
+            null
+        }
 
     fun rawCiphertextForTest(slot: String): String? = store[slot]
 

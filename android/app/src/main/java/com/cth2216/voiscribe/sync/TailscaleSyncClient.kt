@@ -221,15 +221,24 @@ class TailscaleSyncClient(
             val nextU = responsePayload.nextUsageCursor
             val nextH = if (syncHistory) responsePayload.nextHistoryCursor else null
 
-            val canFetchMoreUsage = nextU != null && seenUsageCursors.add(nextU)
-            val canFetchMoreHistory = nextH != null && seenHistoryCursors.add(nextH)
+            val usageRepeated = nextU != null && !seenUsageCursors.add(nextU)
+            val historyRepeated = nextH != null && !seenHistoryCursors.add(nextH)
 
-            if (!canFetchMoreUsage && !canFetchMoreHistory) {
-                // Apply totals collected so far, then report explicit incomplete error
+            if (usageRepeated || historyRepeated) {
                 if (aggregatedRemoteTotals.isNotEmpty()) {
                     usageHistoryStore.applyRemoteMonthlyBudgetTotals(aggregatedRemoteTotals)
                 }
-                throw SyncException("동기화가 일부 페이지만 완료되었습니다 (커서가 진행되지 않아 중단됨).")
+                throw SyncException("동기화가 일부 페이지만 완료되었습니다 (스트림 커서가 반복되어 중단됨).")
+            }
+
+            val canFetchMoreUsage = nextU != null
+            val canFetchMoreHistory = nextH != null
+
+            if (!canFetchMoreUsage && !canFetchMoreHistory) {
+                if (aggregatedRemoteTotals.isNotEmpty()) {
+                    usageHistoryStore.applyRemoteMonthlyBudgetTotals(aggregatedRemoteTotals)
+                }
+                throw SyncException("동기화가 일부 페이지만 완료되었습니다 (다음 페이지 커서가 누락되어 중단됨).")
             }
 
             includeUsage = canFetchMoreUsage
