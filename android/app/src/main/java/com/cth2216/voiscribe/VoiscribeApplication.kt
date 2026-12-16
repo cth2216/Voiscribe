@@ -5,6 +5,7 @@ import android.content.Context
 import com.cth2216.voiscribe.audio.AudioSafetyRules
 import com.cth2216.voiscribe.security.DataStoreSecretVault
 import com.cth2216.voiscribe.security.SecretVault
+import com.cth2216.voiscribe.security.StoredPairingRecord
 import com.cth2216.voiscribe.storage.DictionaryStore
 import com.cth2216.voiscribe.storage.SettingsRepository
 import com.cth2216.voiscribe.storage.UsageHistoryStore
@@ -60,27 +61,26 @@ class VoiscribeAppContainer(context: Context) {
     }
 
     /**
-     * Verifies peer health FIRST, and ONLY AFTER health succeeds atomically updates
-     * SecretVault + SettingsRepository under [syncMutex]. Rolls back SecretVault if
-     * SettingsRepository write fails so host/token can never diverge.
+     * Verifies peer health FIRST, then writes the complete pairing record (host, port, token, peerDeviceId)
+     * as ONE atomic encrypted JSON slot inside SecretVault (`tailscale_pairing_config`).
+     * Mirroring display fields to SettingsRepository is strictly best-effort UI metadata; actual sync
+     * reads host/port/token EXCLUSIVELY from SecretVault's single atomic slot so host and token can never diverge.
      */
     suspend fun pairAtomically(pairingUri: String): Result<SyncHealthResponse> = runCatching {
         val parsed = PairingUriParser.parse(pairingUri)
         val health = syncClient.checkHealth(parsed.host, parsed.port, parsed.token)
+        val record = StoredPairingRecord(
+            host = parsed.host,
+            port = parsed.port,
+            token = parsed.token,
+            peerDeviceId = health.deviceId,
+        )
         syncMutex.withLock {
-            val previousToken = secretVault.getSyncBearerToken()
-            secretVault.saveSyncBearerToken(parsed.token)
+            secretVault.savePairingRecord(record)
             try {
-                settingsRepository.savePairing(parsed.host, parsed.port, health.deviceId)
-            } catch (e: Exception) {
-                runCatching {
-                    if (previousToken.isNullOrBlank()) {
-                        secretVault.clearSyncBearerToken()
-                    } else {
-                        secretVault.saveSyncBearerToken(previousToken)
-                    }
-                }
-                throw e
+                settingsRepository.savePairing(record.host, record.port, record.peerDeviceId)
+            } catch (_: Exception) {
+                // Best-effort UI mirror; authoritative pairing is already stored atomically in SecretVault
             }
         }
         notifyDataChanged()
@@ -89,32 +89,33 @@ class VoiscribeAppContainer(context: Context) {
 
     suspend fun unpairAtomically() {
         syncMutex.withLock {
-            secretVault.clearSyncBearerToken()
-            settingsRepository.clearPairing()
+            secretVault.clearPairingRecord()
+            try {
+                settingsRepository.clearPairing()
+            } catch (_: Exception) {
+                // Best-effort UI mirror clear
+            }
             _syncState.value = SyncUiState.Idle
         }
         notifyDataChanged()
     }
 
     suspend fun runSyncNow(silentOffline: Boolean = false): Result<SyncRunSummary> = syncMutex.withLock {
-        val settings = settingsRepository.current()
-        if (!settings.isPaired) {
-            return Result.failure(IllegalStateException("페어링된 Windows 호스트가 없습니다."))
-        }
-        val token = secretVault.getSyncBearerToken()
-        if (token.isNullOrBlank()) {
-            val msg = "동기화 토큰이 없습니다. Windows와 다시 페어링해 주세요."
+        val pairing = secretVault.getPairingRecord()
+        if (pairing == null || pairing.host.isBlank() || pairing.port !in 1..65535 || pairing.token.isBlank()) {
+            val msg = "페어링된 Windows 호스트가 없습니다. 먼저 페어링해 주세요."
             if (!silentOffline) _syncState.value = SyncUiState.Error(msg)
             return Result.failure(IllegalStateException(msg))
         }
+        val settings = settingsRepository.current()
         val deviceId = settingsRepository.ensureDeviceId()
         _syncState.value = SyncUiState.Syncing
 
         return runCatching {
             val summary = syncClient.syncWithPeer(
-                host = settings.syncHost,
-                port = settings.syncPort,
-                bearerToken = token,
+                host = pairing.host,
+                port = pairing.port,
+                bearerToken = pairing.token,
                 localDeviceId = deviceId,
                 syncHistory = settings.syncHistory,
                 dictionaryStore = dictionaryStore,

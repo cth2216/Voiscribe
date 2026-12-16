@@ -4,6 +4,7 @@ import com.cth2216.voiscribe.audio.AudioSafetyRules
 import com.cth2216.voiscribe.security.InMemoryEncryptedSecretVault
 import com.cth2216.voiscribe.security.JvmAesGcmCrypto
 import com.cth2216.voiscribe.security.SecretRedactor
+import com.cth2216.voiscribe.security.StoredPairingRecord
 import java.io.File
 import java.nio.file.Files
 import kotlinx.coroutines.test.runTest
@@ -61,6 +62,24 @@ class SecurityAndAudioTest {
             "Upgraded ciphertext must fail empty-AAD decryption",
             runCatching { crypto.decrypt(upgradedCipher, ByteArray(0)) }.isFailure,
         )
+
+        // Single-slot atomic pairing record (host + port + token + peerDeviceId) with dedicated AAD
+        val rec1 = StoredPairingRecord("100.100.1.10", 48215, "token-host-A-1234567890", "win-a")
+        val rec2 = StoredPairingRecord("100.100.2.20", 48216, "token-host-B-0987654321", "win-b")
+        vault.savePairingRecord(rec1)
+        assertEquals(rec1, vault.getPairingRecord())
+        assertFalse(vault.rawCiphertextForTest("pairing")!!.contains("token-host-A"))
+
+        // Atomic replacement updates host, port, and token together — never mixes old host + new token
+        vault.savePairingRecord(rec2)
+        val loaded = vault.getPairingRecord()!!
+        assertEquals(rec2, loaded)
+        assertEquals("100.100.2.20", loaded.host)
+        assertEquals("token-host-B-0987654321", loaded.token)
+
+        // Cross-slot substitution into pairing slot must fail dedicated AAD verification
+        vault.overwriteRawCiphertextForTest("pairing", syncCipher)
+        assertNull("Cross-slot ciphertext into pairing slot must fail AAD check", vault.getPairingRecord())
     }
 
     @Test

@@ -8,9 +8,20 @@ import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import javax.crypto.AEADBadTagException
 import kotlinx.coroutines.flow.first
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
 
 private val Context.secretVaultDataStore: DataStore<Preferences> by preferencesDataStore(
     name = "voiscribe_secret_vault",
+)
+
+@Serializable
+data class StoredPairingRecord(
+    val host: String,
+    val port: Int,
+    val token: String,
+    val peerDeviceId: String,
 )
 
 interface SecretVault {
@@ -21,17 +32,24 @@ interface SecretVault {
     suspend fun saveSyncBearerToken(token: String)
     suspend fun getSyncBearerToken(): String?
     suspend fun clearSyncBearerToken()
+
+    suspend fun savePairingRecord(record: StoredPairingRecord)
+    suspend fun getPairingRecord(): StoredPairingRecord?
+    suspend fun clearPairingRecord()
 }
 
 /**
- * Stores Gemini API key and Tailscale Sync Bearer token separately in Jetpack DataStore,
- * encrypted with Android Keystore AES-256-GCM bound to per-slot AAD to prevent cross-slot substitution.
+ * Stores Gemini API key and Tailscale pairing record (host, port, token, peerDeviceId)
+ * separately in Jetpack DataStore, encrypted with Android Keystore AES-256-GCM bound to
+ * per-slot AAD to prevent cross-slot substitution.
  * Transparently migrates legacy no-AAD ciphertexts on first read.
  */
 class DataStoreSecretVault(
     private val dataStore: DataStore<Preferences>,
     private val crypto: CryptoEngine,
 ) : SecretVault {
+
+    private val json = Json { ignoreUnknownKeys = false; encodeDefaults = true }
 
     constructor(context: Context, crypto: CryptoEngine = AndroidKeystoreCrypto()) : this(
         dataStore = context.applicationContext.secretVaultDataStore,
@@ -88,6 +106,28 @@ class DataStoreSecretVault(
         dataStore.edit { prefs -> prefs.remove(KEY_SYNC_BEARER_TOKEN) }
     }
 
+    override suspend fun savePairingRecord(record: StoredPairingRecord) {
+        val payload = json.encodeToString(record)
+        val encrypted = crypto.encrypt(payload, AAD_PAIRING_CONFIG)
+        dataStore.edit { prefs ->
+            prefs[KEY_TAILSCALE_PAIRING_CONFIG] = encrypted
+        }
+    }
+
+    override suspend fun getPairingRecord(): StoredPairingRecord? {
+        val encrypted = dataStore.data.first()[KEY_TAILSCALE_PAIRING_CONFIG] ?: return null
+        val decrypted = runCatching { crypto.decrypt(encrypted, AAD_PAIRING_CONFIG) }.getOrNull()
+            ?: return null
+        return runCatching { json.decodeFromString<StoredPairingRecord>(decrypted) }.getOrNull()
+    }
+
+    override suspend fun clearPairingRecord() {
+        dataStore.edit { prefs ->
+            prefs.remove(KEY_TAILSCALE_PAIRING_CONFIG)
+            prefs.remove(KEY_SYNC_BEARER_TOKEN)
+        }
+    }
+
     private suspend fun decryptWithLegacyMigration(
         encrypted: String,
         aad: ByteArray,
@@ -100,9 +140,11 @@ class DataStoreSecretVault(
                 .getOrNull()
                 ?.takeIf { it.isNotBlank() }
                 ?: return null
-            runCatching {
+            try {
                 val upgraded = crypto.encrypt(legacyPlain, aad)
                 persistReencrypted(upgraded)
+            } catch (_: Exception) {
+                // Best-effort re-encryption
             }
             legacyPlain
         } catch (_: Exception) {
@@ -113,8 +155,10 @@ class DataStoreSecretVault(
     companion object {
         val KEY_GEMINI_API_KEY = stringPreferencesKey("enc_gemini_api_key")
         val KEY_SYNC_BEARER_TOKEN = stringPreferencesKey("enc_sync_bearer_token")
+        val KEY_TAILSCALE_PAIRING_CONFIG = stringPreferencesKey("enc_tailscale_pairing_config")
         val AAD_GEMINI_API_KEY: ByteArray = "gemini_api_key".toByteArray(Charsets.UTF_8)
         val AAD_SYNC_BEARER_TOKEN: ByteArray = "tailscale_sync_token".toByteArray(Charsets.UTF_8)
+        val AAD_PAIRING_CONFIG: ByteArray = "tailscale_pairing_config".toByteArray(Charsets.UTF_8)
     }
 }
 
@@ -124,6 +168,7 @@ class DataStoreSecretVault(
 class InMemoryEncryptedSecretVault(
     private val crypto: CryptoEngine = JvmAesGcmCrypto(),
 ) : SecretVault {
+    private val json = Json { ignoreUnknownKeys = false; encodeDefaults = true }
     private val store = mutableMapOf<String, String>()
 
     override suspend fun saveGeminiApiKey(apiKey: String) {
@@ -159,6 +204,24 @@ class InMemoryEncryptedSecretVault(
     }
 
     override suspend fun clearSyncBearerToken() {
+        store.remove("sync")
+    }
+
+    override suspend fun savePairingRecord(record: StoredPairingRecord) {
+        val payload = json.encodeToString(record)
+        store["pairing"] = crypto.encrypt(payload, DataStoreSecretVault.AAD_PAIRING_CONFIG)
+    }
+
+    override suspend fun getPairingRecord(): StoredPairingRecord? {
+        val enc = store["pairing"] ?: return null
+        val decrypted = runCatching {
+            crypto.decrypt(enc, DataStoreSecretVault.AAD_PAIRING_CONFIG)
+        }.getOrNull() ?: return null
+        return runCatching { json.decodeFromString<StoredPairingRecord>(decrypted) }.getOrNull()
+    }
+
+    override suspend fun clearPairingRecord() {
+        store.remove("pairing")
         store.remove("sync")
     }
 
