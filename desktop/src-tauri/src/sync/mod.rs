@@ -225,6 +225,10 @@ pub fn detect_tailscale_status() -> TailscaleStatus {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SyncPageCursor {
@@ -240,6 +244,10 @@ pub struct SyncPayload {
     pub sent_at: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub since_created_at: Option<String>,
+    #[serde(default = "default_true")]
+    pub include_usage: bool,
+    #[serde(default = "default_true")]
+    pub include_history: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage_before_cursor: Option<SyncPageCursor>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -362,6 +370,8 @@ fn exclusive_upper_cursor_for(created_at: &str) -> SyncPageCursor {
 pub(crate) fn build_bounded_sync_response(
     device_id: String,
     since_created_at: Option<&str>,
+    include_usage: bool,
+    include_history: bool,
     usage_before_cursor: Option<&SyncPageCursor>,
     history_before_cursor: Option<&SyncPageCursor>,
     current_month: &str,
@@ -371,6 +381,13 @@ pub(crate) fn build_bounded_sync_response(
     mut history_items: Vec<HistoryItem>,
     max_bytes: usize,
 ) -> Result<Vec<u8>, StatusCode> {
+    if !include_usage {
+        usage_events.clear();
+    }
+    if !include_history {
+        history_items.clear();
+    }
+
     // Deterministic (created_at DESC, event_id DESC) ordering for both streams
     usage_events.sort_by(|a, b| {
         let ka = (parse_rfc3339_millis(&a.created_at).unwrap_or(0), a.event_id.as_str());
@@ -409,6 +426,8 @@ pub(crate) fn build_bounded_sync_response(
         device_id,
         sent_at: Utc::now().to_rfc3339(),
         since_created_at: since_created_at.map(str::to_string),
+        include_usage,
+        include_history,
         usage_before_cursor: usage_before_cursor.cloned(),
         history_before_cursor: history_before_cursor.cloned(),
         truncated: false,
@@ -642,6 +661,8 @@ async fn handle_sync(
     let serialized = match build_bounded_sync_response(
         device_id,
         incoming.since_created_at.as_deref(),
+        incoming.include_usage,
+        incoming.include_history && sync_history_enabled,
         incoming.usage_before_cursor.as_ref(),
         incoming.history_before_cursor.as_ref(),
         &current_month_key(),
@@ -903,6 +924,8 @@ mod tests {
             device_id: "android-s24".into(),
             sent_at: Utc::now().to_rfc3339(),
             since_created_at: None,
+            include_usage: true,
+            include_history: true,
             usage_before_cursor: None,
             history_before_cursor: None,
             truncated: false,
@@ -958,6 +981,8 @@ mod tests {
             device_id: "android-s24".into(),
             sent_at: Utc::now().to_rfc3339(),
             since_created_at: None,
+            include_usage: true,
+            include_history: true,
             usage_before_cursor: None,
             history_before_cursor: None,
             truncated: false,
@@ -1131,6 +1156,8 @@ mod tests {
 
         let mut collected_history = std::collections::HashSet::new();
         let mut collected_usage = std::collections::HashSet::new();
+        let mut include_usage = true;
+        let mut include_history = true;
         let mut u_cursor: Option<SyncPageCursor> = None;
         let mut h_cursor: Option<SyncPageCursor> = None;
         let mut pages = 0;
@@ -1141,6 +1168,8 @@ mod tests {
             let bytes = build_bounded_sync_response(
                 "d".into(),
                 None,
+                include_usage,
+                include_history,
                 u_cursor.as_ref(),
                 h_cursor.as_ref(),
                 "2026-12",
@@ -1154,31 +1183,49 @@ mod tests {
             assert!(bytes.len() <= 3600);
             let parsed: SyncPayload = serde_json::from_slice(&bytes).unwrap();
             assert!((parsed.monthly_budget_totals["2026-12"] - 9.25).abs() < 1e-9);
-            assert!(parsed.usage_events.iter().any(|e| e.event_id == "u-cur"));
+            if include_usage {
+                assert!(parsed.usage_events.iter().any(|e| e.event_id == "u-cur"));
+            } else {
+                assert!(parsed.usage_events.is_empty());
+            }
 
             for item in &parsed.history_items {
-                collected_history.insert(item.event_id.clone());
+                assert!(
+                    collected_history.insert(item.event_id.clone()),
+                    "duplicate history item returned across pages: {}",
+                    item.event_id
+                );
             }
             for ev in &parsed.usage_events {
-                collected_usage.insert(ev.event_id.clone());
+                if ev.month_key != "2026-12" {
+                    assert!(
+                        collected_usage.insert(ev.event_id.clone()),
+                        "duplicate historical usage item returned across pages: {}",
+                        ev.event_id
+                    );
+                } else {
+                    collected_usage.insert(ev.event_id.clone());
+                }
             }
 
             if !parsed.truncated {
                 break;
             }
-            // Advance each stream cursor independently; if a stream finished, pass an empty-yielding cursor
-            u_cursor = parsed.next_usage_cursor.or_else(|| {
-                Some(SyncPageCursor {
-                    created_at: "1970-01-01T00:00:00Z".into(),
-                    event_id: String::new(),
-                })
-            });
-            h_cursor = parsed.next_history_cursor.or_else(|| {
-                Some(SyncPageCursor {
-                    created_at: "1970-01-01T00:00:00Z".into(),
-                    event_id: String::new(),
-                })
-            });
+            // Drive next page purely from server-returned cursors & stream completion flags
+            if let Some(next_u) = parsed.next_usage_cursor {
+                include_usage = true;
+                u_cursor = Some(next_u);
+            } else {
+                include_usage = false;
+                u_cursor = None;
+            }
+            if let Some(next_h) = parsed.next_history_cursor {
+                include_history = true;
+                h_cursor = Some(next_h);
+            } else {
+                include_history = false;
+                h_cursor = None;
+            }
         }
 
         assert!(pages >= 2);
@@ -1230,6 +1277,8 @@ mod tests {
             let bytes = build_bounded_sync_response(
                 "d".into(),
                 None,
+                false,
+                true,
                 None,
                 h_cursor.as_ref(),
                 "2026-12",
