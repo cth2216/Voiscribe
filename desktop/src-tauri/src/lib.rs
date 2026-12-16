@@ -62,6 +62,8 @@ pub struct LastDictationSummary {
 #[serde(rename_all = "camelCase")]
 pub struct AppSnapshot {
     pub config: AppConfig,
+    pub config_error: Option<String>,
+    pub dashboard_error: Option<String>,
     pub api_key_configured: bool,
     pub api_key_masked: Option<String>,
     pub mic_status: MicStatus,
@@ -92,6 +94,7 @@ pub struct SyncStatusInfo {
 pub struct AppState {
     pub config_store: ConfigStore,
     pub config: Arc<Mutex<AppConfig>>,
+    pub config_load_error: Mutex<Option<String>>,
     pub secret_store: Arc<dyn SecretStore>,
     pub sync_token_store: Arc<dyn SecretStore>,
     pub dictionary_store: DictionaryStore,
@@ -112,12 +115,32 @@ pub struct AppState {
     pub active_pairing_clipboard: Mutex<Option<PairingClipboardToken>>,
 }
 
+/// Loads config fail-closed: if `config.json` fails to read or parse, forces `sync_history = false`
+/// so existing history is never inadvertently transmitted, and returns the load error message for UI display.
+fn load_config_fail_closed(config_store: &ConfigStore) -> (AppConfig, Option<String>) {
+    match config_store.load() {
+        Ok(cfg) => (cfg, None),
+        Err(err) => {
+            let safe_default = AppConfig {
+                sync_history: false,
+                ..AppConfig::default()
+            };
+            (
+                safe_default,
+                Some(format!(
+                    "설정 파일(config.json) 로드 실패로 안전을 위해 기록 동기화를 비활성화했습니다: {err}"
+                )),
+            )
+        }
+    }
+}
+
 impl AppState {
     pub fn initialize() -> Self {
         let config_store = ConfigStore::default_location().unwrap_or_else(|_| {
             ConfigStore::new(std::env::temp_dir().join("voiscribe").join("config.json"))
         });
-        let config = config_store.load().unwrap_or_default();
+        let (config, config_load_error) = load_config_fail_closed(&config_store);
         let dictionary_store = DictionaryStore::default_location().unwrap_or_else(|_| {
             DictionaryStore::new(
                 std::env::temp_dir()
@@ -137,6 +160,7 @@ impl AppState {
         Self {
             config_store,
             config: Arc::new(Mutex::new(config)),
+            config_load_error: Mutex::new(config_load_error),
             secret_store: Arc::new(WindowsCredentialStore::new()),
             sync_token_store,
             dictionary_store,
@@ -678,22 +702,28 @@ fn finish_recording_for_session(app: &AppHandle, expected_session_id: u64) {
             status: status_str,
         };
 
-        if let Ok(_guard) = st.sync_merge_lock.lock() {
-            if let Err(err) = st.usage_history_store.finalize_ledger_cost(
-                &provisional_stt_key,
-                &event_id,
-                &month_key,
-                output.cost.total_usd,
-            ) {
-                tracing::warn!("failed to finalize budget ledger cost: {err}");
+        let storage_persist_err: Option<String> = match st.sync_merge_lock.lock() {
+            Ok(_guard) => {
+                let mut err_acc: Option<String> = None;
+                if let Err(err) = st.usage_history_store.finalize_ledger_cost(
+                    &provisional_stt_key,
+                    &event_id,
+                    &month_key,
+                    output.cost.total_usd,
+                ) {
+                    err_acc = Some(format!("예산 원장 저장 실패: {err}"));
+                }
+                if let Err(err) = st.usage_history_store.record_dictation(
+                    usage_event,
+                    Some(history_item),
+                    cfg.save_history,
+                ) {
+                    err_acc = Some(format!("사용량/기록 저장 실패: {err}"));
+                }
+                err_acc
             }
-            if let Err(err) =
-                st.usage_history_store
-                    .record_dictation(usage_event, Some(history_item), cfg.save_history)
-            {
-                tracing::warn!("failed to persist usage/history record: {err}");
-            }
-        }
+            Err(_) => Some("사용량/예산 저장 잠금 오류가 발생했습니다.".to_string()),
+        };
 
         let text_to_inject = output.final_text.clone();
         let target_clone = target.clone();
@@ -714,7 +744,7 @@ fn finish_recording_for_session(app: &AppHandle, expected_session_id: u64) {
             clipboard_restored: false,
         });
 
-        let overlay_phase = if injection.failed {
+        let overlay_phase = if injection.failed || storage_persist_err.is_some() {
             OverlayPhase::Error
         } else {
             OverlayPhase::Done
@@ -726,7 +756,9 @@ fn finish_recording_for_session(app: &AppHandle, expected_session_id: u64) {
             None
         };
 
-        let overlay_msg = if let Some(notice) = &injection.notice {
+        let overlay_msg = if let Some(perr) = &storage_persist_err {
+            perr.clone()
+        } else if let Some(notice) = &injection.notice {
             notice.clone()
         } else if let Some(warn) = &output.warning {
             warn.clone()
@@ -819,6 +851,11 @@ async fn graceful_shutdown_and_flush(app: &AppHandle) {
 #[tauri::command]
 fn get_app_snapshot(state: State<'_, AppState>) -> Result<AppSnapshot, String> {
     let config = state.current_config();
+    let config_error = state
+        .config_load_error
+        .lock()
+        .ok()
+        .and_then(|g| g.clone());
     let api_key = state
         .secret_store
         .get_api_key()
@@ -827,10 +864,31 @@ fn get_app_snapshot(state: State<'_, AppState>) -> Result<AppSnapshot, String> {
     let api_key_masked = api_key.as_ref().map(|k| mask_api_key(k.as_str()));
     let hotkey_warning = check_korean_hotkey_warning(&config.hotkey);
     let last_result = state.last_result.lock().ok().and_then(|g| g.clone());
-    let dashboard = state.compute_dashboard()?;
+
+    // Keep UI accessible even when usage_events.json / budget_ledger.json is corrupt:
+    // surface `dashboard_error` with a recovery action while API calls remain strictly fail-closed.
+    let (dashboard, dashboard_error) = match state.compute_dashboard() {
+        Ok(stats) => (stats, None),
+        Err(err) => (
+            aggregate_usage_dashboard(
+                &[],
+                0.0,
+                &current_date_prefix(),
+                &current_month_key(),
+                config.monthly_budget_usd,
+                config.budget_warn_percent,
+                state.pricing.default_krw_per_usd,
+            ),
+            Some(format!(
+                "사용량/예산 데이터 파일이 손상되어 API 호출이 차단되었습니다({err}). 아래 버튼으로 백업 후 복구할 수 있습니다."
+            )),
+        ),
+    };
 
     Ok(AppSnapshot {
         config,
+        config_error,
+        dashboard_error,
         api_key_configured,
         api_key_masked,
         mic_status: AudioRecorder::check_microphone_status(),
@@ -891,6 +949,9 @@ async fn update_config(
 
     if let Ok(mut guard) = state.config.lock() {
         *guard = saved.clone();
+    }
+    if let Ok(mut err_guard) = state.config_load_error.lock() {
+        *err_guard = None;
     }
 
     if sync_port_changed {
@@ -1036,6 +1097,28 @@ fn reset_usage_stats(state: State<'_, AppState>) -> Result<UsageDashboardStats, 
             .map_err(|e| e.to_string())?;
     }
     state.compute_dashboard()
+}
+
+#[tauri::command]
+fn recover_usage_storage(state: State<'_, AppState>) -> Result<String, String> {
+    let backups = {
+        let _guard = state
+            .sync_merge_lock
+            .lock()
+            .map_err(|_| "복구 잠금 오류".to_string())?;
+        state
+            .usage_history_store
+            .recover_corrupt_usage_files()
+            .map_err(|e| e.to_string())?
+    };
+    if backups.is_empty() {
+        Ok("사용량·예산 저장소를 초기화했습니다.".to_string())
+    } else {
+        Ok(format!(
+            "손상된 파일을 백업({})한 뒤 사용량·예산 저장소를 복구했습니다.",
+            backups.join(", ")
+        ))
+    }
 }
 
 #[tauri::command]
@@ -1234,6 +1317,7 @@ pub fn run() {
             delete_history_item,
             clear_history,
             reset_usage_stats,
+            recover_usage_storage,
             copy_text_to_clipboard,
             get_sync_status,
             regenerate_sync_token_cmd,
@@ -1243,4 +1327,22 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running voiscribe desktop application");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn corrupt_config_forces_sync_history_off_fail_closed() {
+        let dir = tempdir().expect("tempdir");
+        let cfg_path = dir.path().join("config.json");
+        std::fs::write(&cfg_path, "{invalid json").unwrap();
+
+        let store = ConfigStore::new(cfg_path);
+        let (cfg, err) = load_config_fail_closed(&store);
+        assert!(!cfg.sync_history);
+        assert!(err.is_some());
+    }
 }

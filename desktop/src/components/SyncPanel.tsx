@@ -1,6 +1,23 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import type { AppConfig, SyncStatusInfo } from "../types";
+
+// Module-level monotonic ownership token so a delayed release from a previous unmount
+// can NEVER clear `set_content_protected(true)` acquired by a subsequent remount.
+let globalQrProtectionOwner = 0;
+
+function scheduleReleaseProtectionAfterDomCommit(expectedOwner: number) {
+  window.requestAnimationFrame(() => {
+    window.requestAnimationFrame(() => {
+      window.setTimeout(() => {
+        if (globalQrProtectionOwner !== expectedOwner) return;
+        void invoke("set_window_content_protected", {
+          protected: false,
+        }).catch(() => {});
+      }, 200);
+    });
+  });
+}
 
 interface SyncPanelProps {
   config: AppConfig;
@@ -23,60 +40,47 @@ export function SyncPanel({
   const [qrSvg, setQrSvg] = useState<string | null>(null);
   const [qrVisible, setQrVisible] = useState(false);
   const [qrError, setQrError] = useState<string | null>(null);
-  const qrOpSeqRef = useRef(0);
 
   useEffect(() => {
     setPortInput(String(config.syncPort));
   }, [config.syncPort]);
 
-  const scheduleReleaseProtectionAfterDomCommit = (expectedSeq: number) => {
-    window.requestAnimationFrame(() => {
-      window.requestAnimationFrame(() => {
-        window.setTimeout(() => {
-          if (qrOpSeqRef.current !== expectedSeq) return;
-          void invoke("set_window_content_protected", {
-            protected: false,
-          }).catch(() => {});
-        }, 200);
-      });
-    });
-  };
-
-  // Ensure content protection is released after DOM unmount commit (2 rAF + 200ms)
+  // Ensure content protection is released after DOM unmount commit (2 rAF + 200ms),
+  // guarded by module-level monotonic ownership so remounts stay protected.
   useEffect(() => {
     return () => {
-      const seq = ++qrOpSeqRef.current;
-      scheduleReleaseProtectionAfterDomCommit(seq);
+      const owner = ++globalQrProtectionOwner;
+      scheduleReleaseProtectionAfterDomCommit(owner);
     };
   }, []);
 
   const handleToggleQr = async (nextAllow: boolean) => {
     setQrError(null);
-    const opSeq = ++qrOpSeqRef.current;
+    const owner = ++globalQrProtectionOwner;
 
     if (!nextAllow) {
       // Remove QR from DOM first, wait 2 rAF + 200ms, then release content protection
       setQrVisible(false);
       setQrSvg(null);
-      scheduleReleaseProtectionAfterDomCommit(opSeq);
+      scheduleReleaseProtectionAfterDomCommit(owner);
       await onUpdateConfig({ ...config, allowRemoteQr: false });
       return;
     }
 
     try {
       await onUpdateConfig({ ...config, allowRemoteQr: true });
-      if (qrOpSeqRef.current !== opSeq) return;
+      if (globalQrProtectionOwner !== owner) return;
       await invoke("set_window_content_protected", { protected: true });
-      if (qrOpSeqRef.current !== opSeq) return;
+      if (globalQrProtectionOwner !== owner) return;
       const svg = await invoke<string>("get_pairing_qr_svg");
-      if (qrOpSeqRef.current !== opSeq) return;
+      if (globalQrProtectionOwner !== owner) return;
       setQrSvg(svg);
       setQrVisible(true);
     } catch (err) {
-      if (qrOpSeqRef.current !== opSeq) return;
+      if (globalQrProtectionOwner !== owner) return;
       setQrVisible(false);
       setQrSvg(null);
-      scheduleReleaseProtectionAfterDomCommit(opSeq);
+      scheduleReleaseProtectionAfterDomCommit(owner);
       setQrError(String(err));
     }
   };

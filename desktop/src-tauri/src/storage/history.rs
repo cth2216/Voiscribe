@@ -90,6 +90,14 @@ impl BudgetLedger {
             .map(|e| e.cost_usd)
             .sum()
     }
+
+    pub fn monthly_totals_map(&self) -> HashMap<String, f64> {
+        let mut totals: HashMap<String, f64> = HashMap::new();
+        for entry in self.entries.values() {
+            *totals.entry(entry.month_key.clone()).or_insert(0.0) += entry.cost_usd;
+        }
+        totals
+    }
 }
 
 pub fn is_valid_month_key(month_key: &str) -> bool {
@@ -147,6 +155,31 @@ pub fn validate_usage_event(ev: &UsageEvent) -> Result<(), StorageError> {
     {
         return Err(StorageError::Validation(
             "사용량 토큰/단어 수치가 허용 범위를 초과했습니다.".into(),
+        ));
+    }
+    Ok(())
+}
+
+pub fn validate_history_item(item: &HistoryItem) -> Result<(), StorageError> {
+    if item.event_id.trim().is_empty() || item.event_id.len() > 128 {
+        return Err(StorageError::Validation("유효하지 않은 history eventId입니다.".into()));
+    }
+    if item.device_id.trim().is_empty() || item.device_id.len() > 128 {
+        return Err(StorageError::Validation("유효하지 않은 history deviceId입니다.".into()));
+    }
+    DateTime::<FixedOffset>::parse_from_rfc3339(item.created_at.trim()).map_err(|_| {
+        StorageError::Validation(format!(
+            "잘못된 history createdAt 형식입니다: {}",
+            item.created_at
+        ))
+    })?;
+    if !item.estimated_cost_usd.is_finite()
+        || item.estimated_cost_usd < 0.0
+        || !item.estimated_cost_krw.is_finite()
+        || item.estimated_cost_krw < 0.0
+    {
+        return Err(StorageError::Validation(
+            "history 비용 값이 유효하지 않습니다.".into(),
         ));
     }
     Ok(())
@@ -449,10 +482,42 @@ impl UsageHistoryStore {
         self.save_usage_events(&[])
     }
 
-    /// Returns authoritative monthly spent USD from the persistent `budget_ledger` (fail-closed on IO/parse error).
+    /// Returns authoritative monthly spent USD from `budget_ledger.json` AND verifies
+    /// `usage_events.json` is readable/valid so corruption in either file fails closed.
     pub fn monthly_budget_spent_usd(&self, month_key: &str) -> Result<f64, StorageError> {
+        let _ = self.list_usage_events()?;
         let ledger = self.load_budget_ledger()?;
         Ok(ledger.monthly_spent_usd(month_key))
+    }
+
+    pub fn monthly_budget_totals_map(&self) -> Result<HashMap<String, f64>, StorageError> {
+        let ledger = self.load_budget_ledger()?;
+        Ok(ledger.monthly_totals_map())
+    }
+
+    /// Backs up any corrupt `usage_events.json` / `budget_ledger.json` files to `*.corrupt.<ts>.bak`
+    /// and re-initializes clean empty files so the user can recover safely without losing raw backups.
+    pub fn recover_corrupt_usage_files(&self) -> Result<Vec<String>, StorageError> {
+        let stamp = Utc::now().timestamp();
+        let mut backed_up = Vec::new();
+
+        for path in [&self.usage_path, &self.ledger_path] {
+            if path.exists() {
+                let bak_name = format!(
+                    "{}.corrupt.{stamp}.bak",
+                    path.file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("data.json")
+                );
+                let bak_path = path.with_file_name(bak_name.clone());
+                fs::rename(path, &bak_path)?;
+                backed_up.push(bak_name);
+            }
+        }
+
+        self.save_usage_events(&[])?;
+        self.save_budget_ledger(&BudgetLedger::default())?;
+        Ok(backed_up)
     }
 }
 
@@ -557,13 +622,24 @@ mod tests {
     }
 
     #[test]
-    fn corrupt_usage_file_fails_closed_instead_of_returning_zero() {
+    fn corrupt_usage_file_fails_closed_even_when_ledger_exists_and_recovers_with_backup() {
         let dir = tempdir().expect("tempdir");
         let store = UsageHistoryStore::new(dir.path().to_path_buf());
-        fs::write(store.usage_path(), "{corrupt json").unwrap();
 
+        // Populate both valid ledger and usage_events
+        let ev = sample_event("e-ok", "2026-12", "2026-12-17T01:00:00Z", 1.5, 10);
+        store.merge_usage_events(&[ev]).unwrap();
+        assert!(store.ledger_path().exists());
+
+        // Corrupt usage_events.json while budget_ledger.json remains valid
+        fs::write(store.usage_path(), "{corrupt json").unwrap();
         assert!(store.list_usage_events().is_err());
         assert!(store.monthly_budget_spent_usd("2026-12").is_err());
+
+        // Backup + recovery restores clean state
+        let backups = store.recover_corrupt_usage_files().unwrap();
+        assert_eq!(backups.len(), 2);
+        assert_eq!(store.monthly_budget_spent_usd("2026-12").unwrap(), 0.0);
     }
 
     #[test]

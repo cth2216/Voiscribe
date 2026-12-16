@@ -248,6 +248,16 @@ export function App() {
     }
   };
 
+  const handleRecoverUsageStorage = async () => {
+    try {
+      const msg = await invoke<string>("recover_usage_storage");
+      await refreshAllData();
+      flashNotice(msg);
+    } catch (err) {
+      setErrorMessage(String(err));
+    }
+  };
+
   const handleCopyText = async (text: string) => {
     try {
       await invoke("copy_text_to_clipboard", { text });
@@ -405,6 +415,23 @@ export function App() {
 
       {statusMessage && <div className="toast success">{statusMessage}</div>}
       {errorMessage && <div className="toast error">{errorMessage}</div>}
+      {snapshot.configError && (
+        <div className="toast error">{snapshot.configError}</div>
+      )}
+      {snapshot.dashboardError && (
+        <div className="toast error">
+          <div className="inline-actions" style={{ justifyContent: "space-between" }}>
+            <span>{snapshot.dashboardError}</span>
+            <button
+              type="button"
+              className="btn-primary btn-xs"
+              onClick={() => void handleRecoverUsageStorage()}
+            >
+              손상 파일 백업 후 복구
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Top Usage Dashboard & Monthly $10 Hard Cap */}
       <UsageDashboard

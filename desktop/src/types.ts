@@ -120,6 +120,8 @@ export interface UsageDashboardStats {
 
 export interface AppSnapshot {
   config: AppConfig;
+  configError: string | null;
+  dashboardError: string | null;
   apiKeyConfigured: boolean;
   apiKeyMasked: string | null;
   micStatus: MicStatus;

@@ -17,13 +17,13 @@ pub use credentials::{
     SYNC_TOKEN_CREDENTIAL_TARGET,
 };
 pub use dictionary::{
-    build_polisher_vocabulary, build_stt_custom_vocabulary, DictionaryDocument, DictionaryEntry,
-    DictionaryImportMode, DictionaryMergeReport, DictionaryStore, DictionaryUpsertInput,
-    MAX_DICTIONARY_JSON_BYTES,
+    build_polisher_vocabulary, build_stt_custom_vocabulary, validate_and_normalize_entry,
+    DictionaryDocument, DictionaryEntry, DictionaryImportMode, DictionaryMergeReport,
+    DictionaryStore, DictionaryUpsertInput, MAX_DICTIONARY_JSON_BYTES,
 };
 pub use history::{
-    current_date_prefix, current_month_key, validate_usage_event, BudgetLedger, HistoryItem,
-    UsageEvent, UsageHistoryStore, MAX_HISTORY_ITEMS,
+    current_date_prefix, current_month_key, validate_history_item, validate_usage_event,
+    BudgetLedger, HistoryItem, UsageEvent, UsageHistoryStore, MAX_HISTORY_ITEMS,
 };
 
 use thiserror::Error;

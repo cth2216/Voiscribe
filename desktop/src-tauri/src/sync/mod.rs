@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
 
@@ -17,8 +18,9 @@ use tokio::sync::oneshot;
 use zeroize::Zeroizing;
 
 use crate::storage::{
-    current_month_key, AppConfig, DictionaryEntry, DictionaryStore, HistoryItem, SecretStore,
-    UsageEvent, UsageHistoryStore,
+    current_month_key, validate_and_normalize_entry, validate_history_item, validate_usage_event,
+    AppConfig, DictionaryEntry, DictionaryStore, HistoryItem, SecretStore, UsageEvent,
+    UsageHistoryStore,
 };
 
 pub const SYNC_SCHEMA_VERSION: u32 = 1;
@@ -232,6 +234,12 @@ pub struct SyncPayload {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub since_created_at: Option<String>,
     #[serde(default)]
+    pub truncated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub monthly_budget_totals: HashMap<String, f64>,
+    #[serde(default)]
     pub dictionary: Vec<DictionaryEntry>,
     #[serde(default)]
     pub usage_events: Vec<UsageEvent>,
@@ -315,11 +323,14 @@ fn parse_rfc3339_millis(ts: &str) -> Option<i64> {
 }
 
 /// Filters response events using optional `since_created_at` cursor (always retaining current-month
-/// events for accurate $10 monthly hard cap) and trims oldest non-essential items to stay under `max_bytes`.
+/// events for accurate $10 monthly hard cap) and trims oldest history / non-current-month events to stay
+/// under `max_bytes`. Never truncates current-month budget events; explicitly sets `truncated` and `next_cursor`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn build_bounded_sync_response(
     device_id: String,
     since_created_at: Option<&str>,
     current_month: &str,
+    monthly_budget_totals: HashMap<String, f64>,
     dictionary: Vec<DictionaryEntry>,
     mut usage_events: Vec<UsageEvent>,
     mut history_items: Vec<HistoryItem>,
@@ -340,6 +351,9 @@ pub(crate) fn build_bounded_sync_response(
         device_id,
         sent_at: Utc::now().to_rfc3339(),
         since_created_at: since_created_at.map(str::to_string),
+        truncated: false,
+        next_cursor: None,
+        monthly_budget_totals,
         dictionary,
         usage_events,
         history_items,
@@ -351,30 +365,26 @@ pub(crate) fn build_bounded_sync_response(
             return Ok(bytes);
         }
 
-        // Trim oldest history_items first (list is newest-first)
-        if !payload.history_items.is_empty() {
-            let new_len = payload.history_items.len() / 2;
-            payload.history_items.truncate(new_len);
+        // 1. Trim oldest history_items first (list is newest-first)
+        if let Some(removed) = payload.history_items.pop() {
+            payload.truncated = true;
+            payload.next_cursor = Some(removed.created_at);
             continue;
         }
 
-        // Next trim oldest non-current-month usage_events while keeping current-month budget events
+        // 2. Trim oldest non-current-month usage_events while NEVER dropping current-month budget events
         if let Some(pos) = payload
             .usage_events
             .iter()
             .rposition(|ev| ev.month_key != current_month)
         {
-            payload.usage_events.remove(pos);
+            let removed = payload.usage_events.remove(pos);
+            payload.truncated = true;
+            payload.next_cursor = Some(removed.created_at);
             continue;
         }
 
-        // Last resort: trim oldest current-month events if still exceeding cap
-        if !payload.usage_events.is_empty() {
-            let new_len = payload.usage_events.len() / 2;
-            payload.usage_events.truncate(new_len);
-            continue;
-        }
-
+        // Current-month events + dictionary alone exceed max_bytes -> fail explicitly rather than dropping budget data
         return Err(StatusCode::PAYLOAD_TOO_LARGE);
     }
 }
@@ -418,7 +428,29 @@ async fn handle_sync(
         }
     };
 
-    let (merged_dictionary, merged_usage, merged_history) = {
+    // Validate ALL incoming collections BEFORE mutating any store (no partial commits on 400)
+    for entry in &incoming.dictionary {
+        if let Err(err) = validate_and_normalize_entry(entry) {
+            return (StatusCode::BAD_REQUEST, format!("Dictionary validation error: {err}"))
+                .into_response();
+        }
+    }
+    for ev in &incoming.usage_events {
+        if let Err(err) = validate_usage_event(ev) {
+            return (StatusCode::BAD_REQUEST, format!("Usage validation error: {err}"))
+                .into_response();
+        }
+    }
+    if sync_history_enabled {
+        for item in &incoming.history_items {
+            if let Err(err) = validate_history_item(item) {
+                return (StatusCode::BAD_REQUEST, format!("History validation error: {err}"))
+                    .into_response();
+            }
+        }
+    }
+
+    let (merged_dictionary, merged_usage, merged_history, monthly_budget_totals) = {
         let Ok(_guard) = state.merge_lock.lock() else {
             return (StatusCode::INTERNAL_SERVER_ERROR, "Sync lock poisoned").into_response();
         };
@@ -484,8 +516,23 @@ async fn handle_sync(
         } else {
             Vec::new()
         };
+        let monthly_budget_totals = match state.usage_history.monthly_budget_totals_map() {
+            Ok(m) => m,
+            Err(e) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("Budget ledger read error: {e}"),
+                )
+                    .into_response();
+            }
+        };
 
-        (merged_dictionary, merged_usage, merged_history)
+        (
+            merged_dictionary,
+            merged_usage,
+            merged_history,
+            monthly_budget_totals,
+        )
     };
 
     if let Some(cb) = &state.on_sync_applied {
@@ -496,6 +543,7 @@ async fn handle_sync(
         device_id,
         incoming.since_created_at.as_deref(),
         &current_month_key(),
+        monthly_budget_totals,
         merged_dictionary,
         merged_usage,
         merged_history,
@@ -746,13 +794,25 @@ mod tests {
             assert_eq!(v6_health.status().as_u16(), 200);
         }
 
-        // 3. Invalid negative cost usage_event rejected with 400 Bad Request
+        // 3. Invalid negative cost usage_event alongside valid dictionary tombstone MUST return 400
+        //    AND leave zero partial mutation (dictionary entry "win-1" must NOT be deleted!)
         let bad_payload = SyncPayload {
             schema_version: 1,
             device_id: "android-s24".into(),
             sent_at: Utc::now().to_rfc3339(),
             since_created_at: None,
-            dictionary: vec![],
+            truncated: false,
+            next_cursor: None,
+            monthly_budget_totals: HashMap::new(),
+            dictionary: vec![DictionaryEntry {
+                id: "win-1".into(),
+                term: "voiscribe".into(),
+                aliases: vec!["보이스크라이브".into()],
+                category: Some("app".into()),
+                note: None,
+                updated_at: "2099-12-17T03:00:00Z".into(),
+                deleted_at: Some("2099-12-17T03:00:00Z".into()),
+            }],
             usage_events: vec![UsageEvent {
                 event_id: "ev-bad".into(),
                 device_id: "android-s24".into(),
@@ -784,6 +844,8 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(bad_resp.status().as_u16(), 400);
+        // Verify zero partial mutation: win-1 is still active!
+        assert_eq!(dict_store.list_active().unwrap().len(), 1);
 
         // 4. Valid bi-directional sync merges Android entries + usage + history idempotently
         let android_payload = SyncPayload {
@@ -791,6 +853,9 @@ mod tests {
             device_id: "android-s24".into(),
             sent_at: Utc::now().to_rfc3339(),
             since_created_at: None,
+            truncated: false,
+            next_cursor: None,
+            monthly_budget_totals: HashMap::new(),
             dictionary: vec![DictionaryEntry {
                 id: "and-1".into(),
                 term: "Tailscale".into(),
@@ -925,11 +990,15 @@ mod tests {
             status: "ok".into(),
         };
 
-        // Tight 4 KiB cap forces trimming history while preserving current-month budget event
+        let mut ledger_totals = HashMap::new();
+        ledger_totals.insert("2026-12".to_string(), 9.25);
+
+        // Tight 4 KiB cap forces trimming history while preserving current-month budget event & setting truncated/next_cursor
         let bytes = build_bounded_sync_response(
             "d".into(),
             None,
             "2026-12",
+            ledger_totals,
             vec![],
             vec![current_ev],
             history,
@@ -938,8 +1007,11 @@ mod tests {
         .expect("bounded response");
         assert!(bytes.len() <= 4096);
         let parsed: SyncPayload = serde_json::from_slice(&bytes).unwrap();
+        assert!(parsed.truncated);
+        assert!(parsed.next_cursor.is_some());
         assert_eq!(parsed.usage_events.len(), 1);
         assert!(parsed.history_items.len() < 20);
+        assert!((parsed.monthly_budget_totals["2026-12"] - 9.25).abs() < 1e-9);
     }
 
     #[test]

@@ -379,17 +379,35 @@ mod low_level_hook {
         alt: bool,
         super_key: bool,
         combo_active: bool,
+        consumed_main_key_down: bool,
     }
 
     static HOOK_CTX: Mutex<Option<ActiveHookContext>> = Mutex::new(None);
 
-    /// Pure decision helper so PTT/Both key-consumption logic is unit-testable without Win32 hooks.
-    pub(super) fn should_consume_matched_key(
+    /// Pure decision helper so PTT/Both key-consumption logic (including modifier-released-first
+    /// orphan main key-up) is unit-testable without Win32 hooks.
+    pub(super) fn decide_key_consumption(
         consume_enabled: bool,
+        is_down: bool,
         main_hit: bool,
-        combo_matched_or_active: bool,
+        combo_matched_on_down: bool,
+        consumed_main_key_down: &mut bool,
     ) -> bool {
-        consume_enabled && main_hit && combo_matched_or_active
+        if !consume_enabled || !main_hit {
+            return false;
+        }
+        if is_down {
+            if combo_matched_on_down {
+                *consumed_main_key_down = true;
+                return true;
+            }
+            false
+        } else if *consumed_main_key_down {
+            *consumed_main_key_down = false;
+            true
+        } else {
+            false
+        }
     }
 
     unsafe extern "system" fn keyboard_proc(
@@ -427,44 +445,52 @@ mod low_level_hook {
                         let now_ms = ctx.started_at.elapsed().as_millis() as u64;
 
                         if is_down && main_hit {
-                            if ctx
-                                .target
-                                .modifiers_satisfied(ctx.ctrl, ctx.shift, ctx.alt, ctx.super_key)
-                            {
-                                if !ctx.combo_active {
-                                    ctx.combo_active = true;
-                                    let _ = ctx.tx.try_send(HookKeyEvent {
-                                        pressed: true,
-                                        timestamp_ms: now_ms,
-                                    });
-                                }
-                                // Consume initial press and OS key-repeats of matched PTT/Both main key
-                                consume = should_consume_matched_key(
-                                    ctx.consume_matched_key,
-                                    true,
-                                    true,
-                                );
-                            }
-                        } else if is_up && ctx.combo_active {
-                            let mod_released = !ctx.target.modifiers_satisfied(
+                            let matched = ctx.target.modifiers_satisfied(
                                 ctx.ctrl,
                                 ctx.shift,
                                 ctx.alt,
                                 ctx.super_key,
                             );
-                            if main_hit || mod_released {
-                                ctx.combo_active = false;
+                            if matched && !ctx.combo_active {
+                                ctx.combo_active = true;
                                 let _ = ctx.tx.try_send(HookKeyEvent {
-                                    pressed: false,
+                                    pressed: true,
                                     timestamp_ms: now_ms,
                                 });
-                                // Consume main key release (never swallow modifier releases so OS state stays clean)
-                                consume = should_consume_matched_key(
-                                    ctx.consume_matched_key,
-                                    main_hit,
-                                    true,
-                                );
                             }
+                            // Consume initial press & OS repeats of matched PTT/Both main key
+                            consume = decide_key_consumption(
+                                ctx.consume_matched_key,
+                                true,
+                                true,
+                                matched || ctx.consumed_main_key_down,
+                                &mut ctx.consumed_main_key_down,
+                            );
+                        } else if is_up {
+                            if ctx.combo_active {
+                                let mod_released = !ctx.target.modifiers_satisfied(
+                                    ctx.ctrl,
+                                    ctx.shift,
+                                    ctx.alt,
+                                    ctx.super_key,
+                                );
+                                if main_hit || mod_released {
+                                    ctx.combo_active = false;
+                                    let _ = ctx.tx.try_send(HookKeyEvent {
+                                        pressed: false,
+                                        timestamp_ms: now_ms,
+                                    });
+                                }
+                            }
+                            // Consume main key-up whenever its key-down was consumed, even if modifiers
+                            // were already released before the main key! Never consume modifier key-ups.
+                            consume = decide_key_consumption(
+                                ctx.consume_matched_key,
+                                false,
+                                main_hit,
+                                false,
+                                &mut ctx.consumed_main_key_down,
+                            );
                         }
                     }
                 }
@@ -511,6 +537,7 @@ mod low_level_hook {
                     alt: false,
                     super_key: false,
                     combo_active: false,
+                    consumed_main_key_down: false,
                 });
             }
 
@@ -936,10 +963,45 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn ptt_key_consumption_consumes_only_matched_main_key() {
-        assert!(low_level_hook::should_consume_matched_key(true, true, true));
-        assert!(!low_level_hook::should_consume_matched_key(false, true, true));
-        assert!(!low_level_hook::should_consume_matched_key(true, false, true));
-        assert!(!low_level_hook::should_consume_matched_key(true, true, false));
+    fn ptt_key_consumption_consumes_orphan_main_keyup_after_modifier_release() {
+        let mut consumed_down = false;
+        // Main key down matched -> consumed
+        assert!(low_level_hook::decide_key_consumption(
+            true,
+            true,
+            true,
+            true,
+            &mut consumed_down
+        ));
+        assert!(consumed_down);
+
+        // Modifier key up -> NOT consumed, and does NOT clear consumed_down
+        assert!(!low_level_hook::decide_key_consumption(
+            true,
+            false,
+            false,
+            false,
+            &mut consumed_down
+        ));
+        assert!(consumed_down);
+
+        // Main key up arrives AFTER modifier was already released -> MUST STILL BE CONSUMED
+        assert!(low_level_hook::decide_key_consumption(
+            true,
+            false,
+            true,
+            false,
+            &mut consumed_down
+        ));
+        assert!(!consumed_down);
+
+        // Subsequent unmatched main key up -> NOT consumed
+        assert!(!low_level_hook::decide_key_consumption(
+            true,
+            false,
+            true,
+            false,
+            &mut consumed_down
+        ));
     }
 }
