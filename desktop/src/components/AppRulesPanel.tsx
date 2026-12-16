@@ -70,8 +70,8 @@ export function AppRulesPanel({
         <div>
           <h2>앱별 자동 모드 전환 &amp; 터미널 붙여넣기 규칙</h2>
           <span className="muted-meta">
-            기본 OFF — 꺼두면 항상 위에서 선택한 교정 모드를 적용합니다. 터미널
-            붙여넣기 매핑은 앱별로 안전 적용됩니다.
+            기본 OFF — 꺼두면 앱별 교정 모드와 앱별 붙여넣기 오버라이드가 모두
+            비활성화되며, 위 기본 설정만 적용됩니다.
           </span>
         </div>
         <label className="toggle-label">

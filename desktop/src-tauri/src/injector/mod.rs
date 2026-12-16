@@ -8,6 +8,13 @@ pub const CLIPBOARD_HISTORY_FORMAT_NAME: &str = "CanIncludeInClipboardHistory";
 pub const CLIPBOARD_CLOUD_EXCLUDE_FORMAT_NAME: &str =
     "ExcludeClipboardContentFromMonitorProcessing";
 pub const CLIPBOARD_HTML_FORMAT_NAME: &str = "HTML Format";
+pub const PAIRING_MARKER_FORMAT_NAME: &str = "VoiscribePairingCodeMarker";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PairingClipboardToken {
+    pub sequence: u32,
+    pub marker: [u8; 16],
+}
 
 const TERMINAL_PROCESS_NAMES: &[&str] = &[
     "windowsterminal.exe",
@@ -241,8 +248,9 @@ mod win_impl {
     use super::{
         has_unsupported_clipboard_format, is_terminal_process, resolve_paste_shortcut_with_override,
         should_restore_clipboard, should_skip_auto_paste, BoundedReadResult, ClipboardGuardFlags,
-        ClipboardSnapshot, ForegroundTarget, InjectionOutcome, PasteShortcut,
-        CLIPBOARD_HTML_FORMAT_NAME, CLIPBOARD_RESTORE_DELAY_MS, MAX_CLIPBOARD_SNAPSHOT_BYTES,
+        ClipboardSnapshot, ForegroundTarget, InjectionOutcome, PairingClipboardToken,
+        PasteShortcut, CLIPBOARD_HTML_FORMAT_NAME, CLIPBOARD_RESTORE_DELAY_MS,
+        MAX_CLIPBOARD_SNAPSHOT_BYTES, PAIRING_MARKER_FORMAT_NAME,
     };
     use crate::storage::TerminalPasteMode;
 
@@ -896,9 +904,38 @@ mod win_impl {
             }
         }
     }
-    /// Copies sensitive text (e.g. pairing code) to clipboard with Win+V history exclusion
-    /// and schedules automatic sequence-verified clearing after `clear_after_secs`.
-    pub fn copy_secret_with_auto_clear(text: &str, clear_after_secs: u64) -> Result<u32, String> {
+    /// Verifies BOTH clipboard sequence number AND our unique pairing marker bytes before clearing.
+    pub fn clear_pairing_clipboard_if_matches(token: &PairingClipboardToken) -> bool {
+        let Ok(marker_fmt) = register_format_required(PAIRING_MARKER_FORMAT_NAME) else {
+            return false;
+        };
+        let clear_owner = MessageOwnerWindow::create();
+        let clear_hwnd = clear_owner
+            .as_ref()
+            .map(|w| w.hwnd)
+            .unwrap_or(ptr::null_mut());
+        let Some(_lock) = ClipboardLock::acquire(clear_hwnd) else {
+            return false;
+        };
+        let current_seq = unsafe { GetClipboardSequenceNumber() };
+        if !should_restore_clipboard(token.sequence, current_seq, true) {
+            return false;
+        }
+        match read_clipboard_format_bounded(marker_fmt, token.marker.len()) {
+            BoundedReadResult::Found(bytes) if bytes.as_slice() == token.marker => unsafe {
+                EmptyClipboard() != 0
+            },
+            _ => false,
+        }
+    }
+
+    /// Copies sensitive text (e.g. pairing code) to clipboard with Win+V history exclusion,
+    /// writes a unique 16-byte marker format, and schedules automatic sequence+marker-verified clearing
+    /// after `clear_after_secs`. Returns `PairingClipboardToken` so app shutdown can clear it immediately.
+    pub fn copy_secret_with_auto_clear(
+        text: &str,
+        clear_after_secs: u64,
+    ) -> Result<PairingClipboardToken, String> {
         let owner_window = MessageOwnerWindow::create();
         let owner_hwnd = owner_window
             .as_ref()
@@ -908,6 +945,11 @@ mod win_impl {
         let flags = ClipboardGuardFlags::default();
         let hist_fmt = register_format_required(flags.exclude_history_format)?;
         let cloud_fmt = register_format_required(flags.exclude_cloud_monitor_format)?;
+        let marker_fmt = register_format_required(PAIRING_MARKER_FORMAT_NAME)?;
+
+        let mut marker = [0u8; 16];
+        getrandom::getrandom(&mut marker)
+            .map_err(|e| format!("클립보드 마커 생성 실패: {e}"))?;
 
         let seq = {
             let _lock = ClipboardLock::acquire(owner_hwnd)
@@ -924,38 +966,32 @@ mod win_impl {
             // Write privacy flags BEFORE CF_UNICODETEXT
             set_clipboard_bytes(hist_fmt, &flags.exclude_history_value.to_le_bytes())?;
             set_clipboard_bytes(cloud_fmt, &flags.exclude_cloud_monitor_value.to_le_bytes())?;
+            set_clipboard_bytes(marker_fmt, &marker)?;
             set_clipboard_bytes(CF_UNICODETEXT, byte_slice)?;
 
             unsafe { GetClipboardSequenceNumber() }
         };
 
+        let token = PairingClipboardToken {
+            sequence: seq,
+            marker,
+        };
+
         if clear_after_secs > 0 {
+            let token_for_timer = token.clone();
             thread::spawn(move || {
                 thread::sleep(Duration::from_secs(clear_after_secs));
-                let clear_owner = MessageOwnerWindow::create();
-                let clear_hwnd = clear_owner
-                    .as_ref()
-                    .map(|w| w.hwnd)
-                    .unwrap_or(ptr::null_mut());
-                let Some(_lock) = ClipboardLock::acquire(clear_hwnd) else {
-                    return;
-                };
-                let current_seq = unsafe { GetClipboardSequenceNumber() };
-                if should_restore_clipboard(seq, current_seq, true) {
-                    unsafe {
-                        let _ = EmptyClipboard();
-                    }
-                }
+                let _ = clear_pairing_clipboard_if_matches(&token_for_timer);
             });
         }
 
-        Ok(seq)
+        Ok(token)
     }
 }
 
 #[cfg(not(windows))]
 mod win_impl {
-    use super::{ForegroundTarget, InjectionOutcome};
+    use super::{ForegroundTarget, InjectionOutcome, PairingClipboardToken};
     use crate::storage::TerminalPasteMode;
 
     pub fn capture_foreground_target() -> ForegroundTarget {
@@ -988,13 +1024,18 @@ mod win_impl {
     pub fn copy_secret_with_auto_clear(
         _text: &str,
         _clear_after_secs: u64,
-    ) -> Result<u32, String> {
+    ) -> Result<PairingClipboardToken, String> {
         Err("Windows 클립보드 보안 복사는 Windows에서만 지원됩니다.".to_string())
+    }
+
+    pub fn clear_pairing_clipboard_if_matches(_token: &PairingClipboardToken) -> bool {
+        false
     }
 }
 
 pub use win_impl::{
-    capture_foreground_target, copy_secret_with_auto_clear, inject_text, inject_text_with_override,
+    capture_foreground_target, clear_pairing_clipboard_if_matches, copy_secret_with_auto_clear,
+    inject_text, inject_text_with_override,
 };
 
 #[cfg(test)]

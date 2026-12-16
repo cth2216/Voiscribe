@@ -75,17 +75,49 @@ impl<S: SttProvider, P: PolisherProvider> DictationPipeline<S, P> {
     where
         F: FnOnce(),
     {
+        self.run_with_guards(
+            stt_request,
+            mode,
+            model,
+            app_context,
+            custom_vocabulary,
+            |_stt_cost_usd| Ok(()),
+            on_polishing_start,
+        )
+        .await
+    }
+
+    /// Runs the 2-stage pipeline with a post-STT / pre-Polisher guard (`before_polish`).
+    /// After STT succeeds, `before_polish(stt_cost_usd)` records the STT cost and re-checks the
+    /// monthly budget cap. If it returns `Err(msg)`, the Polisher call is skipped (0 network requests)
+    /// and `raw_text` is returned with `warning = Some(msg)`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn run_with_guards<G, F>(
+        &self,
+        stt_request: SttRequest,
+        mode: PolishMode,
+        model: PolisherModel,
+        app_context: Option<String>,
+        custom_vocabulary: Vec<String>,
+        before_polish: G,
+        on_polishing_start: F,
+    ) -> Result<DictationOutput, ProviderError>
+    where
+        G: FnOnce(f64) -> Result<(), String>,
+        F: FnOnce(),
+    {
         let stt_result = self.stt.transcribe(stt_request).await?;
         let today = Local::now().date_naive();
+        let stt_only_cost = self.pricing.calculate_breakdown(
+            STT_MODEL_ID,
+            &stt_result.usage,
+            None,
+            today,
+        );
 
         if mode == PolishMode::Raw {
+            let _ = before_polish(stt_only_cost.stt_usd);
             let (word_count, char_count) = count_words_and_chars(&stt_result.raw_text);
-            let cost = self.pricing.calculate_breakdown(
-                STT_MODEL_ID,
-                &stt_result.usage,
-                None,
-                today,
-            );
             return Ok(DictationOutput {
                 final_text: stt_result.raw_text.clone(),
                 raw_text: stt_result.raw_text,
@@ -98,7 +130,28 @@ impl<S: SttProvider, P: PolisherProvider> DictationPipeline<S, P> {
                 total_tokens: stt_result.usage.total_tokens,
                 stt_usage: stt_result.usage,
                 polish_usage: TokenUsage::default(),
-                cost,
+                cost: stt_only_cost,
+                stt_latency_ms: stt_result.latency_ms,
+                polish_latency_ms: 0,
+                total_latency_ms: stt_result.latency_ms,
+            });
+        }
+
+        if let Err(block_reason) = before_polish(stt_only_cost.stt_usd) {
+            let (word_count, char_count) = count_words_and_chars(&stt_result.raw_text);
+            return Ok(DictationOutput {
+                final_text: stt_result.raw_text.clone(),
+                raw_text: stt_result.raw_text,
+                mode,
+                polisher_model: model,
+                polisher_fallback: true,
+                warning: Some(block_reason),
+                word_count,
+                char_count,
+                total_tokens: stt_result.usage.total_tokens,
+                stt_usage: stt_result.usage,
+                polish_usage: TokenUsage::default(),
+                cost: stt_only_cost,
                 stt_latency_ms: stt_result.latency_ms,
                 polish_latency_ms: 0,
                 total_latency_ms: stt_result.latency_ms,
@@ -299,5 +352,40 @@ mod tests {
         assert!(out.cost.total_usd > 0.0);
         assert!(out.cost.total_krw > 0.0);
         assert_eq!(out.total_latency_ms, 600);
+    }
+
+    #[tokio::test]
+    async fn pre_polish_budget_guard_skips_polisher_and_falls_back_to_raw() {
+        let pipeline = DictationPipeline::new(
+            StubStt {
+                text: "예산 초과 직전 전사문".into(),
+            },
+            StubPolisher { fail: false },
+            PricingTable::load_embedded(),
+        );
+        let out = pipeline
+            .run_with_guards(
+                SttRequest {
+                    audio_wav: Zeroizing::new(vec![0u8; 4]),
+                    mime_type: "audio/wav".into(),
+                    custom_vocabulary: vec![],
+                },
+                PolishMode::Light,
+                PolisherModel::Gemini38Flash,
+                None,
+                vec![],
+                |_stt_cost| Err("월 예산 한도 도달 — 교정 생략".into()),
+                || panic!("on_polishing_start must not be called when guard blocks"),
+            )
+            .await
+            .expect("guard fallback");
+
+        assert_eq!(out.final_text, "예산 초과 직전 전사문");
+        assert!(out.polisher_fallback);
+        assert_eq!(out.polish_usage.total_tokens, 0);
+        assert_eq!(
+            out.warning.as_deref(),
+            Some("월 예산 한도 도달 — 교정 생략")
+        );
     }
 }

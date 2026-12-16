@@ -105,6 +105,7 @@ fn is_same_local_day(created_at: &str, today_ymd: &str) -> bool {
 
 pub fn aggregate_usage_dashboard(
     events: &[UsageEvent],
+    authoritative_monthly_spent_usd: f64,
     today_ymd: &str,
     month_key: &str,
     monthly_limit_usd: f64,
@@ -167,8 +168,9 @@ pub fn aggregate_usage_dashboard(
 
     let avg_latency_ms = total_latency_sum.checked_div(total_calls).unwrap_or(0);
 
+    let effective_month_cost = authoritative_monthly_spent_usd.max(month_cost_usd);
     let budget = evaluate_budget(
-        month_cost_usd,
+        effective_month_cost,
         monthly_limit_usd,
         warn_percent,
         krw_per_usd,
@@ -201,22 +203,21 @@ pub fn aggregate_usage_dashboard(
     }
 }
 
-/// Guard check run immediately before any Gemini API call: returns `Err(korean_message)` when
-/// the monthly hard cap is reached so zero network requests are issued.
-pub fn check_budget_before_api_call(
-    events: &[UsageEvent],
+/// Guard check using the authoritative persistent monthly ledger cost.
+pub fn check_budget_spent_usd(
+    monthly_spent_usd: f64,
     month_key: &str,
     monthly_limit_usd: f64,
     warn_percent: u8,
     krw_per_usd: f64,
 ) -> Result<BudgetStatus, String> {
-    let spent: f64 = events
-        .iter()
-        .filter(|e| e.month_key == month_key)
-        .map(|e| e.estimated_cost_usd)
-        .sum();
+    if !monthly_spent_usd.is_finite() || monthly_spent_usd < 0.0 {
+        return Err(
+            "예산 데이터가 손상되어 안전을 위해 API 호출을 차단했습니다.".to_string(),
+        );
+    }
     let status = evaluate_budget(
-        spent,
+        monthly_spent_usd,
         monthly_limit_usd,
         warn_percent,
         krw_per_usd,
@@ -231,6 +232,23 @@ pub fn check_budget_before_api_call(
     } else {
         Ok(status)
     }
+}
+
+/// Guard check run immediately before any Gemini API call: returns `Err(korean_message)` when
+/// the monthly hard cap is reached so zero network requests are issued.
+pub fn check_budget_before_api_call(
+    events: &[UsageEvent],
+    month_key: &str,
+    monthly_limit_usd: f64,
+    warn_percent: u8,
+    krw_per_usd: f64,
+) -> Result<BudgetStatus, String> {
+    let spent: f64 = events
+        .iter()
+        .filter(|e| e.month_key == month_key)
+        .map(|e| e.estimated_cost_usd)
+        .sum();
+    check_budget_spent_usd(spent, month_key, monthly_limit_usd, warn_percent, krw_per_usd)
 }
 
 #[cfg(test)]
@@ -305,7 +323,7 @@ mod tests {
             mk_event("e3", "android", "2026-12", "2026-12-16T10:00:00+09:00", 20, 0.5),
         ];
 
-        let stats = aggregate_usage_dashboard(&events, "2026-12-17", "2026-12", 10.0, 80, 1450.0);
+        let stats = aggregate_usage_dashboard(&events, 2.0, "2026-12-17", "2026-12", 10.0, 80, 1450.0);
         assert_eq!(stats.today_words, 30);
         assert_eq!(stats.month_words, 50);
         assert_eq!(stats.total_words, 150);

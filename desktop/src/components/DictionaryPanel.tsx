@@ -37,7 +37,10 @@ export function DictionaryPanel({
   const [search, setSearch] = useState("");
   const [importMode, setImportMode] = useState<DictionaryImportMode>("merge");
   const [submitting, setSubmitting] = useState(false);
+  const [importError, setImportError] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  const MAX_DICTIONARY_FILE_BYTES = 2 * 1024 * 1024; // 2 MiB
 
   const resetForm = () => {
     setEditingId(null);
@@ -79,7 +82,12 @@ export function DictionaryPanel({
   const handleFileChange = async (e: ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
+    setImportError(null);
     try {
+      if (file.size > MAX_DICTIONARY_FILE_BYTES) {
+        setImportError("사전 JSON 파일 크기는 최대 2MiB까지 허용됩니다.");
+        return;
+      }
       const text = await file.text();
       await onImportJson(text, importMode);
     } finally {
@@ -146,6 +154,7 @@ export function DictionaryPanel({
       </div>
 
       {/* Add / Edit Form */}
+      {importError && <div className="toast error">{importError}</div>}
       <div className="form-panel">
         <div className="form-grid">
           <input

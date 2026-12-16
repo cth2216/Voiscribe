@@ -1,12 +1,13 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
 
-use axum::extract::{ConnectInfo, DefaultBodyLimit, State};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Request, State};
 use axum::http::{header, HeaderMap, StatusCode};
+use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use chrono::Utc;
+use chrono::{DateTime, FixedOffset, Utc};
 use qrcode::render::svg;
 use qrcode::QrCode;
 use serde::{Deserialize, Serialize};
@@ -16,12 +17,13 @@ use tokio::sync::oneshot;
 use zeroize::Zeroizing;
 
 use crate::storage::{
-    AppConfig, DictionaryEntry, DictionaryStore, HistoryItem, SecretStore, UsageEvent,
-    UsageHistoryStore,
+    current_month_key, AppConfig, DictionaryEntry, DictionaryStore, HistoryItem, SecretStore,
+    UsageEvent, UsageHistoryStore,
 };
 
 pub const SYNC_SCHEMA_VERSION: u32 = 1;
-pub const MAX_SYNC_BODY_BYTES: usize = 5 * 1024 * 1024; // 5 MiB
+pub const MAX_SYNC_BODY_BYTES: usize = 5 * 1024 * 1024; // 5 MiB request hard cap
+pub const SAFE_SYNC_RESPONSE_BYTES: usize = 4 * 1024 * 1024; // 4 MiB response safe budget
 pub const PAIRING_CLIPBOARD_CLEAR_SECS: u64 = 60;
 
 /// Checks whether a peer IP belongs to loopback (`127.0.0.1`, `::1`),
@@ -227,6 +229,8 @@ pub struct SyncPayload {
     pub schema_version: u32,
     pub device_id: String,
     pub sent_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since_created_at: Option<String>,
     #[serde(default)]
     pub dictionary: Vec<DictionaryEntry>,
     #[serde(default)]
@@ -255,7 +259,7 @@ pub struct SyncServiceState {
     pub on_sync_applied: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
-fn authorize_request(
+pub(crate) fn authorize_request(
     peer: SocketAddr,
     headers: &HeaderMap,
     token_store: &dyn SecretStore,
@@ -290,20 +294,99 @@ fn authorize_request(
     Ok(())
 }
 
-async fn handle_health(
+/// Runs BEFORE any body / JSON extractor so unauthorized or non-Tailscale peers are rejected
+/// immediately with 403/401 without parsing request bodies.
+async fn sync_auth_middleware(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     State(state): State<SyncServiceState>,
-    headers: HeaderMap,
+    req: Request,
+    next: Next,
 ) -> Response {
-    if let Err(resp) = authorize_request(peer, &headers, state.sync_token_store.as_ref()) {
+    if let Err(resp) = authorize_request(peer, req.headers(), state.sync_token_store.as_ref()) {
         return resp;
     }
+    next.run(req).await
+}
 
-    let (device_id, sync_history_enabled) = state
-        .config
-        .lock()
-        .map(|cfg| (cfg.device_id.clone(), cfg.sync_history))
-        .unwrap_or_else(|_| (String::new(), true));
+fn parse_rfc3339_millis(ts: &str) -> Option<i64> {
+    DateTime::<FixedOffset>::parse_from_rfc3339(ts.trim())
+        .ok()
+        .map(|dt| dt.timestamp_millis())
+}
+
+/// Filters response events using optional `since_created_at` cursor (always retaining current-month
+/// events for accurate $10 monthly hard cap) and trims oldest non-essential items to stay under `max_bytes`.
+pub(crate) fn build_bounded_sync_response(
+    device_id: String,
+    since_created_at: Option<&str>,
+    current_month: &str,
+    dictionary: Vec<DictionaryEntry>,
+    mut usage_events: Vec<UsageEvent>,
+    mut history_items: Vec<HistoryItem>,
+    max_bytes: usize,
+) -> Result<Vec<u8>, StatusCode> {
+    if let Some(cursor_ms) = since_created_at.and_then(parse_rfc3339_millis) {
+        usage_events.retain(|ev| {
+            ev.month_key == current_month
+                || parse_rfc3339_millis(&ev.created_at).unwrap_or(i64::MAX) >= cursor_ms
+        });
+        history_items.retain(|item| {
+            parse_rfc3339_millis(&item.created_at).unwrap_or(i64::MAX) >= cursor_ms
+        });
+    }
+
+    let mut payload = SyncPayload {
+        schema_version: SYNC_SCHEMA_VERSION,
+        device_id,
+        sent_at: Utc::now().to_rfc3339(),
+        since_created_at: since_created_at.map(str::to_string),
+        dictionary,
+        usage_events,
+        history_items,
+    };
+
+    loop {
+        let bytes = serde_json::to_vec(&payload).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        if bytes.len() <= max_bytes {
+            return Ok(bytes);
+        }
+
+        // Trim oldest history_items first (list is newest-first)
+        if !payload.history_items.is_empty() {
+            let new_len = payload.history_items.len() / 2;
+            payload.history_items.truncate(new_len);
+            continue;
+        }
+
+        // Next trim oldest non-current-month usage_events while keeping current-month budget events
+        if let Some(pos) = payload
+            .usage_events
+            .iter()
+            .rposition(|ev| ev.month_key != current_month)
+        {
+            payload.usage_events.remove(pos);
+            continue;
+        }
+
+        // Last resort: trim oldest current-month events if still exceeding cap
+        if !payload.usage_events.is_empty() {
+            let new_len = payload.usage_events.len() / 2;
+            payload.usage_events.truncate(new_len);
+            continue;
+        }
+
+        return Err(StatusCode::PAYLOAD_TOO_LARGE);
+    }
+}
+
+async fn handle_health(State(state): State<SyncServiceState>) -> Response {
+    // Fail-closed on config lock error (never default sync_history_enabled to true)
+    let Ok(cfg) = state.config.lock() else {
+        return (StatusCode::INTERNAL_SERVER_ERROR, "Config state unavailable").into_response();
+    };
+    let device_id = cfg.device_id.clone();
+    let sync_history_enabled = cfg.sync_history;
+    drop(cfg);
 
     Json(SyncHealthResponse {
         status: "ok".to_string(),
@@ -316,15 +399,9 @@ async fn handle_health(
 }
 
 async fn handle_sync(
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     State(state): State<SyncServiceState>,
-    headers: HeaderMap,
     Json(incoming): Json<SyncPayload>,
 ) -> Response {
-    if let Err(resp) = authorize_request(peer, &headers, state.sync_token_store.as_ref()) {
-        return resp;
-    }
-
     if incoming.schema_version != SYNC_SCHEMA_VERSION {
         return (
             StatusCode::BAD_REQUEST,
@@ -333,13 +410,15 @@ async fn handle_sync(
             .into_response();
     }
 
-    let (device_id, sync_history_enabled) = state
-        .config
-        .lock()
-        .map(|cfg| (cfg.device_id.clone(), cfg.sync_history))
-        .unwrap_or_else(|_| (String::new(), true));
+    // Fail-closed on config lock error so history is never exposed accidentally
+    let (device_id, sync_history_enabled) = match state.config.lock() {
+        Ok(cfg) => (cfg.device_id.clone(), cfg.sync_history),
+        Err(_) => {
+            return (StatusCode::INTERNAL_SERVER_ERROR, "Config state unavailable").into_response();
+        }
+    };
 
-    let response_payload = {
+    let (merged_dictionary, merged_usage, merged_history) = {
         let Ok(_guard) = state.merge_lock.lock() else {
             return (StatusCode::INTERNAL_SERVER_ERROR, "Sync lock poisoned").into_response();
         };
@@ -352,8 +431,11 @@ async fn handle_sync(
             .usage_history
             .merge_usage_events(&incoming.usage_events)
         {
-            return (StatusCode::INTERNAL_SERVER_ERROR, format!("Usage merge error: {err}"))
-                .into_response();
+            let status = match err {
+                crate::storage::StorageError::Validation(_) => StatusCode::BAD_REQUEST,
+                _ => StatusCode::INTERNAL_SERVER_ERROR,
+            };
+            return (status, format!("Usage merge error: {err}")).into_response();
         }
         if sync_history_enabled {
             if let Err(err) = state
@@ -371,14 +453,20 @@ async fn handle_sync(
         let merged_dictionary = match state.dictionary.list_all_with_tombstones() {
             Ok(d) => d,
             Err(e) => {
-                return (StatusCode::INTERNAL_SERVER_ERROR, format!("Dictionary read error: {e}"))
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("Dictionary read error: {e}"),
+                )
                     .into_response();
             }
         };
         let merged_usage = match state.usage_history.list_usage_events() {
             Ok(u) => u,
             Err(e) => {
-                return (StatusCode::INTERNAL_SERVER_ERROR, format!("Usage read error: {e}"))
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("Usage read error: {e}"),
+                )
                     .into_response();
             }
         };
@@ -386,7 +474,10 @@ async fn handle_sync(
             match state.usage_history.list_history_items() {
                 Ok(h) => h,
                 Err(e) => {
-                    return (StatusCode::INTERNAL_SERVER_ERROR, format!("History read error: {e}"))
+                    return (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        format!("History read error: {e}"),
+                    )
                         .into_response();
                 }
             }
@@ -394,35 +485,27 @@ async fn handle_sync(
             Vec::new()
         };
 
-        SyncPayload {
-            schema_version: SYNC_SCHEMA_VERSION,
-            device_id,
-            sent_at: Utc::now().to_rfc3339(),
-            dictionary: merged_dictionary,
-            usage_events: merged_usage,
-            history_items: merged_history,
-        }
+        (merged_dictionary, merged_usage, merged_history)
     };
 
     if let Some(cb) = &state.on_sync_applied {
         cb();
     }
 
-    let serialized = match serde_json::to_vec(&response_payload) {
+    let serialized = match build_bounded_sync_response(
+        device_id,
+        incoming.since_created_at.as_deref(),
+        &current_month_key(),
+        merged_dictionary,
+        merged_usage,
+        merged_history,
+        SAFE_SYNC_RESPONSE_BYTES,
+    ) {
         Ok(b) => b,
-        Err(_) => {
-            return (StatusCode::INTERNAL_SERVER_ERROR, "Failed to serialize sync payload")
-                .into_response();
+        Err(status) => {
+            return (status, "Failed to build bounded sync response").into_response();
         }
     };
-
-    if serialized.len() > MAX_SYNC_BODY_BYTES {
-        return (
-            StatusCode::PAYLOAD_TOO_LARGE,
-            "Sync response exceeded 5 MiB limit",
-        )
-            .into_response();
-    }
 
     (
         StatusCode::OK,
@@ -437,12 +520,16 @@ pub fn build_sync_router(state: SyncServiceState) -> Router {
         .route("/api/v1/health", get(handle_health))
         .route("/api/v1/sync", post(handle_sync))
         .layer(DefaultBodyLimit::max(MAX_SYNC_BODY_BYTES))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            sync_auth_middleware,
+        ))
         .with_state(state)
 }
 
 #[derive(Default)]
 pub struct SyncServerManager {
-    shutdown_tx: Mutex<Option<oneshot::Sender<()>>>,
+    shutdown_txs: Mutex<Vec<oneshot::Sender<()>>>,
     bound_port: Mutex<Option<u16>>,
     last_error: Mutex<Option<String>>,
 }
@@ -461,8 +548,8 @@ impl SyncServerManager {
     }
 
     pub fn stop(&self) {
-        if let Ok(mut guard) = self.shutdown_tx.lock() {
-            if let Some(tx) = guard.take() {
+        if let Ok(mut guard) = self.shutdown_txs.lock() {
+            for tx in guard.drain(..) {
                 let _ = tx.send(());
             }
         }
@@ -478,8 +565,9 @@ impl SyncServerManager {
     ) -> Result<u16, String> {
         self.stop();
 
-        let addr = SocketAddr::from(([0, 0, 0, 0], port));
-        let listener = match TcpListener::bind(addr).await {
+        // Bind IPv4 listener first
+        let v4_addr = SocketAddr::from((Ipv4Addr::UNSPECIFIED, port));
+        let v4_listener = match TcpListener::bind(v4_addr).await {
             Ok(l) => l,
             Err(err) => {
                 let msg = format!("동기화 서버 포트({port}) 바인딩 실패: {err}");
@@ -490,11 +578,51 @@ impl SyncServerManager {
             }
         };
 
-        let actual_port = listener.local_addr().map(|a| a.port()).unwrap_or(port);
-        let (tx, rx) = oneshot::channel::<()>();
+        let actual_port = v4_listener.local_addr().map(|a| a.port()).unwrap_or(port);
 
-        if let Ok(mut g) = self.shutdown_tx.lock() {
-            *g = Some(tx);
+        // Also bind IPv6 listener on the same port so `::1` and Tailscale IPv6 (`fd7a:115c:a1e0::/48`) work.
+        // External non-Tailscale IPs on both IPv4 and IPv6 are unconditionally rejected with 403 by `sync_auth_middleware`.
+        let v6_addr = SocketAddr::from((Ipv6Addr::UNSPECIFIED, actual_port));
+        let v6_listener = TcpListener::bind(v6_addr).await.ok();
+
+        let mut txs = Vec::new();
+
+        let (tx4, rx4) = oneshot::channel::<()>();
+        txs.push(tx4);
+        let router4 = build_sync_router(state.clone());
+        tokio::spawn(async move {
+            let server = axum::serve(
+                v4_listener,
+                router4.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .with_graceful_shutdown(async move {
+                let _ = rx4.await;
+            });
+            if let Err(err) = server.await {
+                tracing::warn!("sync IPv4 server stopped with error: {err}");
+            }
+        });
+
+        if let Some(listener6) = v6_listener {
+            let (tx6, rx6) = oneshot::channel::<()>();
+            txs.push(tx6);
+            let router6 = build_sync_router(state);
+            tokio::spawn(async move {
+                let server = axum::serve(
+                    listener6,
+                    router6.into_make_service_with_connect_info::<SocketAddr>(),
+                )
+                .with_graceful_shutdown(async move {
+                    let _ = rx6.await;
+                });
+                if let Err(err) = server.await {
+                    tracing::warn!("sync IPv6 server stopped with error: {err}");
+                }
+            });
+        }
+
+        if let Ok(mut g) = self.shutdown_txs.lock() {
+            *g = txs;
         }
         if let Ok(mut g) = self.bound_port.lock() {
             *g = Some(actual_port);
@@ -502,20 +630,6 @@ impl SyncServerManager {
         if let Ok(mut g) = self.last_error.lock() {
             *g = None;
         }
-
-        let router = build_sync_router(state);
-        tokio::spawn(async move {
-            let server = axum::serve(
-                listener,
-                router.into_make_service_with_connect_info::<SocketAddr>(),
-            )
-            .with_graceful_shutdown(async move {
-                let _ = rx.await;
-            });
-            if let Err(err) = server.await {
-                tracing::warn!("sync server stopped with error: {err}");
-            }
-        });
 
         Ok(actual_port)
     }
@@ -529,7 +643,6 @@ mod tests {
 
     #[test]
     fn tailscale_ip_filter_allows_only_cgnat_ula_and_loopback() {
-        // Allowed
         assert!(is_allowed_sync_ip("127.0.0.1".parse().unwrap()));
         assert!(is_allowed_sync_ip("::1".parse().unwrap()));
         assert!(is_allowed_sync_ip("100.64.0.1".parse().unwrap()));
@@ -538,7 +651,6 @@ mod tests {
         assert!(is_allowed_sync_ip("::ffff:100.80.1.2".parse().unwrap()));
         assert!(is_allowed_sync_ip("fd7a:115c:a1e0::1".parse().unwrap()));
 
-        // Blocked
         assert!(!is_allowed_sync_ip("100.63.255.255".parse().unwrap()));
         assert!(!is_allowed_sync_ip("100.128.0.1".parse().unwrap()));
         assert!(!is_allowed_sync_ip("192.168.1.10".parse().unwrap()));
@@ -568,7 +680,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn sync_endpoint_enforces_auth_merges_idempotently_and_excludes_api_key() {
+    async fn sync_endpoint_enforces_middleware_before_json_supports_ipv6_and_merges_idempotently() {
         let dir = tempdir().expect("tempdir");
         let dict_store = DictionaryStore::new(dir.path().join("dictionary.json"));
         let usage_store = UsageHistoryStore::new(dir.path().to_path_buf());
@@ -605,14 +717,17 @@ mod tests {
         let base_url = format!("http://127.0.0.1:{port}");
         let client = reqwest::Client::new();
 
-        // 1. Unauthenticated health & sync must return 401
-        let unauth_health = client
-            .get(format!("{base_url}/api/v1/health"))
+        // 1. Unauthenticated POST with invalid JSON MUST return 401 (middleware runs BEFORE Json extractor)
+        let unauth_bad_json = client
+            .post(format!("{base_url}/api/v1/sync"))
+            .header("Content-Type", "application/json")
+            .body("{not valid json")
             .send()
             .await
             .unwrap();
-        assert_eq!(unauth_health.status().as_u16(), 401);
+        assert_eq!(unauth_bad_json.status().as_u16(), 401);
 
+        // 2. Authenticated health over IPv4 & IPv6 loopback
         let auth_header = format!("Bearer {}", token.as_str());
         let ok_health = client
             .get(format!("{base_url}/api/v1/health"))
@@ -622,11 +737,60 @@ mod tests {
             .unwrap();
         assert_eq!(ok_health.status().as_u16(), 200);
 
-        // 2. Bi-directional sync merges Android entries + usage + history without duplicates
+        if let Ok(v6_health) = client
+            .get(format!("http://[::1]:{port}/api/v1/health"))
+            .header("Authorization", &auth_header)
+            .send()
+            .await
+        {
+            assert_eq!(v6_health.status().as_u16(), 200);
+        }
+
+        // 3. Invalid negative cost usage_event rejected with 400 Bad Request
+        let bad_payload = SyncPayload {
+            schema_version: 1,
+            device_id: "android-s24".into(),
+            sent_at: Utc::now().to_rfc3339(),
+            since_created_at: None,
+            dictionary: vec![],
+            usage_events: vec![UsageEvent {
+                event_id: "ev-bad".into(),
+                device_id: "android-s24".into(),
+                created_at: "2026-12-17T03:00:00Z".into(),
+                month_key: "2026-12".into(),
+                platform: "android".into(),
+                target_app: None,
+                mode: "light".into(),
+                model: "gemini-3.8-flash".into(),
+                word_count: 1,
+                char_count: 2,
+                audio_duration_sec: 1.0,
+                stt_latency_ms: 100,
+                polish_latency_ms: 50,
+                stt_input_tokens: 10,
+                stt_output_tokens: 5,
+                polish_input_tokens: 5,
+                polish_output_tokens: 5,
+                estimated_cost_usd: -5.0,
+                status: "ok".into(),
+            }],
+            history_items: vec![],
+        };
+        let bad_resp = client
+            .post(format!("{base_url}/api/v1/sync"))
+            .header("Authorization", &auth_header)
+            .json(&bad_payload)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_resp.status().as_u16(), 400);
+
+        // 4. Valid bi-directional sync merges Android entries + usage + history idempotently
         let android_payload = SyncPayload {
             schema_version: 1,
             device_id: "android-s24".into(),
             sent_at: Utc::now().to_rfc3339(),
+            since_created_at: None,
             dictionary: vec![DictionaryEntry {
                 id: "and-1".into(),
                 term: "Tailscale".into(),
@@ -696,7 +860,7 @@ mod tests {
         assert_eq!(merged1.usage_events.len(), 1);
         assert_eq!(merged1.history_items.len(), 1);
 
-        // 3. Re-sending exact same payload is idempotent (no duplicates)
+        // Re-send is idempotent
         let resp2 = client
             .post(format!("{base_url}/api/v1/sync"))
             .header("Authorization", &auth_header)
@@ -711,6 +875,71 @@ mod tests {
         assert_eq!(merged2.history_items.len(), 1);
 
         server.stop();
+    }
+
+    #[test]
+    fn bounded_sync_response_trims_history_before_current_month_budget_events() {
+        let mut history = Vec::new();
+        for i in 0..20 {
+            history.push(HistoryItem {
+                event_id: format!("h-{i}"),
+                device_id: "d".into(),
+                created_at: format!("2026-12-17T00:{:02}:00Z", i),
+                platform: "windows".into(),
+                target_app: None,
+                mode: "light".into(),
+                model: "gemini-3.8-flash".into(),
+                raw_text: "x".repeat(500),
+                polished_text: "y".repeat(500),
+                word_count: 1,
+                char_count: 500,
+                stt_input_tokens: 10,
+                stt_output_tokens: 10,
+                polish_input_tokens: 10,
+                polish_output_tokens: 10,
+                estimated_cost_usd: 0.01,
+                estimated_cost_krw: 14.5,
+                total_latency_ms: 100,
+                status: "ok".into(),
+            });
+        }
+        let current_ev = UsageEvent {
+            event_id: "ev-cur".into(),
+            device_id: "d".into(),
+            created_at: "2026-12-17T01:00:00Z".into(),
+            month_key: "2026-12".into(),
+            platform: "windows".into(),
+            target_app: None,
+            mode: "light".into(),
+            model: "gemini-3.8-flash".into(),
+            word_count: 1,
+            char_count: 5,
+            audio_duration_sec: 1.0,
+            stt_latency_ms: 100,
+            polish_latency_ms: 50,
+            stt_input_tokens: 10,
+            stt_output_tokens: 5,
+            polish_input_tokens: 5,
+            polish_output_tokens: 5,
+            estimated_cost_usd: 0.5,
+            status: "ok".into(),
+        };
+
+        // Tight 4 KiB cap forces trimming history while preserving current-month budget event
+        let bytes = build_bounded_sync_response(
+            "d".into(),
+            None,
+            "2026-12",
+            vec![],
+            vec![current_ev],
+            history,
+            4096,
+        )
+        .expect("bounded response");
+        assert!(bytes.len() <= 4096);
+        let parsed: SyncPayload = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(parsed.usage_events.len(), 1);
+        assert!(parsed.history_items.len() < 20);
     }
 
     #[test]

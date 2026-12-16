@@ -2,12 +2,16 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use chrono::{DateTime, FixedOffset, Local};
+use chrono::{DateTime, FixedOffset, Local, Utc};
 use serde::{Deserialize, Serialize};
 
-use super::StorageError;
+use super::{atomic_write, StorageError};
 
 pub const MAX_HISTORY_ITEMS: usize = 200;
+const MAX_REASONABLE_EVENT_COST_USD: f64 = 10_000.0;
+const MAX_REASONABLE_AUDIO_SECS: f64 = 86_400.0;
+const MAX_REASONABLE_TOKENS: u64 = 100_000_000;
+const MAX_REASONABLE_WORDS: u32 = 10_000_000;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -59,16 +63,120 @@ pub struct HistoryItem {
     pub status: String,
 }
 
-fn sort_key_desc(ts: &str) -> i64 {
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BudgetLedgerEntry {
+    pub month_key: String,
+    pub cost_usd: f64,
+}
+
+/// Separate persistent monthly budget ledger + stats reset watermark.
+/// Resetting dashboard stats updates `stats_reset_at` and clears display `usage_events`,
+/// while NEVER clearing `entries` so the monthly $10 hard cap cannot be bypassed.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BudgetLedger {
+    #[serde(default)]
+    pub entries: HashMap<String, BudgetLedgerEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stats_reset_at: Option<String>,
+}
+
+impl BudgetLedger {
+    pub fn monthly_spent_usd(&self, month_key: &str) -> f64 {
+        self.entries
+            .values()
+            .filter(|e| e.month_key == month_key)
+            .map(|e| e.cost_usd)
+            .sum()
+    }
+}
+
+pub fn is_valid_month_key(month_key: &str) -> bool {
+    let bytes = month_key.as_bytes();
+    if bytes.len() != 7 || bytes[4] != b'-' {
+        return false;
+    }
+    if !bytes[0..4].iter().all(u8::is_ascii_digit) || !bytes[5..7].iter().all(u8::is_ascii_digit) {
+        return false;
+    }
+    let Ok(month) = month_key[5..7].parse::<u32>() else {
+        return false;
+    };
+    (1..=12).contains(&month)
+}
+
+pub fn validate_usage_event(ev: &UsageEvent) -> Result<(), StorageError> {
+    if ev.event_id.trim().is_empty() || ev.event_id.len() > 128 {
+        return Err(StorageError::Validation("유효하지 않은 eventId입니다.".into()));
+    }
+    if ev.device_id.trim().is_empty() || ev.device_id.len() > 128 {
+        return Err(StorageError::Validation("유효하지 않은 deviceId입니다.".into()));
+    }
+    DateTime::<FixedOffset>::parse_from_rfc3339(ev.created_at.trim()).map_err(|_| {
+        StorageError::Validation(format!("잘못된 createdAt 형식입니다: {}", ev.created_at))
+    })?;
+    if !is_valid_month_key(&ev.month_key) {
+        return Err(StorageError::Validation(format!(
+            "잘못된 monthKey 형식입니다(YYYY-MM 필요): {}",
+            ev.month_key
+        )));
+    }
+    if !ev.estimated_cost_usd.is_finite()
+        || ev.estimated_cost_usd < 0.0
+        || ev.estimated_cost_usd > MAX_REASONABLE_EVENT_COST_USD
+    {
+        return Err(StorageError::Validation(
+            "estimatedCostUsd는 0 이상의 유한한 값이어야 합니다.".into(),
+        ));
+    }
+    if !ev.audio_duration_sec.is_finite()
+        || ev.audio_duration_sec < 0.0
+        || ev.audio_duration_sec > MAX_REASONABLE_AUDIO_SECS
+    {
+        return Err(StorageError::Validation(
+            "audioDurationSec 값이 유효 범위를 벗어났습니다.".into(),
+        ));
+    }
+    if ev.word_count > MAX_REASONABLE_WORDS
+        || ev.char_count > MAX_REASONABLE_WORDS.saturating_mul(20)
+        || ev.stt_input_tokens > MAX_REASONABLE_TOKENS
+        || ev.stt_output_tokens > MAX_REASONABLE_TOKENS
+        || ev.polish_input_tokens > MAX_REASONABLE_TOKENS
+        || ev.polish_output_tokens > MAX_REASONABLE_TOKENS
+    {
+        return Err(StorageError::Validation(
+            "사용량 토큰/단어 수치가 허용 범위를 초과했습니다.".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn parse_ts_millis(ts: &str) -> Option<i64> {
     DateTime::<FixedOffset>::parse_from_rfc3339(ts)
+        .ok()
         .map(|dt| dt.timestamp_millis())
-        .unwrap_or(0)
+}
+
+fn sort_key_desc(ts: &str) -> i64 {
+    parse_ts_millis(ts).unwrap_or(0)
+}
+
+fn is_before_reset(created_at: &str, reset_at: Option<&str>) -> bool {
+    let Some(reset_str) = reset_at else {
+        return false;
+    };
+    match (parse_ts_millis(created_at), parse_ts_millis(reset_str)) {
+        (Some(ev_ms), Some(reset_ms)) => ev_ms < reset_ms,
+        _ => false,
+    }
 }
 
 #[derive(Debug, Clone)]
 pub struct UsageHistoryStore {
     usage_path: PathBuf,
     history_path: PathBuf,
+    ledger_path: PathBuf,
 }
 
 impl UsageHistoryStore {
@@ -76,6 +184,7 @@ impl UsageHistoryStore {
         Self {
             usage_path: base_dir.join("usage_events.json"),
             history_path: base_dir.join("history_items.json"),
+            ledger_path: base_dir.join("budget_ledger.json"),
         }
     }
 
@@ -97,45 +206,133 @@ impl UsageHistoryStore {
         &self.history_path
     }
 
+    pub fn ledger_path(&self) -> &Path {
+        &self.ledger_path
+    }
+
+    /// Reads `usage_events.json` fail-closed: only `NotFound` returns an empty list;
+    /// any IO/parse failure propagates as `Err`.
     pub fn list_usage_events(&self) -> Result<Vec<UsageEvent>, StorageError> {
-        if !self.usage_path.exists() {
-            return Ok(Vec::new());
+        match fs::read_to_string(&self.usage_path) {
+            Ok(raw) => {
+                let events: Vec<UsageEvent> = serde_json::from_str(&raw)?;
+                Ok(events)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+            Err(e) => Err(StorageError::Io(e)),
         }
-        let raw = fs::read_to_string(&self.usage_path)?;
-        let events: Vec<UsageEvent> = serde_json::from_str(&raw)?;
-        Ok(events)
     }
 
     fn save_usage_events(&self, events: &[UsageEvent]) -> Result<(), StorageError> {
-        if let Some(parent) = self.usage_path.parent() {
-            fs::create_dir_all(parent)?;
-        }
         let json = serde_json::to_string_pretty(events)?;
-        fs::write(&self.usage_path, json)?;
-        Ok(())
+        atomic_write(&self.usage_path, json.as_bytes())
+    }
+
+    /// Reads `budget_ledger.json` fail-closed (and migrates existing `usage_events.json` if ledger doesn't exist yet).
+    pub fn load_budget_ledger(&self) -> Result<BudgetLedger, StorageError> {
+        match fs::read_to_string(&self.ledger_path) {
+            Ok(raw) => {
+                let ledger: BudgetLedger = serde_json::from_str(&raw)?;
+                Ok(ledger)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                // Bootstrap ledger from existing usage_events if present (fail-closed on corrupt usage_events)
+                let events = self.list_usage_events()?;
+                let mut ledger = BudgetLedger::default();
+                for ev in events {
+                    validate_usage_event(&ev)?;
+                    ledger.entries.insert(
+                        ev.event_id,
+                        BudgetLedgerEntry {
+                            month_key: ev.month_key,
+                            cost_usd: ev.estimated_cost_usd,
+                        },
+                    );
+                }
+                Ok(ledger)
+            }
+            Err(e) => Err(StorageError::Io(e)),
+        }
+    }
+
+    fn save_budget_ledger(&self, ledger: &BudgetLedger) -> Result<(), StorageError> {
+        let json = serde_json::to_string_pretty(ledger)?;
+        atomic_write(&self.ledger_path, json.as_bytes())
+    }
+
+    /// Records a provisional or finalized cost entry into the budget ledger atomically.
+    pub fn upsert_ledger_cost(
+        &self,
+        key: &str,
+        month_key: &str,
+        cost_usd: f64,
+    ) -> Result<f64, StorageError> {
+        if !is_valid_month_key(month_key)
+            || !cost_usd.is_finite()
+            || cost_usd < 0.0
+            || cost_usd > MAX_REASONABLE_EVENT_COST_USD
+        {
+            return Err(StorageError::Validation("유효하지 않은 예산 원장 항목입니다.".into()));
+        }
+        let mut ledger = self.load_budget_ledger()?;
+        ledger.entries.insert(
+            key.to_string(),
+            BudgetLedgerEntry {
+                month_key: month_key.to_string(),
+                cost_usd,
+            },
+        );
+        let spent = ledger.monthly_spent_usd(month_key);
+        self.save_budget_ledger(&ledger)?;
+        Ok(spent)
+    }
+
+    /// Replaces a temporary stage key (e.g. `{event_id}:stt`) with the finalized `event_id` cost atomically.
+    pub fn finalize_ledger_cost(
+        &self,
+        provisional_key: &str,
+        final_event_id: &str,
+        month_key: &str,
+        total_cost_usd: f64,
+    ) -> Result<(), StorageError> {
+        if !is_valid_month_key(month_key)
+            || !total_cost_usd.is_finite()
+            || total_cost_usd < 0.0
+            || total_cost_usd > MAX_REASONABLE_EVENT_COST_USD
+        {
+            return Err(StorageError::Validation("유효하지 않은 예산 원장 정산 항목입니다.".into()));
+        }
+        let mut ledger = self.load_budget_ledger()?;
+        ledger.entries.remove(provisional_key);
+        ledger.entries.insert(
+            final_event_id.to_string(),
+            BudgetLedgerEntry {
+                month_key: month_key.to_string(),
+                cost_usd: total_cost_usd,
+            },
+        );
+        self.save_budget_ledger(&ledger)
     }
 
     pub fn list_history_items(&self) -> Result<Vec<HistoryItem>, StorageError> {
-        if !self.history_path.exists() {
-            return Ok(Vec::new());
+        match fs::read_to_string(&self.history_path) {
+            Ok(raw) => {
+                let mut items: Vec<HistoryItem> = serde_json::from_str(&raw)?;
+                items.sort_by_key(|a| std::cmp::Reverse(sort_key_desc(&a.created_at)));
+                items.truncate(MAX_HISTORY_ITEMS);
+                Ok(items)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+            Err(e) => Err(StorageError::Io(e)),
         }
-        let raw = fs::read_to_string(&self.history_path)?;
-        let mut items: Vec<HistoryItem> = serde_json::from_str(&raw)?;
-        items.sort_by_key(|a| std::cmp::Reverse(sort_key_desc(&a.created_at)));
-        items.truncate(MAX_HISTORY_ITEMS);
-        Ok(items)
     }
 
     fn save_history_items(&self, items: &[HistoryItem]) -> Result<(), StorageError> {
-        if let Some(parent) = self.history_path.parent() {
-            fs::create_dir_all(parent)?;
-        }
         let json = serde_json::to_string_pretty(items)?;
-        fs::write(&self.history_path, json)?;
-        Ok(())
+        atomic_write(&self.history_path, json.as_bytes())
     }
 
-    /// Records an anonymous `UsageEvent` (always persisted for dashboard & $10 hard cap)
+    /// Records an anonymous `UsageEvent` (updating both budget ledger and display stats)
     /// and optionally stores the text-only `HistoryItem` when `save_history == true` (capped at 200).
     pub fn record_dictation(
         &self,
@@ -152,8 +349,14 @@ impl UsageHistoryStore {
         Ok(())
     }
 
-    /// Idempotent union merge by `event_id` (deduplicates PC + Android events).
+    /// Validates all incoming events first, then updates `budget_ledger` (never bypassed by reset)
+    /// and merges non-reset events into `usage_events.json` idempotently by `event_id`.
     pub fn merge_usage_events(&self, incoming: &[UsageEvent]) -> Result<usize, StorageError> {
+        for ev in incoming {
+            validate_usage_event(ev)?;
+        }
+
+        let mut ledger = self.load_budget_ledger()?;
         let existing = self.list_usage_events()?;
         let mut by_id: HashMap<String, UsageEvent> = existing
             .into_iter()
@@ -161,14 +364,33 @@ impl UsageHistoryStore {
             .collect();
 
         let mut inserted = 0usize;
+        let mut ledger_changed = false;
+
         for ev in incoming {
-            if ev.event_id.trim().is_empty() {
+            if !ledger.entries.contains_key(&ev.event_id) {
+                ledger.entries.insert(
+                    ev.event_id.clone(),
+                    BudgetLedgerEntry {
+                        month_key: ev.month_key.clone(),
+                        cost_usd: ev.estimated_cost_usd,
+                    },
+                );
+                ledger_changed = true;
+            }
+
+            // Do not resurrect display stats from before the user's last "통계 초기화"
+            if is_before_reset(&ev.created_at, ledger.stats_reset_at.as_deref()) {
                 continue;
             }
+
             if !by_id.contains_key(&ev.event_id) {
                 by_id.insert(ev.event_id.clone(), ev.clone());
                 inserted += 1;
             }
+        }
+
+        if ledger_changed {
+            self.save_budget_ledger(&ledger)?;
         }
 
         let mut all: Vec<UsageEvent> = by_id.into_values().collect();
@@ -218,17 +440,19 @@ impl UsageHistoryStore {
         self.save_history_items(&[])
     }
 
+    /// Clears display usage statistics and records `stats_reset_at` so re-syncing does not resurrect
+    /// cleared display numbers, while PRESERVING `budget_ledger.entries` so the $10 monthly cap is never bypassed.
     pub fn reset_usage_stats(&self) -> Result<(), StorageError> {
+        let mut ledger = self.load_budget_ledger()?;
+        ledger.stats_reset_at = Some(Utc::now().to_rfc3339());
+        self.save_budget_ledger(&ledger)?;
         self.save_usage_events(&[])
     }
 
-    pub fn monthly_cost_usd(&self, month_key: &str) -> Result<f64, StorageError> {
-        let events = self.list_usage_events()?;
-        Ok(events
-            .iter()
-            .filter(|e| e.month_key == month_key)
-            .map(|e| e.estimated_cost_usd)
-            .sum())
+    /// Returns authoritative monthly spent USD from the persistent `budget_ledger` (fail-closed on IO/parse error).
+    pub fn monthly_budget_spent_usd(&self, month_key: &str) -> Result<f64, StorageError> {
+        let ledger = self.load_budget_ledger()?;
+        Ok(ledger.monthly_spent_usd(month_key))
     }
 }
 
@@ -298,7 +522,6 @@ mod tests {
         let dir = tempdir().expect("tempdir");
         let store = UsageHistoryStore::new(dir.path().to_path_buf());
 
-        // Insert 205 items -> history capped at 200, usage keeps all 205
         let mut events = Vec::new();
         let mut items = Vec::new();
         for i in 0..205 {
@@ -312,10 +535,9 @@ mod tests {
 
         let hist = store.list_history_items().unwrap();
         assert_eq!(hist.len(), MAX_HISTORY_ITEMS);
-        assert_eq!(hist[0].event_id, "ev-204"); // newest first
+        assert_eq!(hist[0].event_id, "ev-204");
         assert_eq!(store.list_usage_events().unwrap().len(), 205);
 
-        // With save_history == false, anonymous usage event still recorded, history unchanged
         let extra_ev = sample_event("ev-off", "2026-12", "2026-12-17T05:00:00Z", 0.50, 25);
         let extra_hist = sample_history("ev-off", "2026-12-17T05:00:00Z");
         store
@@ -329,9 +551,57 @@ mod tests {
             .iter()
             .all(|h| h.event_id != "ev-off"));
 
-        // Duplicate merge is idempotent
         let dup = sample_event("ev-off", "2026-12", "2026-12-17T05:00:00Z", 0.50, 25);
         assert_eq!(store.merge_usage_events(&[dup]).unwrap(), 0);
         assert_eq!(store.list_usage_events().unwrap().len(), 206);
+    }
+
+    #[test]
+    fn corrupt_usage_file_fails_closed_instead_of_returning_zero() {
+        let dir = tempdir().expect("tempdir");
+        let store = UsageHistoryStore::new(dir.path().to_path_buf());
+        fs::write(store.usage_path(), "{corrupt json").unwrap();
+
+        assert!(store.list_usage_events().is_err());
+        assert!(store.monthly_budget_spent_usd("2026-12").is_err());
+    }
+
+    #[test]
+    fn rejects_invalid_remote_usage_events_negative_nan_and_bad_month_key() {
+        let dir = tempdir().expect("tempdir");
+        let store = UsageHistoryStore::new(dir.path().to_path_buf());
+
+        let neg = sample_event("e-neg", "2026-12", "2026-12-17T01:00:00Z", -1.0, 5);
+        assert!(store.merge_usage_events(&[neg]).is_err());
+
+        let nan_ev = sample_event("e-nan", "2026-12", "2026-12-17T01:00:00Z", f64::NAN, 5);
+        assert!(store.merge_usage_events(&[nan_ev]).is_err());
+
+        let bad_month = sample_event("e-mon", "2026-13", "2026-12-17T01:00:00Z", 0.1, 5);
+        assert!(store.merge_usage_events(&[bad_month]).is_err());
+    }
+
+    #[test]
+    fn reset_stats_preserves_monthly_budget_ledger_and_blocks_resurrection() {
+        let dir = tempdir().expect("tempdir");
+        let store = UsageHistoryStore::new(dir.path().to_path_buf());
+
+        let past_ev = sample_event("ev-past", "2026-12", "2025-01-01T00:00:00Z", 9.50, 100);
+        store
+            .merge_usage_events(std::slice::from_ref(&past_ev))
+            .unwrap();
+        assert!((store.monthly_budget_spent_usd("2026-12").unwrap() - 9.50).abs() < 1e-9);
+
+        // User clicks "통계 초기화"
+        store.reset_usage_stats().unwrap();
+        assert!(store.list_usage_events().unwrap().is_empty());
+        // Budget ledger MUST still retain $9.50 so $10 cap cannot be bypassed!
+        assert!((store.monthly_budget_spent_usd("2026-12").unwrap() - 9.50).abs() < 1e-9);
+
+        // Re-syncing old event does not resurrect display stats, while still recording new old-timestamp cost in ledger
+        let old_android = sample_event("ev-old-and", "2026-12", "2025-01-02T00:00:00Z", 0.60, 50);
+        store.merge_usage_events(&[past_ev, old_android]).unwrap();
+        assert!(store.list_usage_events().unwrap().is_empty());
+        assert!((store.monthly_budget_spent_usd("2026-12").unwrap() - 10.10).abs() < 1e-9);
     }
 }

@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use super::StorageError;
+use super::{atomic_write, StorageError};
 
 pub const MIN_RECORDING_SECS: u32 = 30;
 pub const MAX_RECORDING_SECS: u32 = 600;
@@ -383,12 +383,17 @@ impl AppConfig {
         self.polish_mode
     }
 
-    /// Resolves per-app paste mode override (applies safely for terminals regardless of `app_rules_enabled`).
+    /// Resolves per-app paste mode override.
+    /// Consistent with `app_rules_enabled`: returns `None` whenever `app_rules_enabled == false`,
+    /// falling back cleanly to the global `terminal_paste_mode`.
     pub fn resolve_paste_mode_override(
         &self,
         process_name: Option<&str>,
         window_title: Option<&str>,
     ) -> Option<TerminalPasteMode> {
+        if !self.app_rules_enabled {
+            return None;
+        }
         if let Some(rule) = self
             .app_rules
             .iter()
@@ -440,11 +445,8 @@ impl ConfigStore {
 
     pub fn save(&self, config: &AppConfig) -> Result<AppConfig, StorageError> {
         let sanitized = config.clone().sanitized();
-        if let Some(parent) = self.path.parent() {
-            fs::create_dir_all(parent)?;
-        }
         let json = serde_json::to_string_pretty(&sanitized)?;
-        fs::write(&self.path, json)?;
+        atomic_write(&self.path, json.as_bytes())?;
         Ok(sanitized)
     }
 }
@@ -512,7 +514,18 @@ mod tests {
             PolishMode::Light
         );
 
-        // Terminal paste override still works safely even when app_rules_enabled == false
+        // When OFF, neither per-app polish mode nor per-app paste override applies
+        assert_eq!(
+            cfg.resolve_paste_mode_override(Some("mintty.exe"), None),
+            None
+        );
+        assert_eq!(
+            cfg.resolve_paste_mode_override(Some("WindowsTerminal.exe"), None),
+            None
+        );
+
+        // When ON, preset rules (both polish mode and paste override) apply
+        cfg.app_rules_enabled = true;
         assert_eq!(
             cfg.resolve_paste_mode_override(Some("mintty.exe"), None),
             Some(TerminalPasteMode::ShiftInsert)
@@ -521,9 +534,6 @@ mod tests {
             cfg.resolve_paste_mode_override(Some("WindowsTerminal.exe"), None),
             Some(TerminalPasteMode::CtrlShiftV)
         );
-
-        // When ON, preset rules apply
-        cfg.app_rules_enabled = true;
         assert_eq!(
             cfg.resolve_polish_mode(Some("orca.exe"), None),
             PolishMode::Coding

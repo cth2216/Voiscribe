@@ -21,12 +21,13 @@ use crate::audio::{
     encode_wav_16khz_mono, trim_silence_vad, AudioRecorder, MicStatus, VadConfig, VadResult,
 };
 use crate::budget::{
-    aggregate_usage_dashboard, check_budget_before_api_call, BudgetLevel, UsageDashboardStats,
+    aggregate_usage_dashboard, check_budget_spent_usd, BudgetLevel, BudgetStatus,
+    UsageDashboardStats,
 };
 use crate::hotkey::{check_korean_hotkey_warning, HotkeyManager};
 use crate::injector::{
-    capture_foreground_target, copy_secret_with_auto_clear, inject_text_with_override,
-    ForegroundTarget, InjectionOutcome,
+    capture_foreground_target, clear_pairing_clipboard_if_matches, copy_secret_with_auto_clear,
+    inject_text_with_override, ForegroundTarget, InjectionOutcome, PairingClipboardToken,
 };
 use crate::overlay::{OverlayController, OverlayPhase, OverlayStatePayload};
 use crate::providers::{
@@ -108,6 +109,7 @@ pub struct AppState {
     pub shutting_down: AtomicBool,
     pub shutdown_tx: tokio::sync::watch::Sender<bool>,
     pub last_result: Mutex<Option<LastDictationSummary>>,
+    pub active_pairing_clipboard: Mutex<Option<PairingClipboardToken>>,
 }
 
 impl AppState {
@@ -152,6 +154,7 @@ impl AppState {
             shutting_down: AtomicBool::new(false),
             shutdown_tx,
             last_result: Mutex::new(None),
+            active_pairing_clipboard: Mutex::new(None),
         }
     }
 
@@ -159,20 +162,49 @@ impl AppState {
         self.config.lock().map(|g| g.clone()).unwrap_or_default()
     }
 
-    fn compute_dashboard(&self) -> UsageDashboardStats {
-        let cfg = self.current_config();
-        let events = self
+    /// Serializes budget check with sync merges under `sync_merge_lock` and fails closed on IO/parse error.
+    fn check_budget_fail_closed(&self, cfg: &AppConfig, month_key: &str) -> Result<BudgetStatus, String> {
+        let _guard = self
+            .sync_merge_lock
+            .lock()
+            .map_err(|_| "예산 잠금 오류로 안전을 위해 API 호출을 차단했습니다.".to_string())?;
+        let spent = self
             .usage_history_store
-            .list_usage_events()
-            .unwrap_or_default();
-        aggregate_usage_dashboard(
-            &events,
-            &current_date_prefix(),
-            &current_month_key(),
+            .monthly_budget_spent_usd(month_key)
+            .map_err(|e| format!("사용량/예산 데이터 읽기 실패로 API 호출을 차단했습니다: {e}"))?;
+        check_budget_spent_usd(
+            spent,
+            month_key,
             cfg.monthly_budget_usd,
             cfg.budget_warn_percent,
             self.pricing.default_krw_per_usd,
         )
+    }
+
+    fn compute_dashboard(&self) -> Result<UsageDashboardStats, String> {
+        let cfg = self.current_config();
+        let month_key = current_month_key();
+        let _guard = self
+            .sync_merge_lock
+            .lock()
+            .map_err(|_| "사용량 통계 잠금 오류".to_string())?;
+        let events = self
+            .usage_history_store
+            .list_usage_events()
+            .map_err(|e| e.to_string())?;
+        let ledger_spent = self
+            .usage_history_store
+            .monthly_budget_spent_usd(&month_key)
+            .map_err(|e| e.to_string())?;
+        Ok(aggregate_usage_dashboard(
+            &events,
+            ledger_spent,
+            &current_date_prefix(),
+            &month_key,
+            cfg.monthly_budget_usd,
+            cfg.budget_warn_percent,
+            self.pricing.default_krw_per_usd,
+        ))
     }
 
     fn sync_service_state(&self, app: &AppHandle) -> SyncServiceState {
@@ -267,18 +299,8 @@ fn start_recording(app: &AppHandle) {
 
     let cfg = state.current_config();
 
-    // Budget hard cap guard before recording starts (0 API requests when exceeded)
-    let events = state
-        .usage_history_store
-        .list_usage_events()
-        .unwrap_or_default();
-    if let Err(budget_msg) = check_budget_before_api_call(
-        &events,
-        &current_month_key(),
-        cfg.monthly_budget_usd,
-        cfg.budget_warn_percent,
-        state.pricing.default_krw_per_usd,
-    ) {
+    // Fail-closed budget hard cap guard before recording starts (serialized with sync_merge_lock)
+    if let Err(budget_msg) = state.check_budget_fail_closed(&cfg, &current_month_key()) {
         state.hotkeys.notify_recording_stopped();
         show_error_overlay(&state, app, budget_msg);
         return;
@@ -452,18 +474,9 @@ fn finish_recording_for_session(app: &AppHandle, expected_session_id: u64) {
         drop(trimmed);
         drop(recorded);
 
-        // Strict budget hard-cap guard immediately before Gemini API call (0 network requests if exceeded)
-        let current_events = st
-            .usage_history_store
-            .list_usage_events()
-            .unwrap_or_default();
-        let pre_budget = match check_budget_before_api_call(
-            &current_events,
-            &current_month_key(),
-            cfg.monthly_budget_usd,
-            cfg.budget_warn_percent,
-            st.pricing.default_krw_per_usd,
-        ) {
+        // Fail-closed budget hard-cap guard immediately before STT API call (0 network requests if exceeded/corrupt)
+        let month_key_for_call = current_month_key();
+        let pre_budget = match st.check_budget_fail_closed(&cfg, &month_key_for_call) {
             Ok(b) => b,
             Err(budget_msg) => {
                 st.processing.store(false, Ordering::SeqCst);
@@ -538,10 +551,18 @@ fn finish_recording_for_session(app: &AppHandle, expected_session_id: u64) {
         let stt_vocab = st.dictionary_store.stt_custom_vocabulary();
         let polisher_vocab = st.dictionary_store.polisher_vocabulary();
 
+        let event_id = Uuid::new_v4().to_string();
+        let provisional_stt_key = format!("{event_id}:stt");
+
         let pipeline = DictationPipeline::new(stt, polisher, st.pricing.clone());
+        let app_for_guard = app_handle.clone();
         let app_for_stage = app_handle.clone();
+        let month_key_guard = month_key_for_call.clone();
+        let prov_key_guard = provisional_stt_key.clone();
+        let cfg_guard = cfg.clone();
+
         let pipeline_res = pipeline
-            .run_with_stage_callback(
+            .run_with_guards(
                 SttRequest {
                     audio_wav: wav_bytes,
                     mime_type: "audio/wav".to_string(),
@@ -551,6 +572,31 @@ fn finish_recording_for_session(app: &AppHandle, expected_session_id: u64) {
                 cfg.polisher_model,
                 target.process_name.clone(),
                 polisher_vocab,
+                move |stt_cost_usd| {
+                    // Record STT cost into persistent budget ledger and re-check monthly cap BEFORE Polisher call
+                    let guard_state = app_for_guard.state::<AppState>();
+                    let _lock = guard_state.sync_merge_lock.lock().map_err(|_| {
+                        "예산 잠금 오류 — 2단계 교정을 생략하고 원문을 입력했습니다.".to_string()
+                    })?;
+                    let updated_spent = guard_state
+                        .usage_history_store
+                        .upsert_ledger_cost(&prov_key_guard, &month_key_guard, stt_cost_usd)
+                        .map_err(|e| format!("예산 원장 저장 실패({e}) — 2단계 교정을 생략했습니다."))?;
+                    check_budget_spent_usd(
+                        updated_spent,
+                        &month_key_guard,
+                        cfg_guard.monthly_budget_usd,
+                        cfg_guard.budget_warn_percent,
+                        guard_state.pricing.default_krw_per_usd,
+                    )
+                    .map(|_| ())
+                    .map_err(|_| {
+                        format!(
+                            "이번 달 예산 한도(${:.2})에 도달하여 2단계 교정을 생략하고 원문을 입력했습니다.",
+                            cfg_guard.monthly_budget_usd
+                        )
+                    })
+                },
                 move || {
                     let stage_state = app_for_stage.state::<AppState>();
                     stage_state.overlay.show_state(
@@ -578,11 +624,10 @@ fn finish_recording_for_session(app: &AppHandle, expected_session_id: u64) {
             }
         };
 
-        // Persist anonymous UsageEvent (always) + text-only HistoryItem (if save_history == true)
+        // Persist finalized budget ledger + anonymous UsageEvent (always) + text-only HistoryItem (if save_history == true)
         let now = Local::now();
-        let event_id = Uuid::new_v4().to_string();
         let created_at = now.to_rfc3339();
-        let month_key = now.format("%Y-%m").to_string();
+        let month_key = month_key_for_call;
         let status_str = if output.polisher_fallback {
             "polisher_fallback".to_string()
         } else {
@@ -593,7 +638,7 @@ fn finish_recording_for_session(app: &AppHandle, expected_session_id: u64) {
             event_id: event_id.clone(),
             device_id: cfg.device_id.clone(),
             created_at: created_at.clone(),
-            month_key,
+            month_key: month_key.clone(),
             platform: "windows".to_string(),
             target_app: target.process_name.clone(),
             mode: output.mode.as_str().to_string(),
@@ -612,7 +657,7 @@ fn finish_recording_for_session(app: &AppHandle, expected_session_id: u64) {
         };
 
         let history_item = HistoryItem {
-            event_id,
+            event_id: event_id.clone(),
             device_id: cfg.device_id.clone(),
             created_at: created_at.clone(),
             platform: "windows".to_string(),
@@ -634,6 +679,14 @@ fn finish_recording_for_session(app: &AppHandle, expected_session_id: u64) {
         };
 
         if let Ok(_guard) = st.sync_merge_lock.lock() {
+            if let Err(err) = st.usage_history_store.finalize_ledger_cost(
+                &provisional_stt_key,
+                &event_id,
+                &month_key,
+                output.cost.total_usd,
+            ) {
+                tracing::warn!("failed to finalize budget ledger cost: {err}");
+            }
             if let Err(err) =
                 st.usage_history_store
                     .record_dictation(usage_event, Some(history_item), cfg.save_history)
@@ -719,6 +772,16 @@ async fn graceful_shutdown_and_flush(app: &AppHandle) {
     state.sync_server.stop();
     let _ = state.recorder.cancel();
 
+    // Immediately scrub any active pairing code from the Windows clipboard if sequence + marker match
+    if let Some(pairing_token) = state
+        .active_pairing_clipboard
+        .lock()
+        .ok()
+        .and_then(|mut g| g.take())
+    {
+        let _ = clear_pairing_clipboard_if_matches(&pairing_token);
+    }
+
     // 2. Wait up to SHUTDOWN_DRAIN_TIMEOUT_SECS (exceeding finalize grace + DELETE retries)
     //    so any in-flight finalize response registers and deletes its remote file before exit
     let deadline =
@@ -764,7 +827,7 @@ fn get_app_snapshot(state: State<'_, AppState>) -> Result<AppSnapshot, String> {
     let api_key_masked = api_key.as_ref().map(|k| mask_api_key(k.as_str()));
     let hotkey_warning = check_korean_hotkey_warning(&config.hotkey);
     let last_result = state.last_result.lock().ok().and_then(|g| g.clone());
-    let dashboard = state.compute_dashboard();
+    let dashboard = state.compute_dashboard()?;
 
     Ok(AppSnapshot {
         config,
@@ -924,7 +987,7 @@ fn import_dictionary_json(
 // --- Usage Dashboard & History Commands ---
 
 #[tauri::command]
-fn get_usage_dashboard(state: State<'_, AppState>) -> UsageDashboardStats {
+fn get_usage_dashboard(state: State<'_, AppState>) -> Result<UsageDashboardStats, String> {
     state.compute_dashboard()
 }
 
@@ -972,7 +1035,7 @@ fn reset_usage_stats(state: State<'_, AppState>) -> Result<UsageDashboardStats, 
             .reset_usage_stats()
             .map_err(|e| e.to_string())?;
     }
-    Ok(state.compute_dashboard())
+    state.compute_dashboard()
 }
 
 #[tauri::command]
@@ -1020,9 +1083,12 @@ fn copy_pairing_code(state: State<'_, AppState>) -> Result<String, String> {
         .unwrap_or_else(|| "127.0.0.1".to_string());
     let port = state.sync_server.running_port().unwrap_or(cfg.sync_port);
     let uri = build_pairing_uri(&host, port, token.as_str(), &cfg.device_id);
-    copy_secret_with_auto_clear(&uri, PAIRING_CLIPBOARD_CLEAR_SECS)?;
+    let clipboard_token = copy_secret_with_auto_clear(&uri, PAIRING_CLIPBOARD_CLEAR_SECS)?;
+    if let Ok(mut guard) = state.active_pairing_clipboard.lock() {
+        *guard = Some(clipboard_token);
+    }
     Ok(format!(
-        "페어링 연결 코드가 복사되었습니다(Win+V 제외 · {PAIRING_CLIPBOARD_CLEAR_SECS}초 후 자동 삭제)."
+        "페어링 연결 코드가 복사되었습니다(Win+V 제외 · {PAIRING_CLIPBOARD_CLEAR_SECS}초 후 및 앱 종료 시 자동 삭제)."
     ))
 }
 

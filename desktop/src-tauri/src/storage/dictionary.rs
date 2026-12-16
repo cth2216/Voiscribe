@@ -1,3 +1,4 @@
+use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -6,10 +7,11 @@ use chrono::{DateTime, FixedOffset, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use super::StorageError;
+use super::{atomic_write, StorageError};
 
 pub const DICTIONARY_SCHEMA_VERSION: u32 = 1;
 pub const MAX_DICTIONARY_VOCAB_FOR_API: usize = 1_000;
+pub const MAX_DICTIONARY_JSON_BYTES: usize = 2 * 1024 * 1024; // 2 MiB
 pub const MAX_TERM_LEN: usize = 120;
 pub const MAX_CATEGORY_LEN: usize = 64;
 pub const MAX_NOTE_LEN: usize = 300;
@@ -67,6 +69,32 @@ pub struct DictionaryMergeReport {
     pub total_active: usize,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RawImportEntry {
+    id: String,
+    term: String,
+    #[serde(default)]
+    aliases: Vec<String>,
+    #[serde(default)]
+    category: Option<String>,
+    #[serde(default)]
+    note: Option<String>,
+    /// Optional for PLAN 7.1 JSON compatibility; falls back to document `updatedAt` or current UTC.
+    #[serde(default)]
+    updated_at: Option<String>,
+    #[serde(default)]
+    deleted_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RawImportDocument {
+    schema_version: u32,
+    updated_at: String,
+    entries: Vec<RawImportEntry>,
+}
+
 fn now_rfc3339() -> String {
     Utc::now().to_rfc3339()
 }
@@ -76,10 +104,34 @@ fn parse_rfc3339(s: &str) -> Result<DateTime<FixedOffset>, StorageError> {
         .map_err(|_| StorageError::Validation(format!("잘못된 ISO 8601 시각 형식입니다: {s}")))
 }
 
-fn is_newer_timestamp(candidate: &str, existing: &str) -> bool {
-    match (parse_rfc3339(candidate), parse_rfc3339(existing)) {
-        (Ok(c), Ok(e)) => c > e,
-        _ => candidate > existing,
+fn effective_lww_timestamp(entry: &DictionaryEntry) -> Option<DateTime<FixedOffset>> {
+    let upd = parse_rfc3339(&entry.updated_at).ok();
+    let del = entry
+        .deleted_at
+        .as_deref()
+        .and_then(|d| parse_rfc3339(d).ok());
+    match (upd, del) {
+        (Some(u), Some(d)) => Some(u.max(d)),
+        (Some(u), None) => Some(u),
+        (None, Some(d)) => Some(d),
+        (None, None) => None,
+    }
+}
+
+/// LWW comparison using `max(updated_at, deleted_at)`.
+/// On exact timestamp tie, deletion (`deleted_at.is_some()`) wins over active entry.
+fn should_replace_lww(incoming: &DictionaryEntry, existing: &DictionaryEntry) -> bool {
+    let cmp = match (
+        effective_lww_timestamp(incoming),
+        effective_lww_timestamp(existing),
+    ) {
+        (Some(inc), Some(ex)) => inc.cmp(&ex),
+        _ => incoming.updated_at.cmp(&existing.updated_at),
+    };
+    match cmp {
+        Ordering::Greater => true,
+        Ordering::Less => false,
+        Ordering::Equal => incoming.deleted_at.is_some() && existing.deleted_at.is_none(),
     }
 }
 
@@ -275,12 +327,8 @@ impl DictionaryStore {
     }
 
     pub fn save_document(&self, doc: &DictionaryDocument) -> Result<(), StorageError> {
-        if let Some(parent) = self.path.parent() {
-            fs::create_dir_all(parent)?;
-        }
         let json = serde_json::to_string_pretty(doc)?;
-        fs::write(&self.path, json)?;
-        Ok(())
+        atomic_write(&self.path, json.as_bytes())
     }
 
     pub fn list_active(&self) -> Result<Vec<DictionaryEntry>, StorageError> {
@@ -368,7 +416,7 @@ impl DictionaryStore {
                     report.inserted += 1;
                 }
                 Some(existing) => {
-                    if is_newer_timestamp(&entry.updated_at, &existing.updated_at) {
+                    if should_replace_lww(&entry, existing) {
                         by_id.insert(entry.id.clone(), entry);
                         report.updated += 1;
                     } else {
@@ -403,8 +451,38 @@ impl DictionaryStore {
         json_text: &str,
         mode: DictionaryImportMode,
     ) -> Result<DictionaryMergeReport, StorageError> {
-        let parsed: DictionaryDocument = serde_json::from_str(json_text)?;
-        let validated = validate_dictionary_document(&parsed)?;
+        if json_text.len() > MAX_DICTIONARY_JSON_BYTES {
+            return Err(StorageError::Validation(
+                "사전 JSON 파일 크기가 2MiB 상한을 초과했습니다.".into(),
+            ));
+        }
+        let parsed: RawImportDocument = serde_json::from_str(json_text)?;
+        let fallback_updated_at = if parsed.updated_at.trim().is_empty() {
+            now_rfc3339()
+        } else {
+            parsed.updated_at.trim().to_string()
+        };
+        let converted = DictionaryDocument {
+            schema_version: parsed.schema_version,
+            updated_at: fallback_updated_at.clone(),
+            entries: parsed
+                .entries
+                .into_iter()
+                .map(|raw| DictionaryEntry {
+                    id: raw.id,
+                    term: raw.term,
+                    aliases: raw.aliases,
+                    category: raw.category,
+                    note: raw.note,
+                    updated_at: raw
+                        .updated_at
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or_else(|| fallback_updated_at.clone()),
+                    deleted_at: raw.deleted_at,
+                })
+                .collect(),
+        };
+        let validated = validate_dictionary_document(&converted)?;
 
         match mode {
             DictionaryImportMode::Merge => self.merge_entries(&validated.entries),
@@ -597,5 +675,60 @@ mod tests {
             .unwrap();
         assert_eq!(rep.total_active, 1);
         assert_eq!(store.list_active().unwrap()[0].term, "Tailscale");
+
+        // PLAN 7.1 compatibility: entry without updatedAt defaults to top-level updatedAt
+        let plan71_json = r#"{
+          "schemaVersion": 1,
+          "updatedAt": "2026-12-17T04:00:00Z",
+          "entries": [
+            {
+              "id": "entry-plan71",
+              "term": "voiscribe",
+              "aliases": ["보이스크라이브"],
+              "category": "app",
+              "note": "PLAN 7.1 format"
+            }
+          ]
+        }"#;
+        let rep71 = store
+            .import_v1_json(plan71_json, DictionaryImportMode::Merge)
+            .unwrap();
+        assert_eq!(rep71.inserted, 1);
+
+        // Reject > 2MiB dictionary JSON before parsing
+        let huge = " ".repeat(MAX_DICTIONARY_JSON_BYTES + 1);
+        assert!(store.import_v1_json(&huge, DictionaryImportMode::Merge).is_err());
+
+        // LWW tie-breaker: equal timestamp prefers deletion (tombstone) over active
+        let active_tie = DictionaryEntry {
+            id: "tie-1".into(),
+            term: "TieTerm".into(),
+            aliases: vec![],
+            category: None,
+            note: None,
+            updated_at: "2026-12-17T05:00:00Z".into(),
+            deleted_at: None,
+        };
+        let delete_tie = DictionaryEntry {
+            id: "tie-1".into(),
+            term: "TieTerm".into(),
+            aliases: vec![],
+            category: None,
+            note: None,
+            updated_at: "2026-12-17T05:00:00Z".into(),
+            deleted_at: Some("2026-12-17T05:00:00Z".into()),
+        };
+        store
+            .merge_entries(std::slice::from_ref(&active_tie))
+            .unwrap();
+        store.merge_entries(&[delete_tie]).unwrap();
+        assert!(store
+            .list_active()
+            .unwrap()
+            .iter()
+            .all(|e| e.id != "tie-1"));
+        // Re-merging active with same timestamp must NOT resurrect deleted entry
+        let rep_tie = store.merge_entries(&[active_tie]).unwrap();
+        assert_eq!(rep_tie.skipped, 1);
     }
 }

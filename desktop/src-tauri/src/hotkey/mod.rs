@@ -371,6 +371,7 @@ mod low_level_hook {
 
     struct ActiveHookContext {
         target: ParsedHotkey,
+        consume_matched_key: bool,
         tx: SyncSender<HookKeyEvent>,
         started_at: Instant,
         ctrl: bool,
@@ -382,11 +383,21 @@ mod low_level_hook {
 
     static HOOK_CTX: Mutex<Option<ActiveHookContext>> = Mutex::new(None);
 
+    /// Pure decision helper so PTT/Both key-consumption logic is unit-testable without Win32 hooks.
+    pub(super) fn should_consume_matched_key(
+        consume_enabled: bool,
+        main_hit: bool,
+        combo_matched_or_active: bool,
+    ) -> bool {
+        consume_enabled && main_hit && combo_matched_or_active
+    }
+
     unsafe extern "system" fn keyboard_proc(
         n_code: i32,
         w_param: WPARAM,
         l_param: LPARAM,
     ) -> LRESULT {
+        let mut consume = false;
         if n_code >= 0 && l_param != 0 {
             let kb = &*(l_param as *const KBDLLHOOKSTRUCT);
             let vk = kb.vkCode;
@@ -419,13 +430,20 @@ mod low_level_hook {
                             if ctx
                                 .target
                                 .modifiers_satisfied(ctx.ctrl, ctx.shift, ctx.alt, ctx.super_key)
-                                && !ctx.combo_active
                             {
-                                ctx.combo_active = true;
-                                let _ = ctx.tx.try_send(HookKeyEvent {
-                                    pressed: true,
-                                    timestamp_ms: now_ms,
-                                });
+                                if !ctx.combo_active {
+                                    ctx.combo_active = true;
+                                    let _ = ctx.tx.try_send(HookKeyEvent {
+                                        pressed: true,
+                                        timestamp_ms: now_ms,
+                                    });
+                                }
+                                // Consume initial press and OS key-repeats of matched PTT/Both main key
+                                consume = should_consume_matched_key(
+                                    ctx.consume_matched_key,
+                                    true,
+                                    true,
+                                );
                             }
                         } else if is_up && ctx.combo_active {
                             let mod_released = !ctx.target.modifiers_satisfied(
@@ -440,11 +458,20 @@ mod low_level_hook {
                                     pressed: false,
                                     timestamp_ms: now_ms,
                                 });
+                                // Consume main key release (never swallow modifier releases so OS state stays clean)
+                                consume = should_consume_matched_key(
+                                    ctx.consume_matched_key,
+                                    main_hit,
+                                    true,
+                                );
                             }
                         }
                     }
                 }
             }
+        }
+        if consume {
+            return 1;
         }
         CallNextHookEx(ptr::null_mut(), n_code, w_param, l_param)
     }
@@ -471,9 +498,12 @@ mod low_level_hook {
             let (tx, rx) = mpsc::sync_channel::<HookKeyEvent>(128);
             let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<u32, String>>(1);
 
+            let consume_matched_key =
+                mode != TriggerMode::Toggle || parsed.main_vk == super::MainKeyVk::RightAltOrHangul;
             if let Ok(mut guard) = HOOK_CTX.lock() {
                 *guard = Some(ActiveHookContext {
                     target: parsed,
+                    consume_matched_key,
                     tx,
                     started_at: Instant::now(),
                     ctrl: false,
@@ -685,10 +715,15 @@ impl HotkeyManager {
     }
 
     fn stop_low_level_hook(&self) {
-        if let Ok(mut guard) = self.low_level_hook.lock() {
-            if let Some(mut handle) = guard.take() {
-                handle.stop();
-            }
+        // Take the handle and DROP `self.low_level_hook` lock BEFORE calling `stop()`/`join()`
+        // so worker callbacks invoking `notify_recording_stopped()` can never deadlock on shutdown.
+        let handle = self
+            .low_level_hook
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.take());
+        if let Some(mut handle) = handle {
+            handle.stop();
         }
     }
 
@@ -897,5 +932,14 @@ mod tests {
         assert_eq!(sm.on_key_event(false, 4100), TriggerAction::None);
         sm.reset_idle();
         assert_eq!(sm.on_key_event(true, 5000), TriggerAction::StartRecording);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn ptt_key_consumption_consumes_only_matched_main_key() {
+        assert!(low_level_hook::should_consume_matched_key(true, true, true));
+        assert!(!low_level_hook::should_consume_matched_key(false, true, true));
+        assert!(!low_level_hook::should_consume_matched_key(true, false, true));
+        assert!(!low_level_hook::should_consume_matched_key(true, true, false));
     }
 }

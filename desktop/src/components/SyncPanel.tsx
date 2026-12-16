@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import type { AppConfig, SyncStatusInfo } from "../types";
 
@@ -23,45 +23,60 @@ export function SyncPanel({
   const [qrSvg, setQrSvg] = useState<string | null>(null);
   const [qrVisible, setQrVisible] = useState(false);
   const [qrError, setQrError] = useState<string | null>(null);
+  const qrOpSeqRef = useRef(0);
 
   useEffect(() => {
     setPortInput(String(config.syncPort));
   }, [config.syncPort]);
 
-  // Ensure content protection is ALWAYS released when leaving SyncPanel
+  const scheduleReleaseProtectionAfterDomCommit = (expectedSeq: number) => {
+    window.requestAnimationFrame(() => {
+      window.requestAnimationFrame(() => {
+        window.setTimeout(() => {
+          if (qrOpSeqRef.current !== expectedSeq) return;
+          void invoke("set_window_content_protected", {
+            protected: false,
+          }).catch(() => {});
+        }, 200);
+      });
+    });
+  };
+
+  // Ensure content protection is released after DOM unmount commit (2 rAF + 200ms)
   useEffect(() => {
     return () => {
-      void invoke("set_window_content_protected", { protected: false }).catch(
-        () => {},
-      );
+      const seq = ++qrOpSeqRef.current;
+      scheduleReleaseProtectionAfterDomCommit(seq);
     };
   }, []);
 
   const handleToggleQr = async (nextAllow: boolean) => {
     setQrError(null);
+    const opSeq = ++qrOpSeqRef.current;
+
     if (!nextAllow) {
-      // Remove QR from DOM first, then release content protection (prevents RDP white window)
+      // Remove QR from DOM first, wait 2 rAF + 200ms, then release content protection
       setQrVisible(false);
       setQrSvg(null);
-      await invoke("set_window_content_protected", { protected: false }).catch(
-        () => {},
-      );
+      scheduleReleaseProtectionAfterDomCommit(opSeq);
       await onUpdateConfig({ ...config, allowRemoteQr: false });
       return;
     }
 
     try {
       await onUpdateConfig({ ...config, allowRemoteQr: true });
+      if (qrOpSeqRef.current !== opSeq) return;
       await invoke("set_window_content_protected", { protected: true });
+      if (qrOpSeqRef.current !== opSeq) return;
       const svg = await invoke<string>("get_pairing_qr_svg");
+      if (qrOpSeqRef.current !== opSeq) return;
       setQrSvg(svg);
       setQrVisible(true);
     } catch (err) {
+      if (qrOpSeqRef.current !== opSeq) return;
       setQrVisible(false);
       setQrSvg(null);
-      await invoke("set_window_content_protected", { protected: false }).catch(
-        () => {},
-      );
+      scheduleReleaseProtectionAfterDomCommit(opSeq);
       setQrError(String(err));
     }
   };
