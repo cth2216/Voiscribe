@@ -1,5 +1,6 @@
 use std::fs;
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -11,9 +12,9 @@ use zeroize::Zeroizing;
 
 use voiscribe_desktop_lib::audio::{trim_silence_vad, VadConfig, VadResult};
 use voiscribe_desktop_lib::providers::{
-    redact_secrets, DictationPipeline, GeminiPolisherProvider, GeminiSttProvider, PolishRequest,
-    PolishResult, PolisherProvider, PricingTable, ProviderError, RemoteFileRegistry, SttProvider,
-    SttRequest, SttResult, TokenUsage,
+    DictationPipeline, GeminiPolisherProvider, GeminiSttProvider, PolishRequest, PolishResult,
+    PolisherProvider, PricingTable, ProviderError, RemoteFileRegistry, SttProvider, SttRequest,
+    SttResult, TokenUsage,
 };
 use voiscribe_desktop_lib::storage::dictionary::validate_dictionary_document;
 use voiscribe_desktop_lib::storage::{
@@ -259,15 +260,69 @@ async fn scenario_mixed_self_correction_non_expansion_and_long_form_pipeline() {
     let pricing = PricingTable::load_embedded();
 
     // 1. Mixed Korean + English dev terms + person name + date/numbers + mid-sentence correction
+    //    using REAL GeminiPolisherProvider against a local mock HTTP server to verify wire payload
+    let captured_body: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let captured_clone = Arc::clone(&captured_body);
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    tokio::spawn(async move {
+        if let Ok((mut sock, _)) = listener.accept().await {
+            let mut raw = Vec::new();
+            let mut buf = [0u8; 4096];
+            let mut header_end = None;
+            let mut content_len: usize = 0;
+            loop {
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&buf[..n]);
+                if header_end.is_none() {
+                    if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        header_end = Some(pos + 4);
+                        let headers = String::from_utf8_lossy(&raw[..pos]);
+                        for line in headers.lines() {
+                            if let Some((k, v)) = line.split_once(':') {
+                                if k.eq_ignore_ascii_case("content-length") {
+                                    content_len = v.trim().parse().unwrap_or(0);
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(end) = header_end {
+                    if raw.len() >= end + content_len {
+                        let body = String::from_utf8_lossy(&raw[end..end + content_len]).to_string();
+                        *captured_clone.lock().unwrap() = Some(body);
+                        break;
+                    }
+                }
+            }
+            let resp_json = r#"{"candidates":[{"content":{"parts":[{"text":"김태훈 님, voiscribe Tailscale 동기화를 금요일 12월 18일 오후 3시에 테스트해요."}]}}],"usageMetadata":{"promptTokenCount":160,"candidatesTokenCount":45,"totalTokenCount":205}}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_json}",
+                resp_json.len()
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let mixed_raw =
+        "음 김태훈 님 voiscribe Tailscale 동기화를 목요일 아니 금요일 12월 18일 오후 3시에 테스트해요";
+    let real_polisher = GeminiPolisherProvider::with_full_config(
+        Zeroizing::new("AIzaSyPhase4WireCaptureKey123456".to_string()),
+        format!("http://{addr}"),
+        Duration::from_secs(5),
+        1024 * 1024,
+    )
+    .unwrap();
     let mixed_pipeline = DictationPipeline::new(
         ScenarioStt {
-            raw_text: "음 김태훈 님 voiscribe Tailscale 동기화를 목요일 아니 금요일 12월 18일 오후 3시에 테스트해요".into(),
+            raw_text: mixed_raw.into(),
             input_tokens: 720,
             output_tokens: 52,
         },
-        ScenarioPolisher {
-            polished_text: "김태훈 님, voiscribe Tailscale 동기화를 금요일 12월 18일 오후 3시에 테스트해요.".into(),
-        },
+        real_polisher,
         pricing.clone(),
     );
     let out_mixed = mixed_pipeline
@@ -277,7 +332,7 @@ async fn scenario_mixed_self_correction_non_expansion_and_long_form_pipeline() {
                 mime_type: "audio/wav".into(),
                 custom_vocabulary: vec!["voiscribe".into(), "Tailscale".into(), "김태훈".into()],
             },
-            PolishMode::Light,
+            PolishMode::Coding,
             PolisherModel::Gemini38Flash,
             Some("orca.exe".into()),
             vec!["voiscribe".into(), "Tailscale".into(), "김태훈".into()],
@@ -288,6 +343,31 @@ async fn scenario_mixed_self_correction_non_expansion_and_long_form_pipeline() {
     assert!(!out_mixed.final_text.contains("목요일"));
     assert!(out_mixed.final_text.contains("voiscribe"));
     assert!(out_mixed.final_text.contains("김태훈"));
+
+    // Verify the actual Polisher HTTP request body sent over the wire
+    let wire_body = captured_body
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("polisher HTTP body captured");
+    let wire_json: Value = serde_json::from_str(&wire_body).expect("valid polisher request json");
+    let user_text = wire_json["contents"][0]["parts"][0]["text"]
+        .as_str()
+        .expect("user text");
+    let sys_text = wire_json["systemInstruction"]["parts"][0]["text"]
+        .as_str()
+        .expect("system text");
+    assert!(user_text.contains("<transcript>"));
+    assert!(user_text.contains(mixed_raw));
+    assert!(sys_text.contains("AI 코딩 도구"));
+    assert!(sys_text.contains("<dictionary>"));
+    assert!(sys_text.contains("voiscribe"));
+    assert!(sys_text.contains("Tailscale"));
+    assert!(sys_text.contains("김태훈"));
+    assert_eq!(
+        wire_json["generationConfig"]["thinkingConfig"]["thinkingLevel"].as_str(),
+        Some("LOW")
+    );
 
     // 2. Question-form utterance remains a question (non-expansion)
     let question_pipeline = DictationPipeline::new(
@@ -455,6 +535,6 @@ async fn scenario_http_401_429_offline_and_silence_vad_safety() {
         .await
         .expect_err("offline must fail");
     assert!(matches!(err_offline, ProviderError::Network(_)));
-    let redacted = redact_secrets(&err_offline.to_string(), Some(fake_key));
-    assert!(!redacted.contains(fake_key));
+    let raw_err = err_offline.to_string();
+    assert!(!raw_err.contains(fake_key));
 }

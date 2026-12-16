@@ -34,6 +34,7 @@ import java.io.File
 import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.nio.file.Files
+import java.util.concurrent.CopyOnWriteArrayList
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.encodeToString
@@ -172,14 +173,30 @@ class Phase4GoldenAndScenarioTest {
             // expected
         }
 
-        // Live TailscaleSyncClient sync serving the golden fixture (final non-truncated page)
+        // Live TailscaleSyncClient sync serving truncated golden page 1, then non-truncated page 2
         val bearerToken = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
-        val finalPage = payload.copy(truncated = false, nextUsageCursor = null, nextHistoryCursor = null)
+        val receivedRequests = CopyOnWriteArrayList<SyncPayload>()
+        val finalEmptyPage = SyncPayload(
+            schemaVersion = 1,
+            deviceId = payload.deviceId,
+            sentAt = "2026-12-17T03:00:01Z",
+            includeUsage = true,
+            includeHistory = true,
+            truncated = false,
+            monthlyBudgetTotals = payload.monthlyBudgetTotals,
+        )
         val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
         server.createContext("/api/v1/sync") { ex ->
-            val reqBytes = ex.requestBody.readBytes()
-            assertTrue(reqBytes.isNotEmpty())
-            val outBytes = strictJson.encodeToString(finalPage).toByteArray(Charsets.UTF_8)
+            val rawReq = String(ex.requestBody.readBytes(), Charsets.UTF_8)
+            assertTrue(rawReq.isNotEmpty())
+            val req = strictJson.decodeFromString<SyncPayload>(rawReq)
+            receivedRequests.add(req)
+            val resp = if (req.usageBeforeCursor == null && req.historyBeforeCursor == null) {
+                payload // truncated = true with nextUsageCursor & nextHistoryCursor
+            } else {
+                finalEmptyPage
+            }
+            val outBytes = strictJson.encodeToString(resp).toByteArray(Charsets.UTF_8)
             ex.sendResponseHeaders(200, outBytes.size.toLong())
             ex.responseBody.use { it.write(outBytes) }
         }
@@ -200,6 +217,12 @@ class Phase4GoldenAndScenarioTest {
                 dictionaryStore = dictStore,
                 usageHistoryStore = usageStore,
             )
+            assertEquals(2, firstRun.pagesFetched)
+            assertEquals(2, receivedRequests.size)
+            assertEquals(payload.nextUsageCursor, receivedRequests[1].usageBeforeCursor)
+            assertEquals(payload.nextHistoryCursor, receivedRequests[1].historyBeforeCursor)
+            assertTrue(receivedRequests[1].includeUsage)
+            assertTrue(receivedRequests[1].includeHistory)
             assertEquals(2, firstRun.dictionaryInserted)
             assertEquals(2, firstRun.usageInserted)
             assertEquals(2, firstRun.historyInserted)
@@ -216,6 +239,7 @@ class Phase4GoldenAndScenarioTest {
                 dictionaryStore = dictStore,
                 usageHistoryStore = usageStore,
             )
+            assertEquals(2, secondRun.pagesFetched)
             assertEquals(0, secondRun.dictionaryInserted)
             assertEquals(0, secondRun.usageInserted)
             assertEquals(0, secondRun.historyInserted)
@@ -244,30 +268,68 @@ class Phase4GoldenAndScenarioTest {
         assertTrue(sysText.contains("목요일 아니 금요일"))
         assertTrue(sysText.contains("voiscribe"))
 
-        // Pipeline scenarios: mixed + self-correction, question non-expansion, long-form 60s+
+        // Pipeline scenarios: capture real GeminiPolisherProvider HTTP request body (transcript + mode + dictionary)
         val dir = Files.createTempDirectory("voiscribe_scenarios").toFile()
+        val capturedPolisherBodies = CopyOnWriteArrayList<String>()
+        val polisherServer = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        polisherServer.createContext("/") { ex ->
+            capturedPolisherBodies.add(String(ex.requestBody.readBytes(), Charsets.UTF_8))
+            val respBody = """
+                {
+                  "candidates": [{"content": {"parts": [{"text": "김태훈 님, voiscribe Tailscale 동기화를 금요일 12월 18일 오후 3시에 테스트해요."}]}}],
+                  "usageMetadata": {"promptTokenCount": 350, "candidatesTokenCount": 290, "totalTokenCount": 640}
+                }
+            """.trimIndent().toByteArray(Charsets.UTF_8)
+            ex.responseHeaders.add("Content-Type", "application/json")
+            ex.sendResponseHeaders(200, respBody.size.toLong())
+            ex.responseBody.use { it.write(respBody) }
+        }
+        polisherServer.start()
         try {
             val dictStore = DictionaryStore(File(dir, "dictionary.json"))
+            dictStore.upsertEntry(term = "voiscribe", aliases = listOf("보이스크라이브"), category = "app")
+            dictStore.upsertEntry(term = "Tailscale", aliases = listOf("테일스케일"), category = "dev")
+            dictStore.upsertEntry(term = "김태훈", aliases = listOf("김태운"), category = "person")
             val usageStore = UsageHistoryStore(dir)
-            val longText = (1..75).joinToString(" ") { "문장$it" }
 
+            val mixedRaw = "음 김태훈 님 voiscribe Tailscale 동기화를 목요일 아니 금요일 12월 18일 오후 3시에 테스트해요"
             val stt = object : SttProvider {
                 override suspend fun transcribe(request: SttRequest): SttResult =
-                    SttResult(longText, TokenUsage(4500, 310, 4810), 620)
+                    SttResult(mixedRaw, TokenUsage(4500, 310, 4810), 620)
             }
-            val polisher = object : PolisherProvider {
-                override suspend fun polish(request: PolishRequest): PolishResult =
-                    PolishResult(request.rawText, TokenUsage(350, 290, 640), 240)
-            }
+            val realPolisher = GeminiPolisherProvider(
+                apiKey = "AIzaSyPhase4PolisherCaptureTest1234",
+                baseUrl = "http://127.0.0.1:${polisherServer.address.port}",
+            )
 
-            val pipeline = DictationPipeline(stt, polisher, dictStore, usageStore)
+            val pipeline = DictationPipeline(stt, realPolisher, dictStore, usageStore)
             val res = pipeline.execute(
                 audioBytes = ByteArray(128) { 1 },
                 audioDurationSec = 68.5,
-                settings = AppSettings(deviceId = "android-s24", polishMode = PolishMode.FORMAL),
+                settings = AppSettings(
+                    deviceId = "android-s24",
+                    polishMode = PolishMode.CODING,
+                    selectedModel = PolisherModel.GEMINI_3_8_FLASH,
+                ),
                 monthKey = "2026-12",
             )
-            assertEquals(75, res.usageEvent.wordCount)
+            assertEquals(1, capturedPolisherBodies.size)
+            val sentJson = Json.parseToJsonElement(capturedPolisherBodies[0]).jsonObject
+            val sentUserText = sentJson["contents"]!!.jsonArray[0].jsonObject["parts"]!!
+                .jsonArray[0].jsonObject["text"]!!.jsonPrimitive.content
+            val sentSysText = sentJson["systemInstruction"]!!.jsonObject["parts"]!!
+                .jsonArray[0].jsonObject["text"]!!.jsonPrimitive.content
+            val sentThinking = sentJson["generationConfig"]!!.jsonObject["thinkingConfig"]!!
+                .jsonObject["thinkingLevel"]!!.jsonPrimitive.content
+            assertTrue(sentUserText.contains("<transcript>"))
+            assertTrue(sentUserText.contains(mixedRaw))
+            assertTrue(sentSysText.contains("AI 코딩"))
+            assertTrue(sentSysText.contains("<dictionary>"))
+            assertTrue(sentSysText.contains("voiscribe"))
+            assertTrue(sentSysText.contains("Tailscale"))
+            assertTrue(sentSysText.contains("김태훈"))
+            assertEquals("LOW", sentThinking)
+
             val totalTokens = res.usageEvent.sttInputTokens +
                 res.usageEvent.sttOutputTokens +
                 res.usageEvent.polishInputTokens +
@@ -275,6 +337,7 @@ class Phase4GoldenAndScenarioTest {
             assertEquals(4810L + 640L, totalTokens)
             assertTrue(res.usageEvent.estimatedCostUsd > 0.0)
         } finally {
+            polisherServer.stop(0)
             dir.deleteRecursively()
         }
 
