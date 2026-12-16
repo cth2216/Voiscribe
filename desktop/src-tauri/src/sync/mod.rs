@@ -225,6 +225,13 @@ pub fn detect_tailscale_status() -> TailscaleStatus {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SyncPageCursor {
+    pub created_at: String,
+    pub event_id: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SyncPayload {
@@ -234,11 +241,15 @@ pub struct SyncPayload {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub since_created_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub before_created_at: Option<String>,
+    pub usage_before_cursor: Option<SyncPageCursor>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history_before_cursor: Option<SyncPageCursor>,
     #[serde(default)]
     pub truncated: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub next_cursor: Option<String>,
+    pub next_usage_cursor: Option<SyncPageCursor>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_history_cursor: Option<SyncPageCursor>,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub monthly_budget_totals: HashMap<String, f64>,
     #[serde(default)]
@@ -324,15 +335,35 @@ fn parse_rfc3339_millis(ts: &str) -> Option<i64> {
         .map(|dt| dt.timestamp_millis())
 }
 
-/// Filters response events using optional `since_created_at` (lower bound) and `before_created_at`
-/// (upper bound for paginating truncated older items, always retaining current-month events for accurate
-/// $10 monthly hard cap) and trims oldest history / non-current-month events to stay under `max_bytes`.
-/// Never truncates current-month budget events; explicitly sets `truncated` and `next_cursor`.
+fn is_strictly_before_cursor(created_at: &str, event_id: &str, cursor: &SyncPageCursor) -> bool {
+    let item_ms = parse_rfc3339_millis(created_at).unwrap_or(i64::MIN);
+    let cursor_ms = parse_rfc3339_millis(&cursor.created_at).unwrap_or(i64::MAX);
+    (item_ms, event_id) < (cursor_ms, cursor.event_id.as_str())
+}
+
+fn exclusive_upper_cursor_for(created_at: &str) -> SyncPageCursor {
+    let next_ms = parse_rfc3339_millis(created_at)
+        .unwrap_or(0)
+        .saturating_add(1);
+    let ts = DateTime::from_timestamp_millis(next_ms)
+        .map(|dt| dt.to_rfc3339())
+        .unwrap_or_else(|| "9999-12-31T23:59:59.999Z".to_string());
+    SyncPageCursor {
+        created_at: ts,
+        event_id: String::new(),
+    }
+}
+
+/// Sorts both streams deterministically by `(created_at DESC, event_id DESC)`, filters using
+/// independent per-stream strict `< cursor` cursors (`usage_before_cursor` / `history_before_cursor`)
+/// while always retaining current-month budget events, and trims oldest items to stay under `max_bytes`.
+/// Returns independent `next_usage_cursor` / `next_history_cursor` whenever either stream is truncated.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_bounded_sync_response(
     device_id: String,
     since_created_at: Option<&str>,
-    before_created_at: Option<&str>,
+    usage_before_cursor: Option<&SyncPageCursor>,
+    history_before_cursor: Option<&SyncPageCursor>,
     current_month: &str,
     monthly_budget_totals: HashMap<String, f64>,
     dictionary: Vec<DictionaryEntry>,
@@ -340,6 +371,18 @@ pub(crate) fn build_bounded_sync_response(
     mut history_items: Vec<HistoryItem>,
     max_bytes: usize,
 ) -> Result<Vec<u8>, StatusCode> {
+    // Deterministic (created_at DESC, event_id DESC) ordering for both streams
+    usage_events.sort_by(|a, b| {
+        let ka = (parse_rfc3339_millis(&a.created_at).unwrap_or(0), a.event_id.as_str());
+        let kb = (parse_rfc3339_millis(&b.created_at).unwrap_or(0), b.event_id.as_str());
+        kb.cmp(&ka)
+    });
+    history_items.sort_by(|a, b| {
+        let ka = (parse_rfc3339_millis(&a.created_at).unwrap_or(0), a.event_id.as_str());
+        let kb = (parse_rfc3339_millis(&b.created_at).unwrap_or(0), b.event_id.as_str());
+        kb.cmp(&ka)
+    });
+
     if let Some(cursor_ms) = since_created_at.and_then(parse_rfc3339_millis) {
         usage_events.retain(|ev| {
             ev.month_key == current_month
@@ -350,14 +393,15 @@ pub(crate) fn build_bounded_sync_response(
         });
     }
 
-    if let Some(before_ms) = before_created_at.and_then(parse_rfc3339_millis) {
+    if let Some(u_cur) = usage_before_cursor {
         usage_events.retain(|ev| {
             ev.month_key == current_month
-                || parse_rfc3339_millis(&ev.created_at).unwrap_or(i64::MIN) <= before_ms
+                || is_strictly_before_cursor(&ev.created_at, &ev.event_id, u_cur)
         });
-        history_items.retain(|item| {
-            parse_rfc3339_millis(&item.created_at).unwrap_or(i64::MIN) <= before_ms
-        });
+    }
+
+    if let Some(h_cur) = history_before_cursor {
+        history_items.retain(|item| is_strictly_before_cursor(&item.created_at, &item.event_id, h_cur));
     }
 
     let mut payload = SyncPayload {
@@ -365,25 +409,65 @@ pub(crate) fn build_bounded_sync_response(
         device_id,
         sent_at: Utc::now().to_rfc3339(),
         since_created_at: since_created_at.map(str::to_string),
-        before_created_at: before_created_at.map(str::to_string),
+        usage_before_cursor: usage_before_cursor.cloned(),
+        history_before_cursor: history_before_cursor.cloned(),
         truncated: false,
-        next_cursor: None,
+        next_usage_cursor: None,
+        next_history_cursor: None,
         monthly_budget_totals,
         dictionary,
         usage_events,
         history_items,
     };
 
+    let mut trimmed_history = false;
+    let mut newest_trimmed_history_ts: Option<String> = None;
+    let mut trimmed_usage = false;
+    let mut newest_trimmed_usage_ts: Option<String> = None;
+
     loop {
+        if trimmed_history {
+            payload.next_history_cursor = match payload.history_items.last() {
+                Some(last_kept) => Some(SyncPageCursor {
+                    created_at: last_kept.created_at.clone(),
+                    event_id: last_kept.event_id.clone(),
+                }),
+                None => history_before_cursor.cloned().or_else(|| {
+                    newest_trimmed_history_ts
+                        .as_deref()
+                        .map(exclusive_upper_cursor_for)
+                }),
+            };
+        }
+        if trimmed_usage {
+            let last_kept_non_cur = payload
+                .usage_events
+                .iter()
+                .rev()
+                .find(|ev| ev.month_key != current_month);
+            payload.next_usage_cursor = match last_kept_non_cur {
+                Some(last_kept) => Some(SyncPageCursor {
+                    created_at: last_kept.created_at.clone(),
+                    event_id: last_kept.event_id.clone(),
+                }),
+                None => usage_before_cursor.cloned().or_else(|| {
+                    newest_trimmed_usage_ts
+                        .as_deref()
+                        .map(exclusive_upper_cursor_for)
+                }),
+            };
+        }
+
         let bytes = serde_json::to_vec(&payload).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
         if bytes.len() <= max_bytes {
             return Ok(bytes);
         }
 
-        // 1. Trim oldest history_items first (list is newest-first)
+        // 1. Trim oldest history_items first (list is sorted DESC)
         if let Some(removed) = payload.history_items.pop() {
             payload.truncated = true;
-            payload.next_cursor = Some(removed.created_at);
+            trimmed_history = true;
+            newest_trimmed_history_ts = Some(removed.created_at);
             continue;
         }
 
@@ -395,7 +479,8 @@ pub(crate) fn build_bounded_sync_response(
         {
             let removed = payload.usage_events.remove(pos);
             payload.truncated = true;
-            payload.next_cursor = Some(removed.created_at);
+            trimmed_usage = true;
+            newest_trimmed_usage_ts = Some(removed.created_at);
             continue;
         }
 
@@ -557,7 +642,8 @@ async fn handle_sync(
     let serialized = match build_bounded_sync_response(
         device_id,
         incoming.since_created_at.as_deref(),
-        incoming.before_created_at.as_deref(),
+        incoming.usage_before_cursor.as_ref(),
+        incoming.history_before_cursor.as_ref(),
         &current_month_key(),
         monthly_budget_totals,
         merged_dictionary,
@@ -817,9 +903,11 @@ mod tests {
             device_id: "android-s24".into(),
             sent_at: Utc::now().to_rfc3339(),
             since_created_at: None,
-            before_created_at: None,
+            usage_before_cursor: None,
+            history_before_cursor: None,
             truncated: false,
-            next_cursor: None,
+            next_usage_cursor: None,
+            next_history_cursor: None,
             monthly_budget_totals: HashMap::new(),
             dictionary: vec![DictionaryEntry {
                 id: "win-1".into(),
@@ -870,9 +958,11 @@ mod tests {
             device_id: "android-s24".into(),
             sent_at: Utc::now().to_rfc3339(),
             since_created_at: None,
-            before_created_at: None,
+            usage_before_cursor: None,
+            history_before_cursor: None,
             truncated: false,
-            next_cursor: None,
+            next_usage_cursor: None,
+            next_history_cursor: None,
             monthly_budget_totals: HashMap::new(),
             dictionary: vec![DictionaryEntry {
                 id: "and-1".into(),
@@ -961,11 +1051,12 @@ mod tests {
     }
 
     #[test]
-    fn bounded_sync_response_trims_history_before_current_month_budget_events() {
-        // Build 10 newest-first history items so pagination with `before_created_at = next_cursor`
-        // retrieves all older items across pages without losing any item.
+    fn mixed_stream_pagination_recovers_all_history_and_usage_without_cursor_overwrite() {
+        // 8 recent history items (Dec 17) + 12 older non-current-month usage events (Nov) + 1 current-month event.
+        // Tight 4 KiB cap forces page 1 to trim ALL history AND some older usage events.
+        // Separate per-stream cursors must recover every single item from both streams without loss.
         let mut history = Vec::new();
-        for i in (0..10).rev() {
+        for i in 0..8 {
             history.push(HistoryItem {
                 event_id: format!("h-{i:02}"),
                 device_id: "d".into(),
@@ -974,10 +1065,10 @@ mod tests {
                 target_app: None,
                 mode: "light".into(),
                 model: "gemini-3.8-flash".into(),
-                raw_text: "x".repeat(350),
-                polished_text: "y".repeat(350),
+                raw_text: "x".repeat(250),
+                polished_text: "y".repeat(250),
                 word_count: 1,
-                char_count: 350,
+                char_count: 250,
                 stt_input_tokens: 10,
                 stt_output_tokens: 10,
                 polish_input_tokens: 10,
@@ -988,8 +1079,33 @@ mod tests {
                 status: "ok".into(),
             });
         }
-        let current_ev = UsageEvent {
-            event_id: "ev-cur".into(),
+
+        let mut usage = Vec::new();
+        for i in 0..12 {
+            usage.push(UsageEvent {
+                event_id: format!("u-old-{i:02}"),
+                device_id: "d".into(),
+                created_at: format!("2026-11-10T00:{:02}:00Z", i),
+                month_key: "2026-11".into(),
+                platform: "windows".into(),
+                target_app: Some("Code.exe".into()),
+                mode: "coding".into(),
+                model: "gemini-3.8-flash".into(),
+                word_count: 10,
+                char_count: 40,
+                audio_duration_sec: 3.0,
+                stt_latency_ms: 100,
+                polish_latency_ms: 50,
+                stt_input_tokens: 100,
+                stt_output_tokens: 20,
+                polish_input_tokens: 50,
+                polish_output_tokens: 20,
+                estimated_cost_usd: 0.02,
+                status: "ok".into(),
+            });
+        }
+        usage.push(UsageEvent {
+            event_id: "u-cur".into(),
             device_id: "d".into(),
             created_at: "2026-12-17T01:00:00Z".into(),
             month_key: "2026-12".into(),
@@ -1008,49 +1124,140 @@ mod tests {
             polish_output_tokens: 5,
             estimated_cost_usd: 0.5,
             status: "ok".into(),
-        };
+        });
 
         let mut ledger_totals = HashMap::new();
         ledger_totals.insert("2026-12".to_string(), 9.25);
 
-        let mut collected_ids = std::collections::HashSet::new();
-        let mut before_cursor: Option<String> = None;
+        let mut collected_history = std::collections::HashSet::new();
+        let mut collected_usage = std::collections::HashSet::new();
+        let mut u_cursor: Option<SyncPageCursor> = None;
+        let mut h_cursor: Option<SyncPageCursor> = None;
         let mut pages = 0;
 
         loop {
             pages += 1;
-            assert!(pages <= 10, "pagination must converge quickly");
+            assert!(pages <= 20, "mixed stream pagination must converge");
             let bytes = build_bounded_sync_response(
                 "d".into(),
                 None,
-                before_cursor.as_deref(),
+                u_cursor.as_ref(),
+                h_cursor.as_ref(),
                 "2026-12",
                 ledger_totals.clone(),
                 vec![],
-                vec![current_ev.clone()],
+                usage.clone(),
                 history.clone(),
-                4096,
+                3600,
             )
-            .expect("bounded response");
-            assert!(bytes.len() <= 4096);
+            .expect("bounded mixed response");
+            assert!(bytes.len() <= 3600);
             let parsed: SyncPayload = serde_json::from_slice(&bytes).unwrap();
-            assert_eq!(parsed.usage_events.len(), 1);
             assert!((parsed.monthly_budget_totals["2026-12"] - 9.25).abs() < 1e-9);
+            assert!(parsed.usage_events.iter().any(|e| e.event_id == "u-cur"));
+
             for item in &parsed.history_items {
-                collected_ids.insert(item.event_id.clone());
+                collected_history.insert(item.event_id.clone());
+            }
+            for ev in &parsed.usage_events {
+                collected_usage.insert(ev.event_id.clone());
+            }
+
+            if !parsed.truncated {
+                break;
+            }
+            // Advance each stream cursor independently; if a stream finished, pass an empty-yielding cursor
+            u_cursor = parsed.next_usage_cursor.or_else(|| {
+                Some(SyncPageCursor {
+                    created_at: "1970-01-01T00:00:00Z".into(),
+                    event_id: String::new(),
+                })
+            });
+            h_cursor = parsed.next_history_cursor.or_else(|| {
+                Some(SyncPageCursor {
+                    created_at: "1970-01-01T00:00:00Z".into(),
+                    event_id: String::new(),
+                })
+            });
+        }
+
+        assert!(pages >= 2);
+        assert_eq!(collected_history.len(), 8);
+        assert_eq!(collected_usage.len(), 13);
+        for i in 0..8 {
+            assert!(collected_history.contains(&format!("h-{i:02}")));
+        }
+        for i in 0..12 {
+            assert!(collected_usage.contains(&format!("u-old-{i:02}")));
+        }
+    }
+
+    #[test]
+    fn same_millisecond_pagination_converges_without_repeating_pages() {
+        let same_ts = "2026-12-17T00:00:00.000Z";
+        let mut history = Vec::new();
+        for i in 0..10 {
+            history.push(HistoryItem {
+                event_id: format!("same-{i:02}"),
+                device_id: "d".into(),
+                created_at: same_ts.into(),
+                platform: "windows".into(),
+                target_app: None,
+                mode: "light".into(),
+                model: "gemini-3.8-flash".into(),
+                raw_text: "a".repeat(350),
+                polished_text: "b".repeat(350),
+                word_count: 1,
+                char_count: 350,
+                stt_input_tokens: 10,
+                stt_output_tokens: 10,
+                polish_input_tokens: 10,
+                polish_output_tokens: 10,
+                estimated_cost_usd: 0.01,
+                estimated_cost_krw: 14.5,
+                total_latency_ms: 100,
+                status: "ok".into(),
+            });
+        }
+
+        let mut seen = std::collections::HashSet::new();
+        let mut h_cursor: Option<SyncPageCursor> = None;
+        let mut pages = 0;
+
+        loop {
+            pages += 1;
+            assert!(pages <= 10, "same-ms pagination must not loop");
+            let bytes = build_bounded_sync_response(
+                "d".into(),
+                None,
+                None,
+                h_cursor.as_ref(),
+                "2026-12",
+                HashMap::new(),
+                vec![],
+                vec![],
+                history.clone(),
+                3600,
+            )
+            .expect("same-ms page");
+            let parsed: SyncPayload = serde_json::from_slice(&bytes).unwrap();
+            for item in &parsed.history_items {
+                // Strict `< cursor` guarantees zero duplicate items across pages
+                assert!(
+                    seen.insert(item.event_id.clone()),
+                    "duplicate item returned across pages: {}",
+                    item.event_id
+                );
             }
             if !parsed.truncated {
                 break;
             }
-            before_cursor = parsed.next_cursor;
-            assert!(before_cursor.is_some());
+            h_cursor = parsed.next_history_cursor;
+            assert!(h_cursor.is_some());
         }
 
         assert!(pages >= 2);
-        assert_eq!(collected_ids.len(), 10);
-        for i in 0..10 {
-            assert!(collected_ids.contains(&format!("h-{i:02}")));
-        }
+        assert_eq!(seen.len(), 10);
     }
 
     #[test]
