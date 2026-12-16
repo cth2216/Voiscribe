@@ -159,6 +159,14 @@ class Phase4GoldenAndScenarioTest {
         assertEquals(2, payload.dictionary.size)
         assertEquals(2, payload.usageEvents.size)
         assertEquals(2, payload.historyItems.size)
+        payload.usageEvents.zip(payload.historyItems).forEach { (ev, item) ->
+            val expectedChars = item.polishedText.length
+            val expectedWords = item.polishedText.trim().split(Regex("\\s+")).size
+            assertEquals(expectedChars, ev.charCount)
+            assertEquals(expectedChars, item.charCount)
+            assertEquals(expectedWords, ev.wordCount)
+            assertEquals(expectedWords, item.wordCount)
+        }
 
         // Round-trip serialization
         val reparsed = strictJson.decodeFromString<SyncPayload>(strictJson.encodeToString(payload))
@@ -336,6 +344,32 @@ class Phase4GoldenAndScenarioTest {
                 res.usageEvent.polishOutputTokens
             assertEquals(4810L + 640L, totalTokens)
             assertTrue(res.usageEvent.estimatedCostUsd > 0.0)
+
+            // Long-form 75-word (60s+) dictation scenario
+            val longText = (1..75).joinToString(" ") { "문장$it" }
+            val longStt = object : SttProvider {
+                override suspend fun transcribe(request: SttRequest): SttResult =
+                    SttResult(longText, TokenUsage(4500, 310, 4810), 620)
+            }
+            val longPolisher = object : PolisherProvider {
+                override suspend fun polish(request: PolishRequest): PolishResult =
+                    PolishResult(request.rawText, TokenUsage(350, 290, 640), 240)
+            }
+            val longPipeline = DictationPipeline(longStt, longPolisher, dictStore, usageStore)
+            val longRes = longPipeline.execute(
+                audioBytes = ByteArray(128) { 1 },
+                audioDurationSec = 68.5,
+                settings = AppSettings(deviceId = "android-s24", polishMode = PolishMode.FORMAL),
+                monthKey = "2026-12",
+            )
+            assertEquals(75, longRes.usageEvent.wordCount)
+            assertEquals(longText.length, longRes.usageEvent.charCount)
+            val longTotalTokens = longRes.usageEvent.sttInputTokens +
+                longRes.usageEvent.sttOutputTokens +
+                longRes.usageEvent.polishInputTokens +
+                longRes.usageEvent.polishOutputTokens
+            assertEquals(4810L + 640L, longTotalTokens)
+            assertTrue(longRes.usageEvent.estimatedCostUsd > 0.0)
         } finally {
             polisherServer.stop(0)
             dir.deleteRecursively()

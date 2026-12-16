@@ -161,11 +161,15 @@ fn golden_sync_payload_fixture_roundtrips_deduplicates_and_enforces_schema() {
     assert_eq!(payload.usage_events.len(), 2);
     assert_eq!(payload.history_items.len(), 2);
 
-    for ev in &payload.usage_events {
+    for (ev, item) in payload.usage_events.iter().zip(payload.history_items.iter()) {
         validate_usage_event(ev).expect("valid golden usage event");
-    }
-    for item in &payload.history_items {
         validate_history_item(item).expect("valid golden history item");
+        let expected_chars = item.polished_text.chars().count() as u32;
+        let expected_words = item.polished_text.split_whitespace().count() as u32;
+        assert_eq!(ev.char_count, expected_chars);
+        assert_eq!(item.char_count, expected_chars);
+        assert_eq!(ev.word_count, expected_words);
+        assert_eq!(item.word_count, expected_words);
     }
 
     // Round-trip serialization
