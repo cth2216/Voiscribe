@@ -15,21 +15,37 @@ import com.cth2216.voiscribe.ui.MainActivity
 
 /**
  * Microphone foreground service active strictly during audio recording,
- * released immediately on stop/cancel/error.
+ * released immediately on stop/cancel/error. Guards Android 14+ SecurityException.
  */
 class RecordingForegroundService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         ensureNotificationChannel()
         val notification = buildNotification()
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(
-                NOTIFICATION_ID,
-                notification,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE,
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                startForeground(
+                    NOTIFICATION_ID,
+                    notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE,
+                )
+            } else {
+                startForeground(NOTIFICATION_ID, notification)
+            }
+        } catch (_: SecurityException) {
+            OverlayCoordinator.onForegroundServiceFailed(
+                applicationContext,
+                "마이크 포그라운드 서비스 권한이 없어 녹음을 중단했습니다. 마이크 권한을 확인해 주세요.",
             )
-        } else {
-            startForeground(NOTIFICATION_ID, notification)
+            stopSelf()
+            return START_NOT_STICKY
+        } catch (_: IllegalStateException) {
+            OverlayCoordinator.onForegroundServiceFailed(
+                applicationContext,
+                "백그라운드 마이크 서비스를 시작할 수 없습니다. 앱을 한 번 연 뒤 다시 시도해 주세요.",
+            )
+            stopSelf()
+            return START_NOT_STICKY
         }
         return START_NOT_STICKY
     }

@@ -6,6 +6,8 @@ import java.nio.file.StandardCopyOption
 import java.time.Instant
 import java.time.OffsetDateTime
 import java.util.UUID
+import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.withLock
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -28,7 +30,10 @@ object AtomicFileWriter {
     }
 }
 
-class DictionaryStore(private val file: File) {
+class DictionaryStore(
+    private val file: File,
+    private val lock: ReentrantLock = StorageLock.lock,
+) {
 
     private val strictJson = Json {
         prettyPrint = true
@@ -55,9 +60,9 @@ class DictionaryStore(private val file: File) {
         val entries: List<RawImportEntry>,
     )
 
-    fun loadDocument(): DictionaryDocument {
+    fun loadDocument(): DictionaryDocument = lock.withLock {
         if (!file.exists()) {
-            return DictionaryDocument(
+            return@withLock DictionaryDocument(
                 schemaVersion = DICTIONARY_SCHEMA_VERSION,
                 updatedAt = nowRfc3339(),
                 entries = emptyList(),
@@ -65,21 +70,24 @@ class DictionaryStore(private val file: File) {
         }
         val raw = runCatching { file.readText(Charsets.UTF_8) }
             .getOrElse { throw StorageCorruptException("사전 파일을 읽을 수 없습니다.", it) }
-        return runCatching { strictJson.decodeFromString<DictionaryDocument>(raw) }
+        return@withLock runCatching { strictJson.decodeFromString<DictionaryDocument>(raw) }
             .getOrElse { throw StorageCorruptException("사전 JSON이 손상되었습니다.", it) }
     }
 
-    fun saveDocument(doc: DictionaryDocument) {
+    fun saveDocument(doc: DictionaryDocument) = lock.withLock {
         val text = strictJson.encodeToString(doc)
         AtomicFileWriter.writeText(file, text)
     }
 
-    fun listActive(): List<DictionaryEntry> =
+    fun listActive(): List<DictionaryEntry> = lock.withLock {
         loadDocument().entries
             .filter { it.deletedAt == null }
             .sortedBy { it.term.lowercase() }
+    }
 
-    fun listAllWithTombstones(): List<DictionaryEntry> = loadDocument().entries
+    fun listAllWithTombstones(): List<DictionaryEntry> = lock.withLock {
+        loadDocument().entries
+    }
 
     fun upsertEntry(
         id: String? = null,
@@ -87,7 +95,7 @@ class DictionaryStore(private val file: File) {
         aliases: List<String> = emptyList(),
         category: String? = null,
         note: String? = null,
-    ): DictionaryEntry {
+    ): DictionaryEntry = lock.withLock {
         val now = nowRfc3339()
         val resolvedId = id?.trim()?.takeIf { it.isNotEmpty() } ?: UUID.randomUUID().toString()
         val candidate = validateAndNormalizeEntry(
@@ -111,11 +119,11 @@ class DictionaryStore(private val file: File) {
             mutable.add(candidate)
         }
         saveDocument(doc.copy(updatedAt = now, entries = mutable))
-        return candidate
+        candidate
     }
 
     /** Tombstone soft-delete so LWW sync propagates deletions across devices. */
-    fun deleteEntry(id: String): Boolean {
+    fun deleteEntry(id: String): Boolean = lock.withLock {
         val doc = loadDocument()
         val now = nowRfc3339()
         var found = false
@@ -130,14 +138,14 @@ class DictionaryStore(private val file: File) {
         if (found) {
             saveDocument(doc.copy(updatedAt = now, entries = updated))
         }
-        return found
+        found
     }
 
     /**
      * LWW bi-directional merge by `id` using `max(updatedAt, deletedAt)`.
      * On exact timestamp tie, deletion (`deletedAt != null`) wins over active entry.
      */
-    fun mergeEntries(incoming: List<DictionaryEntry>): DictionaryMergeReport {
+    fun mergeEntries(incoming: List<DictionaryEntry>): DictionaryMergeReport = lock.withLock {
         val validated = incoming.map { validateAndNormalizeEntry(it) }
         val doc = loadDocument()
         val byId = doc.entries.associateBy { it.id }.toMutableMap()
@@ -162,7 +170,7 @@ class DictionaryStore(private val file: File) {
         val merged = byId.values.sortedBy { it.id }
         val totalActive = merged.count { it.deletedAt == null }
         saveDocument(doc.copy(updatedAt = nowRfc3339(), entries = merged))
-        return DictionaryMergeReport(
+        DictionaryMergeReport(
             inserted = inserted,
             updated = updated,
             skipped = skipped,
@@ -170,17 +178,17 @@ class DictionaryStore(private val file: File) {
         )
     }
 
-    fun exportV1Json(): String {
+    fun exportV1Json(): String = lock.withLock {
         val active = listActive()
         val doc = DictionaryDocument(
             schemaVersion = DICTIONARY_SCHEMA_VERSION,
             updatedAt = nowRfc3339(),
             entries = active,
         )
-        return strictJson.encodeToString(doc)
+        strictJson.encodeToString(doc)
     }
 
-    fun importV1Json(jsonText: String, mode: DictionaryImportMode): DictionaryMergeReport {
+    fun importV1Json(jsonText: String, mode: DictionaryImportMode): DictionaryMergeReport = lock.withLock {
         if (jsonText.toByteArray(Charsets.UTF_8).size > MAX_DICTIONARY_JSON_BYTES) {
             throw StorageValidationException("사전 JSON 파일 크기가 2MiB 상한을 초과했습니다.")
         }
@@ -204,7 +212,7 @@ class DictionaryStore(private val file: File) {
         )
         val validated = validateDictionaryDocument(converted)
 
-        return when (mode) {
+        when (mode) {
             DictionaryImportMode.MERGE -> mergeEntries(validated.entries)
             DictionaryImportMode.OVERWRITE -> {
                 val current = loadDocument()

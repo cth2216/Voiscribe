@@ -24,6 +24,7 @@ import java.net.InetSocketAddress
 import java.nio.file.Files
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicInteger
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonArray
@@ -308,6 +309,91 @@ class GeminiProvidersTest {
             }
             assertEquals("Hard cap must block before any STT network call", 1, sttCalls.get())
             assertEquals(1, polishCalls.get())
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun stepsPresentNeverFallsBackToThoughtOrOutputsAndUriOnlyFinalizeDeletesRemoteFile() = runTest {
+        // 1. steps present with only thought/user_input must return null (not fall back to top-level text/outputs)
+        val thoughtOnlyJson = Json.parseToJsonElement(
+            """
+            {
+              "steps": [
+                {"type": "model_output", "content": [{"type": "thought", "text": "secret chain of thought"}]}
+              ],
+              "text": "should not leak fallback"
+            }
+            """.trimIndent(),
+        ).jsonObject
+        assertNull(GeminiProtocolHelpers.extractInteractionsText(thoughtOnlyJson))
+
+        // 2. Finalize returns ONLY uri (no name) -> must extract files/<id> from uri and DELETE
+        var portHolder = 0
+        val (server, captured) = startMockServer { req ->
+            when {
+                req.path == "/upload/v1beta/files" && req.uploadCommand == "start" -> Triple(
+                    200,
+                    mapOf("x-goog-upload-url" to "http://127.0.0.1:$portHolder/upload/session/2"),
+                    "{}",
+                )
+                req.path == "/upload/session/2" && req.uploadCommand == "upload, finalize" -> Triple(
+                    200,
+                    emptyMap(),
+                    """{"file":{"uri":"https://generativelanguage.googleapis.com/v1beta/files/uri-only-999"}}""",
+                )
+                req.path == "/v1beta/interactions" -> Triple(
+                    200,
+                    emptyMap(),
+                    """{"steps":[{"type":"model_output","content":[{"text":"URI 전용 삭제 테스트"}]}]}""",
+                )
+                req.method == "DELETE" && req.path == "/v1beta/files/uri-only-999" -> Triple(200, emptyMap(), "{}")
+                else -> Triple(404, emptyMap(), "{}")
+            }
+        }
+        portHolder = server.address.port
+        try {
+            val provider = GeminiSttProvider(
+                apiKey = "AIzaTestFakeKey0000000009",
+                baseUrl = "http://127.0.0.1:$portHolder",
+                inlineLimitBytes = 32,
+            )
+            val res = provider.transcribe(SttRequest(audioBytes = ByteArray(64) { 2 }))
+            assertEquals("URI 전용 삭제 테스트", res.rawText)
+            assertTrue(captured.any { it.method == "DELETE" && it.path == "/v1beta/files/uri-only-999" })
+        } finally {
+            server.stop(0)
+        }
+    }
+
+    @Test
+    fun pipelineRethrowsCancellationExceptionFromPolisher() = runTest {
+        val tempDir = Files.createTempDirectory("voiscribe_cancel_test").toFile()
+        try {
+            val dictStore = DictionaryStore(File(tempDir, "dictionary.json"))
+            val usageStore = UsageHistoryStore(tempDir)
+            val fakeStt = object : SttProvider {
+                override suspend fun transcribe(request: SttRequest): SttResult =
+                    SttResult("원문", TokenUsage(10, 5, 15), 10)
+            }
+            val cancellingPolisher = object : PolisherProvider {
+                override suspend fun polish(request: PolishRequest): PolishResult {
+                    throw CancellationException("user cancelled")
+                }
+            }
+            val pipeline = DictationPipeline(fakeStt, cancellingPolisher, dictStore, usageStore)
+            try {
+                pipeline.execute(
+                    audioBytes = ByteArray(16),
+                    audioDurationSec = 1.0,
+                    settings = AppSettings(deviceId = "android-test", polishMode = PolishMode.LIGHT),
+                    monthKey = "2026-12",
+                )
+                fail("CancellationException must be rethrown, never swallowed as fallback")
+            } catch (_: CancellationException) {
+                // expected
+            }
         } finally {
             tempDir.deleteRecursively()
         }

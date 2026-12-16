@@ -30,13 +30,20 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.cth2216.voiscribe.storage.DictionaryImportMode
+import com.cth2216.voiscribe.storage.DictionaryStore
+import com.cth2216.voiscribe.storage.StorageValidationException
 import com.cth2216.voiscribe.ui.theme.VoiscribeTheme
+import java.io.ByteArrayOutputStream
+import java.io.InputStream
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 
 private enum class MainTab(val label: String, val icon: ImageVector) {
     HOME("홈", Icons.Filled.Home),
@@ -57,12 +64,27 @@ class MainActivity : ComponentActivity() {
     }
 }
 
+internal fun readBoundedUtf8(input: InputStream, maxBytes: Int): String {
+    val out = ByteArrayOutputStream()
+    val buf = ByteArray(8192)
+    while (true) {
+        val read = input.read(buf)
+        if (read == -1) break
+        if (out.size() + read > maxBytes) {
+            throw StorageValidationException("사전 JSON 파일 크기가 2MiB 상한을 초과했습니다.")
+        }
+        out.write(buf, 0, read)
+    }
+    return out.toString(Charsets.UTF_8.name())
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun VoiscribeRootScreen(
     vm: MainViewModel = viewModel(),
 ) {
     val context = LocalContext.current
+    val ioScope = rememberCoroutineScope()
     val state by vm.uiState.collectAsState()
     var forceOnboarding by remember { mutableStateOf(false) }
     var selectedTabIndex by remember { mutableIntStateOf(0) }
@@ -88,10 +110,15 @@ private fun VoiscribeRootScreen(
         ActivityResultContracts.CreateDocument("application/json"),
     ) { uri ->
         if (uri != null) {
-            runCatching {
-                val jsonText = vm.exportDictionaryJson()
-                context.contentResolver.openOutputStream(uri)?.use { out ->
-                    out.write(jsonText.toByteArray(Charsets.UTF_8))
+            ioScope.launch(Dispatchers.IO) {
+                runCatching {
+                    val jsonText = vm.exportDictionaryJson()
+                    val out = context.contentResolver.openOutputStream(uri)
+                        ?: error("선택한 파일에 쓸 수 없습니다.")
+                    out.use { it.write(jsonText.toByteArray(Charsets.UTF_8)) }
+                    vm.showBanner("사전 JSON을 내보냈습니다.")
+                }.onFailure { err ->
+                    vm.showBanner(err.message ?: "사전 내보내기에 실패했습니다.")
                 }
             }
         }
@@ -101,13 +128,18 @@ private fun VoiscribeRootScreen(
         ActivityResultContracts.OpenDocument(),
     ) { uri ->
         if (uri != null) {
-            runCatching {
-                val text = context.contentResolver.openInputStream(uri)
-                    ?.bufferedReader(Charsets.UTF_8)
-                    ?.use { it.readText() }
-                    .orEmpty()
-                if (text.isNotBlank()) {
-                    vm.importDictionaryJson(text, pendingImportMode)
+            val mode = pendingImportMode
+            ioScope.launch(Dispatchers.IO) {
+                runCatching {
+                    val input = context.contentResolver.openInputStream(uri)
+                        ?: error("선택한 파일을 열 수 없습니다.")
+                    val text = input.use { readBoundedUtf8(it, DictionaryStore.MAX_DICTIONARY_JSON_BYTES) }
+                    if (text.isBlank()) {
+                        error("선택한 사전 JSON 파일이 비어 있습니다.")
+                    }
+                    vm.importDictionaryJson(text, mode)
+                }.onFailure { err ->
+                    vm.showBanner(err.message ?: "사전 파일 읽기에 실패했습니다.")
                 }
             }
         }

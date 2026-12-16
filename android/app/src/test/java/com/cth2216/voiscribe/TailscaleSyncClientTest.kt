@@ -7,18 +7,23 @@ import com.cth2216.voiscribe.storage.UsageEvent
 import com.cth2216.voiscribe.storage.UsageHistoryStore
 import com.cth2216.voiscribe.sync.PairingParseException
 import com.cth2216.voiscribe.sync.PairingUriParser
+import com.cth2216.voiscribe.sync.SyncException
 import com.cth2216.voiscribe.sync.SyncHealthResponse
 import com.cth2216.voiscribe.sync.SyncPageCursor
 import com.cth2216.voiscribe.sync.SyncPayload
+import com.cth2216.voiscribe.sync.TailscalePinnedDns
 import com.cth2216.voiscribe.sync.TailscaleSyncClient
 import com.sun.net.httpserver.HttpServer
 import java.io.File
+import java.net.InetAddress
 import java.net.InetSocketAddress
+import java.net.UnknownHostException
 import java.nio.file.Files
 import java.util.concurrent.CopyOnWriteArrayList
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import okhttp3.Dns
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -196,7 +201,6 @@ class TailscaleSyncClientTest {
                 syncHistory = true,
                 dictionaryStore = dictStore,
                 usageHistoryStore = usageStore,
-                currentMonthKey = "2026-12",
             )
 
             assertEquals(2, summary.pagesFetched)
@@ -212,6 +216,129 @@ class TailscaleSyncClientTest {
             assertEquals(2, usageStore.listUsageEvents().size)
             assertEquals(2, usageStore.listHistoryItems().size)
             assertEquals("voiscribe", dictStore.listActive().single().term)
+        } finally {
+            server.stop(0)
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun pinnedDnsRejectsMixedOrPublicIpsAndRedirectBlocked() = runTest {
+        val mixedDns = TailscalePinnedDns(
+            delegate = object : Dns {
+                override fun lookup(hostname: String): List<InetAddress> = listOf(
+                    InetAddress.getByName("100.100.10.5"),
+                    InetAddress.getByName("8.8.8.8"),
+                )
+            },
+        )
+        try {
+            mixedDns.lookup("vivo.tail.ts.net")
+            fail("Mixed Tailscale + public IP must be rejected")
+        } catch (_: UnknownHostException) {
+            // expected
+        }
+
+        val allowedDns = TailscalePinnedDns(
+            delegate = object : Dns {
+                override fun lookup(hostname: String): List<InetAddress> =
+                    listOf(InetAddress.getByName("100.100.10.5"))
+            },
+        )
+        assertEquals(1, allowedDns.lookup("vivo.tail.ts.net").size)
+
+        // HTTP 302 redirect must NOT be followed
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext("/api/v1/health") { ex ->
+            ex.responseHeaders.add("Location", "http://8.8.8.8/leak")
+            ex.sendResponseHeaders(302, -1)
+            ex.close()
+        }
+        server.start()
+        try {
+            val client = TailscaleSyncClient()
+            try {
+                client.checkHealth("127.0.0.1", server.address.port, "0123456789abcdef0123456789abcdef")
+                fail("302 redirect must be rejected")
+            } catch (e: SyncException) {
+                assertTrue(e.message!!.contains("리디렉션"))
+            }
+        } finally {
+            server.stop(0)
+        }
+    }
+
+    @Test
+    fun syncSplitsOversizedOutboundBatchesAndErrorsOnIncompletePagination() = runTest {
+        val client = TailscaleSyncClient(maxBodyBytes = 1200, maxPages = 2)
+        val events = (1..6).map { i ->
+            UsageEvent(
+                eventId = "ev-$i",
+                deviceId = "android-s24",
+                createdAt = "2026-12-17T01:0$i:00Z",
+                monthKey = "2026-12",
+                platform = "android",
+                mode = "light",
+                model = "gemini-3.8-flash",
+                wordCount = 10,
+                charCount = 30,
+                audioDurationSec = 3.0,
+                sttLatencyMs = 100,
+                polishLatencyMs = 100,
+                sttInputTokens = 100,
+                sttOutputTokens = 20,
+                polishInputTokens = 50,
+                polishOutputTokens = 10,
+                estimatedCostUsd = 0.1,
+                status = "ok",
+            )
+        }
+        val batches = client.buildOutboundBatches(
+            deviceId = "android-s24",
+            dictionary = emptyList(),
+            usageEvents = events,
+            historyItems = emptyList(),
+            monthlyBudgetTotals = mapOf("2026-12" to 0.6),
+        )
+        assertTrue("Oversized payload must split into multiple batches instead of dropping", batches.size >= 2)
+        assertEquals(6, batches.sumOf { it.usageEvents.size })
+
+        // Repeated cursor must fail explicitly with SyncException (never silent success)
+        val bearerToken = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext("/api/v1/sync") { ex ->
+            val ignored = ex.requestBody.readBytes()
+            assertTrue(ignored.isNotEmpty())
+            val stuckResp = SyncPayload(
+                schemaVersion = 1,
+                deviceId = "win-vivo",
+                sentAt = "2026-12-17T03:00:00Z",
+                truncated = true,
+                nextUsageCursor = SyncPageCursor("2026-12-17T02:00:00Z", "stuck-id"),
+            )
+            val bytes = json.encodeToString(stuckResp).toByteArray(Charsets.UTF_8)
+            ex.sendResponseHeaders(200, bytes.size.toLong())
+            ex.responseBody.use { it.write(bytes) }
+        }
+        server.start()
+        val dir = Files.createTempDirectory("voiscribe_stuck_sync").toFile()
+        try {
+            val dictStore = DictionaryStore(File(dir, "dictionary.json"))
+            val usageStore = UsageHistoryStore(dir)
+            try {
+                TailscaleSyncClient(maxPages = 3).syncWithPeer(
+                    host = "127.0.0.1",
+                    port = server.address.port,
+                    bearerToken = bearerToken,
+                    localDeviceId = "android-s24",
+                    syncHistory = false,
+                    dictionaryStore = dictStore,
+                    usageHistoryStore = usageStore,
+                )
+                fail("Incomplete/stuck pagination must throw SyncException")
+            } catch (e: SyncException) {
+                assertTrue(e.message!!.contains("일부 페이지만 완료"))
+            }
         } finally {
             server.stop(0)
             dir.deleteRecursively()

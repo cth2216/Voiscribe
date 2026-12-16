@@ -5,6 +5,8 @@ import com.cth2216.voiscribe.injector.AccessibilityTextInjector
 import com.cth2216.voiscribe.injector.ClipboardAdapter
 import com.cth2216.voiscribe.injector.EditableNodeAdapter
 import com.cth2216.voiscribe.injector.InjectionMethod
+import com.cth2216.voiscribe.overlay.FocusTargetMatcher
+import com.cth2216.voiscribe.overlay.FocusTargetSnapshot
 import com.cth2216.voiscribe.security.SensitiveFieldGuard
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -145,5 +147,24 @@ class TextInjectorTest {
                 blockedPackages = setOf("com.custom.vault"),
             ),
         )
+    }
+
+    @Test
+    fun focusTargetMatcherDetectsAppAndWindowSwitchDuringRecording() {
+        val started = FocusTargetSnapshot("com.kakao.talk", windowId = 42, viewIdResourceName = "chat_input")
+        assertTrue(FocusTargetMatcher.isSameTarget(started, started.copy()))
+        assertFalse(
+            FocusTargetMatcher.isSameTarget(
+                started,
+                FocusTargetSnapshot("com.android.chrome", windowId = 42, viewIdResourceName = "url_bar"),
+            ),
+        )
+        assertFalse(
+            FocusTargetMatcher.isSameTarget(
+                started,
+                FocusTargetSnapshot("com.kakao.talk", windowId = 99, viewIdResourceName = "chat_input"),
+            ),
+        )
+        assertFalse(FocusTargetMatcher.isSameTarget(started, null))
     }
 }

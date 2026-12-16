@@ -115,6 +115,10 @@ class AudioRecorderManager(private val context: Context) {
                 @Suppress("DEPRECATION")
                 MediaRecorder()
             }
+            // Register recorder and temp file BEFORE prepare()/start() so any failure cleans up both.
+            recorder = mr
+            outputFile = file
+
             mr.setAudioSource(MediaRecorder.AudioSource.MIC)
             mr.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
             mr.setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
@@ -125,8 +129,6 @@ class AudioRecorderManager(private val context: Context) {
             mr.prepare()
             mr.start()
 
-            recorder = mr
-            outputFile = file
             startedAtMs = System.currentTimeMillis()
             peakAmplitude = 0
             isRecording = true
@@ -164,7 +166,11 @@ class AudioRecorderManager(private val context: Context) {
             recorder?.stop()
         }.exceptionOrNull()
 
-        runCatching { recorder?.release() }
+        try {
+            recorder?.release()
+        } catch (_: Exception) {
+            // Ignore release errors
+        }
         recorder = null
         isRecording = false
 
@@ -203,9 +209,20 @@ class AudioRecorderManager(private val context: Context) {
     private fun cleanupRecorderAndFile() {
         monitorJob?.cancel()
         monitorJob = null
+        val wasRecording = isRecording
         isRecording = false
-        runCatching { recorder?.stop() }
-        runCatching { recorder?.release() }
+        if (wasRecording) {
+            try {
+                recorder?.stop()
+            } catch (_: Exception) {
+                // Ignore stop failure during cleanup
+            }
+        }
+        try {
+            recorder?.release()
+        } catch (_: Exception) {
+            // Ignore release failure during cleanup
+        }
         recorder = null
         AudioSafetyRules.secureDeleteFile(outputFile)
         outputFile = null

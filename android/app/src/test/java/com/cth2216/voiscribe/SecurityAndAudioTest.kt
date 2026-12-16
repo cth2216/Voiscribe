@@ -45,6 +45,11 @@ class SecurityAndAudioTest {
             "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
             vault.getSyncBearerToken(),
         )
+
+        // AAD slot isolation: substituting sync ciphertext into gemini slot MUST fail decryption
+        val syncCipher = vault.rawCiphertextForTest("sync")!!
+        vault.overwriteRawCiphertextForTest("gemini", syncCipher)
+        assertNull("Cross-slot ciphertext substitution must fail AAD check", vault.getGeminiApiKey())
     }
 
     @Test

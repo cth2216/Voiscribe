@@ -18,13 +18,12 @@ import com.cth2216.voiscribe.storage.OverlayDisplayMode
 import com.cth2216.voiscribe.storage.PolishMode
 import com.cth2216.voiscribe.storage.PolisherModel
 import com.cth2216.voiscribe.storage.UsageHistoryStore
-import com.cth2216.voiscribe.sync.PairingUriParser
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 
@@ -57,10 +56,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         var corruptMsg: String? = null
         val monthKey = UsageHistoryStore.currentMonthKey()
         val dashboard = runCatching {
-            val events = container.usageHistoryStore.listUsageEvents()
+            val visibleEvents = container.usageHistoryStore.listVisibleUsageEvents()
             val authSpent = container.usageHistoryStore.monthlyBudgetSpentUsd(monthKey)
             BudgetGuard.aggregateUsageDashboard(
-                events = events,
+                events = visibleEvents,
                 authoritativeMonthlySpentUsd = authSpent,
                 monthKey = monthKey,
                 monthlyLimitUsd = settings.monthlyBudgetLimitUsd,
@@ -85,7 +84,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             syncState = syncState,
             bannerMessage = banner,
         )
-    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), MainUiSnapshot())
+    }
+        .flowOn(Dispatchers.IO)
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), MainUiSnapshot())
 
     init {
         refreshApiKeyState()
@@ -95,7 +96,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _bannerMessage.value = null
     }
 
-    private fun showBanner(msg: String) {
+    fun showBanner(msg: String) {
         _bannerMessage.value = msg
     }
 
@@ -110,15 +111,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun saveApiKey(rawKey: String) {
         viewModelScope.launch(Dispatchers.IO) {
-            val trimmed = rawKey.trim()
-            if (trimmed.isEmpty()) {
-                container.secretVault.clearGeminiApiKey()
-                showBanner("Gemini API 키를 삭제했습니다.")
-            } else {
-                container.secretVault.saveGeminiApiKey(trimmed)
-                showBanner("Gemini API 키를 Android Keystore에 안전하게 저장했습니다.")
+            runCatching {
+                val trimmed = rawKey.trim()
+                if (trimmed.isEmpty()) {
+                    container.secretVault.clearGeminiApiKey()
+                    showBanner("Gemini API 키를 삭제했습니다.")
+                } else {
+                    container.secretVault.saveGeminiApiKey(trimmed)
+                    showBanner("Gemini API 키를 Android Keystore에 안전하게 저장했습니다.")
+                }
+                refreshApiKeyState()
+            }.onFailure { err ->
+                showBanner(err.message ?: "API 키 저장 중 오류가 발생했습니다.")
             }
-            refreshApiKeyState()
         }
     }
 
@@ -198,6 +203,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 container.notifyDataChanged()
                 container.triggerBackgroundSync()
                 showBanner("사전 항목을 삭제했습니다.")
+            }.onFailure { err ->
+                showBanner(err.message ?: "사전 삭제 실패")
             }
         }
     }
@@ -219,24 +226,36 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun deleteHistoryItem(eventId: String) {
         viewModelScope.launch(Dispatchers.IO) {
-            container.usageHistoryStore.deleteHistoryItem(eventId)
-            container.notifyDataChanged()
+            runCatching {
+                container.usageHistoryStore.deleteHistoryItem(eventId)
+                container.notifyDataChanged()
+            }.onFailure { err ->
+                showBanner(err.message ?: "기록 삭제 중 오류가 발생했습니다.")
+            }
         }
     }
 
     fun clearAllHistory() {
         viewModelScope.launch(Dispatchers.IO) {
-            container.usageHistoryStore.clearHistory()
-            container.notifyDataChanged()
-            showBanner("입력 기록을 모두 삭제했습니다.")
+            runCatching {
+                container.usageHistoryStore.clearHistory()
+                container.notifyDataChanged()
+                showBanner("입력 기록을 모두 삭제했습니다.")
+            }.onFailure { err ->
+                showBanner(err.message ?: "기록 전체 삭제 중 오류가 발생했습니다.")
+            }
         }
     }
 
     fun resetUsageStats() {
         viewModelScope.launch(Dispatchers.IO) {
-            container.usageHistoryStore.resetUsageStats()
-            container.notifyDataChanged()
-            showBanner("대시보드 통계를 초기화했습니다 (월간 예산 원장은 보존됩니다).")
+            runCatching {
+                container.usageHistoryStore.resetUsageStats()
+                container.notifyDataChanged()
+                showBanner("대시보드 통계를 초기화했습니다 (미전송 기록과 월간 예산 원장은 보존됩니다).")
+            }.onFailure { err ->
+                showBanner(err.message ?: "통계 초기화 중 오류가 발생했습니다.")
+            }
         }
     }
 
@@ -246,32 +265,28 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val backups = container.usageHistoryStore.recoverCorruptUsageFiles()
                 container.notifyDataChanged()
                 showBanner("손상 파일 복구 완료 (${backups.size}건 백업됨)")
-            }.onFailure {
-                showBanner("복구 중 오류가 발생했습니다.")
+            }.onFailure { err ->
+                showBanner(err.message ?: "복구 중 오류가 발생했습니다.")
             }
         }
     }
 
     fun pairWithCode(pairingUri: String) {
         viewModelScope.launch(Dispatchers.IO) {
-            runCatching {
-                val parsed = PairingUriParser.parse(pairingUri)
-                container.secretVault.saveSyncBearerToken(parsed.token)
-                container.settingsRepository.savePairing(parsed.host, parsed.port, parsed.peerDeviceId)
-                val health = container.syncClient.checkHealth(parsed.host, parsed.port, parsed.token)
-                container.settingsRepository.savePairing(parsed.host, parsed.port, health.deviceId)
-                showBanner("페어링 성공 (${health.deviceId}) — 초기 동기화를 시작합니다.")
-                container.runSyncNow(silentOffline = false)
-            }.onFailure { err ->
-                showBanner(err.message ?: "페어링에 실패했습니다.")
-            }
+            container.pairAtomically(pairingUri)
+                .onSuccess { health ->
+                    showBanner("페어링 성공 (${health.deviceId}) — 초기 동기화를 시작합니다.")
+                    container.runSyncNow(silentOffline = false)
+                }
+                .onFailure { err ->
+                    showBanner(err.message ?: "페어링에 실패했습니다. 기존 페어링 설정이 유지됩니다.")
+                }
         }
     }
 
     fun unpair() {
         viewModelScope.launch(Dispatchers.IO) {
-            container.secretVault.clearSyncBearerToken()
-            container.settingsRepository.clearPairing()
+            container.unpairAtomically()
             showBanner("Tailscale 페어링을 해제했습니다.")
         }
     }

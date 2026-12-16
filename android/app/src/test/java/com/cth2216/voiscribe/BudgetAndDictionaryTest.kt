@@ -7,9 +7,12 @@ import com.cth2216.voiscribe.budget.PricingTable
 import com.cth2216.voiscribe.storage.DictionaryEntry
 import com.cth2216.voiscribe.storage.DictionaryImportMode
 import com.cth2216.voiscribe.storage.DictionaryStore
+import com.cth2216.voiscribe.storage.StorageCorruptException
 import com.cth2216.voiscribe.storage.StorageValidationException
 import com.cth2216.voiscribe.storage.UsageEvent
 import com.cth2216.voiscribe.storage.UsageHistoryStore
+import com.cth2216.voiscribe.ui.readBoundedUtf8
+import java.io.ByteArrayInputStream
 import java.io.File
 import java.nio.file.Files
 import java.time.LocalDate
@@ -54,13 +57,13 @@ class BudgetAndDictionaryTest {
             assertEquals(6.0, store.monthlyBudgetSpentUsd("2026-12"), 1e-6)
 
             // Android adds $2.20 offline -> combined $8.20 (>= $8.00 warning)
-            store.mergeUsageEvents(listOf(sampleEvent("and-1", "2026-12", "2026-12-17T02:00:00Z", 2.2)))
+            store.mergeUsageEvents(listOf(sampleEvent("and-1", "2026-12", "2026-12-16T02:00:00Z", 2.2)))
             val warnStatus = BudgetGuard.checkStoreBudgetFailClosed(store, "2026-12", 10.0, 80)
             assertEquals(BudgetLevel.WARNING, warnStatus.level)
             assertTrue(warnStatus.message!!.contains("80%"))
 
             // Android adds $1.90 -> combined $10.10 -> blocked
-            store.mergeUsageEvents(listOf(sampleEvent("and-2", "2026-12", "2026-12-17T03:00:00Z", 1.9)))
+            store.mergeUsageEvents(listOf(sampleEvent("and-2", "2026-12", "2026-12-16T03:00:00Z", 1.9)))
             try {
                 BudgetGuard.checkStoreBudgetFailClosed(store, "2026-12", 10.0, 80)
                 fail("Expected BudgetExceededException at $10.10")
@@ -68,10 +71,55 @@ class BudgetAndDictionaryTest {
                 assertTrue(e.message!!.contains("$10.00"))
             }
 
-            // Resetting dashboard stats must NEVER bypass budget ledger
+            // Resetting dashboard stats must preserve unsynced usage_events AND never bypass budget ledger
             store.resetUsageStats()
-            assertTrue(store.listUsageEvents().isEmpty())
+            assertTrue("Visible dashboard events should be cleared", store.listVisibleUsageEvents().isEmpty())
+            assertEquals("Unsynced usage_events must be preserved for Tailscale sync", 2, store.listUsageEvents().size)
             assertEquals(10.1, store.monthlyBudgetSpentUsd("2026-12"), 1e-6)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun corruptLedgerRejectsNegativeEntryAndRefusesEmptyResetRecovery() {
+        val dir = Files.createTempDirectory("voiscribe_ledger_guard_test").toFile()
+        try {
+            val store = UsageHistoryStore(dir)
+            // 1. Negative entry inside budget_ledger.json must fail closed
+            store.ledgerFile.writeText("""{"entries":{"bad":{"monthKey":"2026-12","costUsd":-5.0}}}""")
+            try {
+                store.loadBudgetLedger()
+                fail("Negative ledger cost must throw StorageCorruptException")
+            } catch (_: StorageCorruptException) {
+                // expected
+            }
+
+            // 2. Corrupt ledger with NO valid usage_events must NOT reset to empty ledger (no cap bypass)
+            try {
+                store.recoverCorruptUsageFiles()
+                fail("Must refuse to reset corrupt ledger when usage_events cannot prove prior spend")
+            } catch (_: StorageCorruptException) {
+                // expected
+            }
+            assertTrue("Corrupt ledger remains blocked fail-closed", runCatching { store.loadBudgetLedger() }.isFailure)
+
+            // 3. When valid non-empty usage_events exist, recovery rebuilds ledger preserving known costs
+            store.usageFile.writeText(
+                """[{"eventId":"ev-1","deviceId":"d1","createdAt":"2026-12-17T01:00:00Z","monthKey":"2026-12","platform":"android","mode":"light","model":"gemini-3.8-flash","wordCount":5,"charCount":15,"audioDurationSec":2.0,"sttLatencyMs":100,"polishLatencyMs":50,"sttInputTokens":100,"sttOutputTokens":10,"polishInputTokens":50,"polishOutputTokens":10,"estimatedCostUsd":4.25,"status":"ok"}]""",
+            )
+            val backups = store.recoverCorruptUsageFiles()
+            assertEquals(1, backups.size)
+            assertEquals(4.25, store.monthlyBudgetSpentUsd("2026-12"), 1e-6)
+
+            // 4. Streaming 2MiB reader rejects oversized SAF input
+            val oversized = ByteArray(1024) { 'a'.code.toByte() }
+            try {
+                readBoundedUtf8(ByteArrayInputStream(oversized), maxBytes = 512)
+                fail("Should reject stream exceeding maxBytes")
+            } catch (_: StorageValidationException) {
+                // expected
+            }
         } finally {
             dir.deleteRecursively()
         }

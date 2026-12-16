@@ -24,7 +24,7 @@ interface SecretVault {
 
 /**
  * Stores Gemini API key and Tailscale Sync Bearer token separately in Jetpack DataStore,
- * encrypted with Android Keystore AES-256-GCM (never uses deprecated EncryptedSharedPreferences).
+ * encrypted with Android Keystore AES-256-GCM bound to per-slot AAD to prevent cross-slot substitution.
  */
 class DataStoreSecretVault(
     private val dataStore: DataStore<Preferences>,
@@ -42,7 +42,7 @@ class DataStoreSecretVault(
             clearGeminiApiKey()
             return
         }
-        val encrypted = crypto.encrypt(trimmed)
+        val encrypted = crypto.encrypt(trimmed, AAD_GEMINI_API_KEY)
         dataStore.edit { prefs ->
             prefs[KEY_GEMINI_API_KEY] = encrypted
         }
@@ -50,7 +50,9 @@ class DataStoreSecretVault(
 
     override suspend fun getGeminiApiKey(): String? {
         val encrypted = dataStore.data.first()[KEY_GEMINI_API_KEY] ?: return null
-        return runCatching { crypto.decrypt(encrypted) }.getOrNull()?.takeIf { it.isNotBlank() }
+        return runCatching { crypto.decrypt(encrypted, AAD_GEMINI_API_KEY) }
+            .getOrNull()
+            ?.takeIf { it.isNotBlank() }
     }
 
     override suspend fun clearGeminiApiKey() {
@@ -63,7 +65,7 @@ class DataStoreSecretVault(
             clearSyncBearerToken()
             return
         }
-        val encrypted = crypto.encrypt(trimmed)
+        val encrypted = crypto.encrypt(trimmed, AAD_SYNC_BEARER_TOKEN)
         dataStore.edit { prefs ->
             prefs[KEY_SYNC_BEARER_TOKEN] = encrypted
         }
@@ -71,7 +73,9 @@ class DataStoreSecretVault(
 
     override suspend fun getSyncBearerToken(): String? {
         val encrypted = dataStore.data.first()[KEY_SYNC_BEARER_TOKEN] ?: return null
-        return runCatching { crypto.decrypt(encrypted) }.getOrNull()?.takeIf { it.isNotBlank() }
+        return runCatching { crypto.decrypt(encrypted, AAD_SYNC_BEARER_TOKEN) }
+            .getOrNull()
+            ?.takeIf { it.isNotBlank() }
     }
 
     override suspend fun clearSyncBearerToken() {
@@ -81,11 +85,13 @@ class DataStoreSecretVault(
     companion object {
         val KEY_GEMINI_API_KEY = stringPreferencesKey("enc_gemini_api_key")
         val KEY_SYNC_BEARER_TOKEN = stringPreferencesKey("enc_sync_bearer_token")
+        val AAD_GEMINI_API_KEY: ByteArray = "gemini_api_key".toByteArray(Charsets.UTF_8)
+        val AAD_SYNC_BEARER_TOKEN: ByteArray = "tailscale_sync_token".toByteArray(Charsets.UTF_8)
     }
 }
 
 /**
- * In-memory encrypted vault for JVM unit tests.
+ * In-memory encrypted vault for JVM unit tests with per-slot AAD enforcement.
  */
 class InMemoryEncryptedSecretVault(
     private val crypto: CryptoEngine = JvmAesGcmCrypto(),
@@ -94,12 +100,18 @@ class InMemoryEncryptedSecretVault(
 
     override suspend fun saveGeminiApiKey(apiKey: String) {
         val trimmed = apiKey.trim()
-        if (trimmed.isEmpty()) store.remove("gemini") else store["gemini"] = crypto.encrypt(trimmed)
+        if (trimmed.isEmpty()) {
+            store.remove("gemini")
+        } else {
+            store["gemini"] = crypto.encrypt(trimmed, DataStoreSecretVault.AAD_GEMINI_API_KEY)
+        }
     }
 
     override suspend fun getGeminiApiKey(): String? {
         val enc = store["gemini"] ?: return null
-        return runCatching { crypto.decrypt(enc) }.getOrNull()?.takeIf { it.isNotBlank() }
+        return runCatching { crypto.decrypt(enc, DataStoreSecretVault.AAD_GEMINI_API_KEY) }
+            .getOrNull()
+            ?.takeIf { it.isNotBlank() }
     }
 
     override suspend fun clearGeminiApiKey() {
@@ -108,12 +120,18 @@ class InMemoryEncryptedSecretVault(
 
     override suspend fun saveSyncBearerToken(token: String) {
         val trimmed = token.trim()
-        if (trimmed.isEmpty()) store.remove("sync") else store["sync"] = crypto.encrypt(trimmed)
+        if (trimmed.isEmpty()) {
+            store.remove("sync")
+        } else {
+            store["sync"] = crypto.encrypt(trimmed, DataStoreSecretVault.AAD_SYNC_BEARER_TOKEN)
+        }
     }
 
     override suspend fun getSyncBearerToken(): String? {
         val enc = store["sync"] ?: return null
-        return runCatching { crypto.decrypt(enc) }.getOrNull()?.takeIf { it.isNotBlank() }
+        return runCatching { crypto.decrypt(enc, DataStoreSecretVault.AAD_SYNC_BEARER_TOKEN) }
+            .getOrNull()
+            ?.takeIf { it.isNotBlank() }
     }
 
     override suspend fun clearSyncBearerToken() {
@@ -121,4 +139,8 @@ class InMemoryEncryptedSecretVault(
     }
 
     fun rawCiphertextForTest(slot: String): String? = store[slot]
+
+    fun overwriteRawCiphertextForTest(slot: String, rawCiphertext: String) {
+        store[slot] = rawCiphertext
+    }
 }

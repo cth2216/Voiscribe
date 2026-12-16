@@ -12,6 +12,7 @@ import com.cth2216.voiscribe.storage.UsageHistoryStore
 import java.time.Instant
 import java.time.LocalDate
 import java.util.UUID
+import kotlinx.coroutines.CancellationException
 
 data class DictationPipelineResult(
     val eventId: String,
@@ -118,7 +119,8 @@ class DictationPipeline(
                         outputTokens = polishResult.usage.outputTokens,
                         date = pricingDate,
                     )
-                } catch (_: Exception) {
+                } catch (e: Exception) {
+                    if (e is CancellationException) throw e
                     // Automatic raw-text fallback on Polisher error
                     usedFallback = true
                     statusStr = "polish_fallback"

@@ -11,6 +11,29 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 
+data class FocusTargetSnapshot(
+    val packageName: String?,
+    val windowId: Int,
+    val viewIdResourceName: String?,
+)
+
+object FocusTargetMatcher {
+    /**
+     * Returns true ONLY if the current focused input still belongs to the same app package
+     * and window captured when recording started. Prevents injecting into a wrong app/window
+     * if the user switched windows during transcription.
+     */
+    fun isSameTarget(started: FocusTargetSnapshot?, current: FocusTargetSnapshot?): Boolean {
+        if (started == null) return true
+        if (current == null) return false
+        if (started.packageName != current.packageName) return false
+        if (started.windowId != -1 && current.windowId != -1 && started.windowId != current.windowId) {
+            return false
+        }
+        return true
+    }
+}
+
 /**
  * Watches input focus events to automatically show the floating microphone icon
  * only when an ordinary editable field is focused, while strictly hiding and blocking
@@ -46,13 +69,14 @@ class VoiscribeAccessibilityService : AccessibilityService() {
 
         val eventPkg = event.packageName?.toString()
         if (SensitiveFieldGuard.isBlockedPackage(eventPkg, cachedBlockedPackages)) {
-            OverlayCoordinator.onEditableFocusLost(applicationContext, immediateForSensitive = true)
+            OverlayCoordinator.onSensitiveFocusEntered(applicationContext, eventPkg)
             return
         }
 
         val focused = findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
         if (focused == null) {
             if (type == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
+                OverlayCoordinator.onSensitiveFocusExited(applicationContext, eventPkg)
                 OverlayCoordinator.onEditableFocusLost(applicationContext)
             }
             return
@@ -67,10 +91,11 @@ class VoiscribeAccessibilityService : AccessibilityService() {
         )
 
         if (blocked) {
-            OverlayCoordinator.onEditableFocusLost(applicationContext, immediateForSensitive = true)
+            OverlayCoordinator.onSensitiveFocusEntered(applicationContext, nodePkg)
             return
         }
 
+        OverlayCoordinator.onSensitiveFocusExited(applicationContext, nodePkg)
         if (focused.isEditable) {
             OverlayCoordinator.onEditableFocusGained(applicationContext, nodePkg)
         } else {
@@ -100,6 +125,15 @@ class VoiscribeAccessibilityService : AccessibilityService() {
             val svc = instance ?: return null
             val focused = svc.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: return null
             return if (focused.isEditable) focused else null
+        }
+
+        fun currentFocusTarget(): FocusTargetSnapshot? {
+            val node = currentEditableNode() ?: return null
+            return FocusTargetSnapshot(
+                packageName = node.packageName?.toString(),
+                windowId = node.windowId,
+                viewIdResourceName = node.viewIdResourceName,
+            )
         }
     }
 }

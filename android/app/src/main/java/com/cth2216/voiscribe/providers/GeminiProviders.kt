@@ -119,7 +119,8 @@ internal object GeminiProtocolHelpers {
 
     /**
      * Strictly collects `steps[].content[].text` only when `step.type == "model_output"`
-     * (excluding thought parts), with `outputs`/`text`/`candidates` as fallbacks.
+     * (excluding thought parts). When `steps` is present, never falls back to other fields
+     * or thought text.
      */
     fun extractInteractionsText(body: JsonObject): String? {
         val steps = body["steps"] as? JsonArray
@@ -140,7 +141,7 @@ internal object GeminiProtocolHelpers {
                     }
                 }
             }
-            if (parts.isNotEmpty()) return parts.joinToString("\n")
+            return if (parts.isNotEmpty()) parts.joinToString("\n") else null
         }
 
         val outputs = body["outputs"] as? JsonArray
@@ -331,15 +332,23 @@ class GeminiSttProvider(
         }
 
         val fileObj = (body["file"] as? JsonObject) ?: body
-        val name = fileObj["name"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
         val uri = fileObj["uri"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+        val name = fileObj["name"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+            ?: uri?.let { extractFileNameFromUri(it) }
         if (uri == null) {
             if (name != null) {
-                runCatching { deleteRemoteFileSync(name) }
+                deleteRemoteFileSync(name)
             }
             throw ProviderException.ParseError()
         }
         return name to uri
+    }
+
+    private fun extractFileNameFromUri(uri: String): String? {
+        val parsed = runCatching { java.net.URI(uri) }.getOrNull() ?: return null
+        val path = parsed.path.orEmpty()
+        val match = REMOTE_FILE_PATH_REGEX.find(path) ?: return null
+        return match.groupValues[1]
     }
 
     private suspend fun deleteRemoteFileWithRetry(fileName: String): Boolean {
@@ -367,6 +376,8 @@ class GeminiSttProvider(
     }
 
     companion object {
+        private val REMOTE_FILE_PATH_REGEX = Regex("""/(files/[A-Za-z0-9._\-]+)$""")
+
         fun buildInteractionsPayload(
             inputPart: JsonObject,
             customVocabulary: List<String>,

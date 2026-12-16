@@ -8,6 +8,8 @@ import com.cth2216.voiscribe.security.SecretVault
 import com.cth2216.voiscribe.storage.DictionaryStore
 import com.cth2216.voiscribe.storage.SettingsRepository
 import com.cth2216.voiscribe.storage.UsageHistoryStore
+import com.cth2216.voiscribe.sync.PairingUriParser
+import com.cth2216.voiscribe.sync.SyncHealthResponse
 import com.cth2216.voiscribe.sync.SyncRunSummary
 import com.cth2216.voiscribe.sync.TailscaleSyncClient
 import java.io.File
@@ -55,6 +57,30 @@ class VoiscribeAppContainer(context: Context) {
         appScope.launch {
             runSyncNow(silentOffline = true)
         }
+    }
+
+    /**
+     * Verifies peer health FIRST, and ONLY AFTER health succeeds atomically updates
+     * SecretVault + SettingsRepository under [syncMutex]. On failure, existing pairing stays intact.
+     */
+    suspend fun pairAtomically(pairingUri: String): Result<SyncHealthResponse> = runCatching {
+        val parsed = PairingUriParser.parse(pairingUri)
+        val health = syncClient.checkHealth(parsed.host, parsed.port, parsed.token)
+        syncMutex.withLock {
+            secretVault.saveSyncBearerToken(parsed.token)
+            settingsRepository.savePairing(parsed.host, parsed.port, health.deviceId)
+        }
+        notifyDataChanged()
+        health
+    }
+
+    suspend fun unpairAtomically() {
+        syncMutex.withLock {
+            secretVault.clearSyncBearerToken()
+            settingsRepository.clearPairing()
+            _syncState.value = SyncUiState.Idle
+        }
+        notifyDataChanged()
     }
 
     suspend fun runSyncNow(silentOffline: Boolean = false): Result<SyncRunSummary> = syncMutex.withLock {

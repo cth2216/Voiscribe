@@ -1,12 +1,15 @@
 package com.cth2216.voiscribe.overlay
 
+import android.Manifest
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
 import android.widget.Toast
+import androidx.core.content.ContextCompat
 import com.cth2216.voiscribe.VoiscribeAppContainer
 import com.cth2216.voiscribe.audio.AudioRecorderManager
 import com.cth2216.voiscribe.audio.RecordingOutcome
@@ -18,6 +21,7 @@ import com.cth2216.voiscribe.providers.DictationPipeline
 import com.cth2216.voiscribe.providers.GeminiPolisherProvider
 import com.cth2216.voiscribe.providers.GeminiSttProvider
 import com.cth2216.voiscribe.providers.ProviderException
+import com.cth2216.voiscribe.security.SensitiveFieldGuard
 import com.cth2216.voiscribe.storage.OverlayDisplayMode
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -57,17 +61,51 @@ object OverlayCoordinator {
     private val _lastFocusedPackage = MutableStateFlow<String?>(null)
     val lastFocusedPackage: StateFlow<String?> = _lastFocusedPackage.asStateFlow()
 
+    private val _isSensitiveFocusActive = MutableStateFlow(false)
+    val isSensitiveFocusActive: StateFlow<Boolean> = _isSensitiveFocusActive.asStateFlow()
+
     private var hideDebounceJob: Job? = null
     private var resetStatusJob: Job? = null
     private var recorder: AudioRecorderManager? = null
 
+    @Volatile
+    private var recordingStartTarget: FocusTargetSnapshot? = null
+
     val isBusy: Boolean
         get() = _phase.value is DictationPhase.Recording || _phase.value is DictationPhase.Processing
+
+    fun onSensitiveFocusEntered(context: Context, packageName: String?) {
+        _isSensitiveFocusActive.value = true
+        _lastFocusedPackage.value = packageName
+        if (!isBusy) {
+            hideDebounceJob?.cancel()
+            hideOverlay(context)
+        }
+    }
+
+    fun onSensitiveFocusExited(context: Context, packageName: String?) {
+        val wasSensitive = _isSensitiveFocusActive.value
+        _isSensitiveFocusActive.value = false
+        _lastFocusedPackage.value = packageName
+        if (wasSensitive) {
+            scope.launch {
+                val settings = VoiscribeAppContainer.get(context).settingsRepository.current()
+                if (!SensitiveFieldGuard.isBlockedPackage(packageName, settings.blockedPackages) &&
+                    (settings.overlayDisplayMode == OverlayDisplayMode.ALWAYS_VISIBLE || _manualOverlayOverride.value)
+                ) {
+                    showOverlayIfAllowed(context, settings.blockedPackages)
+                }
+            }
+        }
+    }
 
     fun onEditableFocusGained(context: Context, packageName: String?) {
         hideDebounceJob?.cancel()
         _lastFocusedPackage.value = packageName
-        showOverlay(context)
+        scope.launch {
+            val settings = VoiscribeAppContainer.get(context).settingsRepository.current()
+            showOverlayIfAllowed(context, settings.blockedPackages)
+        }
     }
 
     /**
@@ -79,12 +117,12 @@ object OverlayCoordinator {
         scope.launch {
             val container = VoiscribeAppContainer.get(context)
             val settings = container.settingsRepository.current()
-            if (!immediateForSensitive &&
+            if (!immediateForSensitive && !_isSensitiveFocusActive.value &&
                 (settings.overlayDisplayMode == OverlayDisplayMode.ALWAYS_VISIBLE || _manualOverlayOverride.value)
             ) {
                 return@launch
             }
-            if (immediateForSensitive) {
+            if (immediateForSensitive || _isSensitiveFocusActive.value) {
                 hideOverlay(context)
             } else {
                 hideDebounceJob = scope.launch {
@@ -101,7 +139,12 @@ object OverlayCoordinator {
         val next = !_overlayVisible.value
         _manualOverlayOverride.value = next
         if (next) {
-            showOverlay(context)
+            scope.launch {
+                val settings = VoiscribeAppContainer.get(context).settingsRepository.current()
+                if (!showOverlayIfAllowed(context, settings.blockedPackages)) {
+                    showToast(context, "비밀번호·보안 앱에서는 플로팅 아이콘이 차단됩니다.")
+                }
+            }
         } else if (!isBusy) {
             hideOverlay(context)
         }
@@ -112,20 +155,27 @@ object OverlayCoordinator {
         scope.launch {
             val settings = VoiscribeAppContainer.get(context).settingsRepository.current()
             if (settings.overlayDisplayMode == OverlayDisplayMode.ALWAYS_VISIBLE) {
-                showOverlay(context)
+                showOverlayIfAllowed(context, settings.blockedPackages)
             } else if (!isBusy && !_manualOverlayOverride.value) {
                 hideOverlay(context)
             }
         }
     }
 
-    fun showOverlay(context: Context) {
-        if (!Settings.canDrawOverlays(context)) return
+    private fun showOverlayIfAllowed(context: Context, blockedPackages: Set<String>): Boolean {
+        if (_isSensitiveFocusActive.value ||
+            SensitiveFieldGuard.isBlockedPackage(_lastFocusedPackage.value, blockedPackages)
+        ) {
+            if (!isBusy) hideOverlay(context)
+            return false
+        }
+        if (!Settings.canDrawOverlays(context)) return false
         _overlayVisible.value = true
         val intent = Intent(context, FloatingOverlayService::class.java).apply {
             action = FloatingOverlayService.ACTION_SHOW
         }
         context.startService(intent)
+        return true
     }
 
     fun hideOverlay(context: Context) {
@@ -151,10 +201,26 @@ object OverlayCoordinator {
         }
     }
 
+    fun onForegroundServiceFailed(context: Context, message: String) {
+        recorder?.cancel()
+        recordingStartTarget = null
+        showTemporaryError(context.applicationContext, message)
+    }
+
     fun startRecording(context: Context) {
         if (isBusy) return
         val appContext = context.applicationContext
         val container = VoiscribeAppContainer.get(appContext)
+
+        // Pre-check RECORD_AUDIO before starting Android 14+ microphone foreground service
+        val hasMicPerm = ContextCompat.checkSelfPermission(
+            appContext,
+            Manifest.permission.RECORD_AUDIO,
+        ) == PackageManager.PERMISSION_GRANTED
+        if (!hasMicPerm) {
+            showTemporaryError(appContext, "마이크 권한(RECORD_AUDIO)이 필요합니다. 앱 설정에서 허용해 주세요.")
+            return
+        }
 
         scope.launch {
             val apiKey = container.secretVault.getGeminiApiKey()
@@ -163,6 +229,15 @@ object OverlayCoordinator {
                 return@launch
             }
             val settings = container.settingsRepository.current()
+            if (_isSensitiveFocusActive.value ||
+                SensitiveFieldGuard.isBlockedPackage(_lastFocusedPackage.value, settings.blockedPackages)
+            ) {
+                hideOverlay(appContext)
+                showTemporaryError(appContext, "비밀번호·보안 앱에서는 녹음 및 자동 입력이 차단됩니다.")
+                return@launch
+            }
+
+            recordingStartTarget = VoiscribeAccessibilityService.currentFocusTarget()
             val mgr = recorder ?: AudioRecorderManager(appContext).also { recorder = it }
 
             startMicForegroundService(appContext)
@@ -179,6 +254,7 @@ object OverlayCoordinator {
                 },
             )
             if (started.isFailure) {
+                recordingStartTarget = null
                 stopMicForegroundService(appContext)
                 showTemporaryError(appContext, "마이크 녹음을 시작할 수 없습니다. 마이크 권한을 확인해 주세요.")
             }
@@ -188,9 +264,11 @@ object OverlayCoordinator {
     fun cancelRecording(context: Context) {
         val appContext = context.applicationContext
         recorder?.cancel()
+        recordingStartTarget = null
         stopMicForegroundService(appContext)
         _phase.value = DictationPhase.Idle
         showToast(appContext, "녹음이 취소되었습니다.")
+        recheckSensitiveHideAfterIdle(appContext)
     }
 
     fun stopAndProcessRecording(context: Context) {
@@ -203,13 +281,19 @@ object OverlayCoordinator {
 
         when (outcome) {
             is RecordingOutcome.SkippedSilent -> {
+                recordingStartTarget = null
                 showTemporaryError(appContext, outcome.reason)
+                recheckSensitiveHideAfterIdle(appContext)
             }
             is RecordingOutcome.Error -> {
+                recordingStartTarget = null
                 showTemporaryError(appContext, outcome.message)
+                recheckSensitiveHideAfterIdle(appContext)
             }
             is RecordingOutcome.Recorded -> {
-                processAudio(appContext, outcome.audioBytes, outcome.durationSec, outcome.mimeType)
+                val capturedTarget = recordingStartTarget
+                recordingStartTarget = null
+                processAudio(appContext, outcome.audioBytes, outcome.durationSec, outcome.mimeType, capturedTarget)
             }
         }
     }
@@ -219,6 +303,7 @@ object OverlayCoordinator {
         audioBytes: ByteArray,
         durationSec: Double,
         mimeType: String,
+        capturedTarget: FocusTargetSnapshot?,
     ) {
         val container = VoiscribeAppContainer.get(appContext)
         _phase.value = DictationPhase.Processing("음성 인식 및 교정 중...")
@@ -240,19 +325,33 @@ object OverlayCoordinator {
                     mimeType = mimeType,
                     audioDurationSec = durationSec,
                     settings = settings,
-                    targetApp = _lastFocusedPackage.value,
+                    targetApp = capturedTarget?.packageName ?: _lastFocusedPackage.value,
                 )
 
+                // Immediately notify UI (dashboard + history) even when unpaired/offline
+                container.notifyDataChanged()
+
                 val injector = AccessibilityTextInjector(AndroidClipboardAdapter(appContext))
-                val targetNode = VoiscribeAccessibilityService.currentEditableNode()
+                val currentTarget = VoiscribeAccessibilityService.currentFocusTarget()
+                val targetStillMatches = FocusTargetMatcher.isSameTarget(capturedTarget, currentTarget)
+                val targetNode = if (targetStillMatches) {
+                    VoiscribeAccessibilityService.currentEditableNode()
+                } else {
+                    null
+                }
+
                 val injectionResult = injector.inject(
                     text = result.finalText,
                     targetNode = targetNode?.let { AccessibilityNodeInfoAdapter(it) },
-                    clipboardOnlyMode = settings.clipboardOnlyMode,
+                    clipboardOnlyMode = settings.clipboardOnlyMode || !targetStillMatches,
                     blockedPackages = settings.blockedPackages,
                 )
 
-                val toastMsg = injectionResult.userMessage ?: result.warningMessage
+                val toastMsg = if (!targetStillMatches && !settings.clipboardOnlyMode) {
+                    "입력 대상 창이 변경되어 클립보드에 복사했습니다 — 붙여넣으세요"
+                } else {
+                    injectionResult.userMessage ?: result.warningMessage
+                }
                 if (!toastMsg.isNullOrBlank()) {
                     showToast(appContext, toastMsg)
                 }
@@ -265,14 +364,24 @@ object OverlayCoordinator {
                 resetStatusJob = scope.launch {
                     delay(900L)
                     _phase.value = DictationPhase.Idle
+                    recheckSensitiveHideAfterIdle(appContext)
                 }
             } catch (e: BudgetExceededException) {
                 showTemporaryError(appContext, e.message ?: "월간 예산 한도에 도달했습니다.")
+                recheckSensitiveHideAfterIdle(appContext)
             } catch (e: ProviderException) {
                 showTemporaryError(appContext, e.message)
+                recheckSensitiveHideAfterIdle(appContext)
             } catch (_: Exception) {
                 showTemporaryError(appContext, "음성 변환 중 오류가 발생했습니다.")
+                recheckSensitiveHideAfterIdle(appContext)
             }
+        }
+    }
+
+    private fun recheckSensitiveHideAfterIdle(context: Context) {
+        if (_isSensitiveFocusActive.value && !isBusy) {
+            hideOverlay(context)
         }
     }
 
@@ -284,6 +393,7 @@ object OverlayCoordinator {
             delay(3500L)
             if (_phase.value is DictationPhase.Error) {
                 _phase.value = DictationPhase.Idle
+                recheckSensitiveHideAfterIdle(context)
             }
         }
     }
@@ -296,10 +406,17 @@ object OverlayCoordinator {
 
     private fun startMicForegroundService(context: Context) {
         val intent = Intent(context, RecordingForegroundService::class.java)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            context.startForegroundService(intent)
-        } else {
-            context.startService(intent)
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                context.startForegroundService(intent)
+            } else {
+                context.startService(intent)
+            }
+        } catch (_: IllegalStateException) {
+            onForegroundServiceFailed(
+                context,
+                "백그라운드 마이크 서비스를 시작할 수 없습니다. 앱을 한 번 연 뒤 다시 시도해 주세요.",
+            )
         }
     }
 

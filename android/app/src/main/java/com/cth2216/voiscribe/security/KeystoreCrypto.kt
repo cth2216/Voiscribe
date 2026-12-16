@@ -11,12 +11,12 @@ import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
 interface CryptoEngine {
-    fun encrypt(plaintext: String): String
-    fun decrypt(ciphertext: String): String
+    fun encrypt(plaintext: String, aad: ByteArray = ByteArray(0)): String
+    fun decrypt(ciphertext: String, aad: ByteArray = ByteArray(0)): String
 }
 
 /**
- * Android Keystore AES-256-GCM encryption wrapper.
+ * Android Keystore AES-256-GCM encryption wrapper with optional AAD slot binding.
  * Stores 12-byte GCM IV + ciphertext encoded as Base64.
  */
 class AndroidKeystoreCrypto(
@@ -45,9 +45,12 @@ class AndroidKeystoreCrypto(
         return keyGenerator.generateKey()
     }
 
-    override fun encrypt(plaintext: String): String {
+    override fun encrypt(plaintext: String, aad: ByteArray): String {
         val cipher = Cipher.getInstance(TRANSFORMATION)
         cipher.init(Cipher.ENCRYPT_MODE, getOrCreateKey())
+        if (aad.isNotEmpty()) {
+            cipher.updateAAD(aad)
+        }
         val iv = cipher.iv
         require(iv.size == GCM_IV_LENGTH_BYTES) { "Unexpected GCM IV length: ${iv.size}" }
         val encrypted = cipher.doFinal(plaintext.toByteArray(Charsets.UTF_8))
@@ -57,13 +60,16 @@ class AndroidKeystoreCrypto(
         return Base64.getEncoder().encodeToString(combined)
     }
 
-    override fun decrypt(ciphertext: String): String {
+    override fun decrypt(ciphertext: String, aad: ByteArray): String {
         val combined = Base64.getDecoder().decode(ciphertext)
         require(combined.size > GCM_IV_LENGTH_BYTES) { "Invalid ciphertext payload" }
         val iv = combined.copyOfRange(0, GCM_IV_LENGTH_BYTES)
         val body = combined.copyOfRange(GCM_IV_LENGTH_BYTES, combined.size)
         val cipher = Cipher.getInstance(TRANSFORMATION)
         cipher.init(Cipher.DECRYPT_MODE, getOrCreateKey(), GCMParameterSpec(GCM_TAG_LENGTH_BITS, iv))
+        if (aad.isNotEmpty()) {
+            cipher.updateAAD(aad)
+        }
         val decrypted = cipher.doFinal(body)
         return String(decrypted, Charsets.UTF_8)
     }
@@ -85,7 +91,7 @@ class JvmAesGcmCrypto(
 ) : CryptoEngine {
     private val random = SecureRandom()
 
-    override fun encrypt(plaintext: String): String {
+    override fun encrypt(plaintext: String, aad: ByteArray): String {
         val iv = ByteArray(AndroidKeystoreCrypto.GCM_IV_LENGTH_BYTES)
         random.nextBytes(iv)
         val cipher = Cipher.getInstance(AndroidKeystoreCrypto.TRANSFORMATION)
@@ -94,6 +100,9 @@ class JvmAesGcmCrypto(
             key,
             GCMParameterSpec(AndroidKeystoreCrypto.GCM_TAG_LENGTH_BITS, iv),
         )
+        if (aad.isNotEmpty()) {
+            cipher.updateAAD(aad)
+        }
         val encrypted = cipher.doFinal(plaintext.toByteArray(Charsets.UTF_8))
         val combined = ByteArray(iv.size + encrypted.size)
         System.arraycopy(iv, 0, combined, 0, iv.size)
@@ -101,7 +110,7 @@ class JvmAesGcmCrypto(
         return Base64.getEncoder().encodeToString(combined)
     }
 
-    override fun decrypt(ciphertext: String): String {
+    override fun decrypt(ciphertext: String, aad: ByteArray): String {
         val combined = Base64.getDecoder().decode(ciphertext)
         require(combined.size > AndroidKeystoreCrypto.GCM_IV_LENGTH_BYTES) { "Invalid ciphertext payload" }
         val iv = combined.copyOfRange(0, AndroidKeystoreCrypto.GCM_IV_LENGTH_BYTES)
@@ -112,6 +121,9 @@ class JvmAesGcmCrypto(
             key,
             GCMParameterSpec(AndroidKeystoreCrypto.GCM_TAG_LENGTH_BITS, iv),
         )
+        if (aad.isNotEmpty()) {
+            cipher.updateAAD(aad)
+        }
         return String(cipher.doFinal(body), Charsets.UTF_8)
     }
 

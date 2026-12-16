@@ -4,17 +4,22 @@ import com.cth2216.voiscribe.security.SecretRedactor
 import com.cth2216.voiscribe.storage.DictionaryEntry
 import com.cth2216.voiscribe.storage.DictionaryStore
 import com.cth2216.voiscribe.storage.HistoryItem
+import com.cth2216.voiscribe.storage.StorageLock
 import com.cth2216.voiscribe.storage.UsageEvent
 import com.cth2216.voiscribe.storage.UsageHistoryStore
 import java.io.ByteArrayOutputStream
 import java.io.IOException
+import java.net.InetAddress
+import java.net.Proxy
 import java.net.SocketTimeoutException
+import java.net.UnknownHostException
 import java.time.Instant
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import okhttp3.Dns
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -22,20 +27,40 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 
 /**
+ * Custom DNS resolver that verifies EVERY resolved IP belongs to Tailscale IPv4 (100.64.0.0/10),
+ * Tailscale IPv6 (fd7a:115c:a1e0::/48), or loopback (127.0.0.1 / ::1).
+ * Rejects the entire lookup with [UnknownHostException] if empty or if ANY non-allowed IP is present.
+ */
+class TailscalePinnedDns(
+    private val delegate: Dns = Dns.SYSTEM,
+) : Dns {
+    override fun lookup(hostname: String): List<InetAddress> {
+        val resolved = delegate.lookup(hostname)
+        if (resolved.isEmpty()) {
+            throw UnknownHostException("호스트를 해석할 수 없습니다: $hostname")
+        }
+        val disallowed = resolved.firstOrNull { !PairingUriParser.isAllowedIpAddress(it) }
+        if (disallowed != null) {
+            throw UnknownHostException(
+                "Tailscale 사설망 또는 loopback이 아닌 IP로 해석되어 연결을 차단했습니다: $hostname",
+            )
+        }
+        return resolved
+    }
+}
+
+/**
  * Bi-directional Tailscale sync client compatible with Windows `desktop/src-tauri/src/sync/mod.rs`.
- * - Enforces Tailscale/loopback host check and 5 MiB request/response caps.
- * - Never transmits Gemini API keys or audio files.
- * - Loops through `nextUsageCursor` / `nextHistoryCursor` with `includeUsage` / `includeHistory`
- *   until full multi-page convergence (guarded by [maxPages] and strict cursor progression).
+ * - Disables proxies & redirects and enforces Tailscale/loopback IP verification at DNS resolution time.
+ * - Splits oversized outbound payloads into sequential batches (never silently drops events).
+ * - Merges all truncated response pages via `nextUsageCursor` / `nextHistoryCursor` and applies
+ *   authoritative `monthlyBudgetTotals` ONCE after full convergence.
+ * - Throws explicit [SyncException] if pagination cannot complete (maxPages or repeated cursor).
  */
 class TailscaleSyncClient(
     private val maxBodyBytes: Int = MAX_SYNC_BODY_BYTES,
     private val maxPages: Int = MAX_SYNC_PAGES,
-    private val client: OkHttpClient = OkHttpClient.Builder()
-        .connectTimeout(5, TimeUnit.SECONDS)
-        .readTimeout(20, TimeUnit.SECONDS)
-        .writeTimeout(20, TimeUnit.SECONDS)
-        .build(),
+    private val client: OkHttpClient = createDefaultClient(),
 ) {
     private val json = Json {
         ignoreUnknownKeys = false
@@ -75,15 +100,27 @@ class TailscaleSyncClient(
         syncHistory: Boolean,
         dictionaryStore: DictionaryStore,
         usageHistoryStore: UsageHistoryStore,
-        currentMonthKey: String = UsageHistoryStore.currentMonthKey(),
     ): SyncRunSummary = withContext(Dispatchers.IO) {
         validateEndpoint(host, port, bearerToken)
         val url = "http://${PairingUriParser.formatUrlHost(host)}:$port/api/v1/sync"
 
-        val localDict = dictionaryStore.listAllWithTombstones()
-        val localUsage = usageHistoryStore.listUsageEvents()
-        val localHistory = if (syncHistory) usageHistoryStore.listHistoryItems() else emptyList()
-        val localMonthlyTotals = usageHistoryStore.monthlyBudgetTotalsMap()
+        // Snapshot local data atomically under the shared storage lock
+        val (localDict, localUsage, localHistory, localMonthlyTotals) = StorageLock.withLock {
+            SnapshotData(
+                dictionary = dictionaryStore.listAllWithTombstones(),
+                usageEvents = usageHistoryStore.listUsageEvents(),
+                historyItems = if (syncHistory) usageHistoryStore.listHistoryItems() else emptyList(),
+                monthlyBudgetTotals = usageHistoryStore.monthlyBudgetTotalsMap(),
+            )
+        }
+
+        val uploadBatches = buildOutboundBatches(
+            deviceId = localDeviceId,
+            dictionary = localDict,
+            usageEvents = localUsage,
+            historyItems = localHistory,
+            monthlyBudgetTotals = localMonthlyTotals,
+        )
 
         var pageCount = 0
         var dictInserted = 0
@@ -91,50 +128,65 @@ class TailscaleSyncClient(
         var usageInserted = 0
         var historyInserted = 0
         var peerDeviceId = ""
+        val aggregatedRemoteTotals = mutableMapOf<String, Double>()
 
+        // Phase A: upload any extra local batches (batches 0..N-2) without pulling full streams yet
+        if (uploadBatches.size > 1) {
+            for (batchIdx in 0 until uploadBatches.size - 1) {
+                val batch = uploadBatches[batchIdx]
+                val payload = SyncPayload(
+                    schemaVersion = SYNC_SCHEMA_VERSION,
+                    deviceId = localDeviceId,
+                    sentAt = Instant.now().toString(),
+                    includeUsage = false,
+                    includeHistory = false,
+                    monthlyBudgetTotals = batch.monthlyBudgetTotals,
+                    dictionary = batch.dictionary,
+                    usageEvents = batch.usageEvents,
+                    historyItems = batch.historyItems,
+                )
+                val bodyBytes = json.encodeToString(payload).toByteArray(Charsets.UTF_8)
+                val respPayload = postSyncPayload(url, bearerToken, bodyBytes)
+                peerDeviceId = respPayload.deviceId
+                mergeRemoteTotals(aggregatedRemoteTotals, respPayload.monthlyBudgetTotals)
+            }
+        }
+
+        // Phase B: final upload batch + full paginated pull convergence loop
+        val finalUpload = uploadBatches.last()
         var includeUsage = true
         var includeHistory = syncHistory
         var usageCursor: SyncPageCursor? = null
         var historyCursor: SyncPageCursor? = null
         val seenUsageCursors = mutableSetOf<SyncPageCursor>()
         val seenHistoryCursors = mutableSetOf<SyncPageCursor>()
+        var converged = false
 
         while (pageCount < maxPages) {
             pageCount++
-            val isFirstPage = pageCount == 1
-            val payloadBytes = buildBoundedRequestBytes(
+            val isFirstPull = pageCount == 1
+            val payload = SyncPayload(
+                schemaVersion = SYNC_SCHEMA_VERSION,
                 deviceId = localDeviceId,
+                sentAt = Instant.now().toString(),
                 includeUsage = includeUsage,
                 includeHistory = includeHistory,
                 usageBeforeCursor = usageCursor,
                 historyBeforeCursor = historyCursor,
-                monthlyBudgetTotals = if (isFirstPage) localMonthlyTotals else emptyMap(),
-                dictionary = if (isFirstPage) localDict else emptyList(),
-                usageEvents = if (isFirstPage) localUsage else emptyList(),
-                historyItems = if (isFirstPage) localHistory else emptyList(),
-                currentMonthKey = currentMonthKey,
+                monthlyBudgetTotals = if (isFirstPull) finalUpload.monthlyBudgetTotals else emptyMap(),
+                dictionary = if (isFirstPull) finalUpload.dictionary else emptyList(),
+                usageEvents = if (isFirstPull) finalUpload.usageEvents else emptyList(),
+                historyItems = if (isFirstPull) finalUpload.historyItems else emptyList(),
             )
-
-            val req = Request.Builder()
-                .url(url)
-                .header("Authorization", "Bearer ${bearerToken.trim()}")
-                .post(payloadBytes.toRequestBody(jsonMediaType))
-                .build()
-
-            val responsePayload = executeRequest(req).use { r ->
-                checkHttpStatus(r.code)
-                val bodyStr = readBoundedBody(r, maxBodyBytes)
-                runCatching { json.decodeFromString<SyncPayload>(bodyStr) }
-                    .getOrElse { throw SyncException("동기화 응답 형식이 올바르지 않습니다.") }
+            val bodyBytes = json.encodeToString(payload).toByteArray(Charsets.UTF_8)
+            if (bodyBytes.size > maxBodyBytes) {
+                throw SyncException("동기화 요청 크기가 5MiB 상한을 초과했습니다.")
             }
 
-            if (responsePayload.schemaVersion != SYNC_SCHEMA_VERSION) {
-                throw SyncException("지원하지 않는 동기화 스키마 버전입니다: ${responsePayload.schemaVersion}")
-            }
-
+            val responsePayload = postSyncPayload(url, bearerToken, bodyBytes)
             peerDeviceId = responsePayload.deviceId
 
-            // Validate incoming usage & history BEFORE mutating any local store
+            // Validate incoming records BEFORE acquiring lock / mutating stores
             for (ev in responsePayload.usageEvents) {
                 UsageHistoryStore.validateUsageEvent(ev)
             }
@@ -144,27 +196,25 @@ class TailscaleSyncClient(
                 }
             }
 
-            // Merge dictionary (LWW with tombstone tie-break)
-            if (responsePayload.dictionary.isNotEmpty()) {
-                val rep = dictionaryStore.mergeEntries(responsePayload.dictionary)
-                dictInserted += rep.inserted
-                dictUpdated += rep.updated
+            // Atomically merge this page into local stores under shared lock
+            StorageLock.withLock {
+                if (responsePayload.dictionary.isNotEmpty()) {
+                    val rep = dictionaryStore.mergeEntries(responsePayload.dictionary)
+                    dictInserted += rep.inserted
+                    dictUpdated += rep.updated
+                }
+                if (responsePayload.usageEvents.isNotEmpty()) {
+                    usageInserted += usageHistoryStore.mergeUsageEvents(responsePayload.usageEvents)
+                }
+                if (syncHistory && responsePayload.historyItems.isNotEmpty()) {
+                    historyInserted += usageHistoryStore.mergeHistoryItems(responsePayload.historyItems)
+                }
             }
 
-            // Merge usage events (dedup by eventId) and apply authoritative monthlyBudgetTotals
-            if (responsePayload.usageEvents.isNotEmpty()) {
-                usageInserted += usageHistoryStore.mergeUsageEvents(responsePayload.usageEvents)
-            }
-            if (responsePayload.monthlyBudgetTotals.isNotEmpty()) {
-                usageHistoryStore.applyRemoteMonthlyBudgetTotals(responsePayload.monthlyBudgetTotals)
-            }
-
-            // Merge history items only when syncHistory toggle is ON
-            if (syncHistory && responsePayload.historyItems.isNotEmpty()) {
-                historyInserted += usageHistoryStore.mergeHistoryItems(responsePayload.historyItems)
-            }
+            mergeRemoteTotals(aggregatedRemoteTotals, responsePayload.monthlyBudgetTotals)
 
             if (!responsePayload.truncated) {
+                converged = true
                 break
             }
 
@@ -175,13 +225,26 @@ class TailscaleSyncClient(
             val canFetchMoreHistory = nextH != null && seenHistoryCursors.add(nextH)
 
             if (!canFetchMoreUsage && !canFetchMoreHistory) {
-                break
+                // Apply totals collected so far, then report explicit incomplete error
+                if (aggregatedRemoteTotals.isNotEmpty()) {
+                    usageHistoryStore.applyRemoteMonthlyBudgetTotals(aggregatedRemoteTotals)
+                }
+                throw SyncException("동기화가 일부 페이지만 완료되었습니다 (커서가 진행되지 않아 중단됨).")
             }
 
             includeUsage = canFetchMoreUsage
             includeHistory = canFetchMoreHistory
             usageCursor = if (canFetchMoreUsage) nextU else null
             historyCursor = if (canFetchMoreHistory) nextH else null
+        }
+
+        // Recalculate monthly budget floor ONCE after all pages have finished merging
+        if (aggregatedRemoteTotals.isNotEmpty()) {
+            usageHistoryStore.applyRemoteMonthlyBudgetTotals(aggregatedRemoteTotals)
+        }
+
+        if (!converged) {
+            throw SyncException("동기화가 최대 페이지 한도(${maxPages}페이지)에 도달해 일부만 완료되었습니다. 다시 동기화해 주세요.")
         }
 
         SyncRunSummary(
@@ -195,55 +258,134 @@ class TailscaleSyncClient(
         )
     }
 
-    internal fun buildBoundedRequestBytes(
+    private data class SnapshotData(
+        val dictionary: List<DictionaryEntry>,
+        val usageEvents: List<UsageEvent>,
+        val historyItems: List<HistoryItem>,
+        val monthlyBudgetTotals: Map<String, Double>,
+    )
+
+    internal data class OutboundBatch(
+        val dictionary: List<DictionaryEntry> = emptyList(),
+        val usageEvents: List<UsageEvent> = emptyList(),
+        val historyItems: List<HistoryItem> = emptyList(),
+        val monthlyBudgetTotals: Map<String, Double> = emptyMap(),
+    )
+
+    /**
+     * Splits outbound dictionary/usage/history into sequential batches that each fit strictly
+     * within [maxBodyBytes], ensuring no local usage events or history items are ever silently dropped.
+     */
+    internal fun buildOutboundBatches(
         deviceId: String,
-        includeUsage: Boolean,
-        includeHistory: Boolean,
-        usageBeforeCursor: SyncPageCursor?,
-        historyBeforeCursor: SyncPageCursor?,
-        monthlyBudgetTotals: Map<String, Double>,
         dictionary: List<DictionaryEntry>,
         usageEvents: List<UsageEvent>,
         historyItems: List<HistoryItem>,
-        currentMonthKey: String,
-    ): ByteArray {
-        val sortedUsage = usageEvents.sortedByDescending {
-            UsageHistoryStore.parseTsMillis(it.createdAt) ?: 0L
-        }.toMutableList()
-        val sortedHistory = historyItems.sortedByDescending {
-            UsageHistoryStore.parseTsMillis(it.createdAt) ?: 0L
-        }.toMutableList()
+        monthlyBudgetTotals: Map<String, Double>,
+    ): List<OutboundBatch> {
         val sentAt = Instant.now().toString()
-
-        while (true) {
+        fun fits(batch: OutboundBatch): Boolean {
             val payload = SyncPayload(
                 schemaVersion = SYNC_SCHEMA_VERSION,
                 deviceId = deviceId,
                 sentAt = sentAt,
-                includeUsage = includeUsage,
-                includeHistory = includeHistory,
-                usageBeforeCursor = usageBeforeCursor,
-                historyBeforeCursor = historyBeforeCursor,
-                monthlyBudgetTotals = monthlyBudgetTotals,
-                dictionary = dictionary,
-                usageEvents = sortedUsage,
-                historyItems = sortedHistory,
+                monthlyBudgetTotals = batch.monthlyBudgetTotals,
+                dictionary = batch.dictionary,
+                usageEvents = batch.usageEvents,
+                historyItems = batch.historyItems,
             )
-            val bytes = json.encodeToString(payload).toByteArray(Charsets.UTF_8)
-            if (bytes.size <= maxBodyBytes) {
-                return bytes
-            }
-            if (sortedHistory.isNotEmpty()) {
-                sortedHistory.removeAt(sortedHistory.lastIndex)
-                continue
-            }
-            val oldestNonCurrentIdx = sortedUsage.indexOfLast { it.monthKey != currentMonthKey }
-            if (oldestNonCurrentIdx >= 0) {
-                sortedUsage.removeAt(oldestNonCurrentIdx)
-                continue
-            }
-            throw SyncException("동기화 요청 크기가 5MiB 상한을 초과했습니다.")
+            return json.encodeToString(payload).toByteArray(Charsets.UTF_8).size <= maxBodyBytes
         }
+
+        val full = OutboundBatch(dictionary, usageEvents, historyItems, monthlyBudgetTotals)
+        if (fits(full)) {
+            return listOf(full)
+        }
+
+        val batches = mutableListOf<OutboundBatch>()
+        var remDict = dictionary.toList()
+        var remUsage = usageEvents.toList()
+        var remHistory = historyItems.toList()
+        var includeTotals = true
+
+        while (remDict.isNotEmpty() || remUsage.isNotEmpty() || remHistory.isNotEmpty() || includeTotals) {
+            val curDict = mutableListOf<DictionaryEntry>()
+            val curUsage = mutableListOf<UsageEvent>()
+            val curHistory = mutableListOf<HistoryItem>()
+            val curTotals = if (includeTotals) monthlyBudgetTotals else emptyMap()
+            includeTotals = false
+
+            // Pack dictionary entries
+            var dictTaken = 0
+            for (d in remDict) {
+                curDict.add(d)
+                if (!fits(OutboundBatch(curDict, curUsage, curHistory, curTotals))) {
+                    curDict.removeAt(curDict.lastIndex)
+                    break
+                }
+                dictTaken++
+            }
+            remDict = remDict.drop(dictTaken)
+
+            // Pack usage events
+            var usageTaken = 0
+            for (u in remUsage) {
+                curUsage.add(u)
+                if (!fits(OutboundBatch(curDict, curUsage, curHistory, curTotals))) {
+                    curUsage.removeAt(curUsage.lastIndex)
+                    break
+                }
+                usageTaken++
+            }
+            remUsage = remUsage.drop(usageTaken)
+
+            // Pack history items
+            var historyTaken = 0
+            for (h in remHistory) {
+                curHistory.add(h)
+                if (!fits(OutboundBatch(curDict, curUsage, curHistory, curTotals))) {
+                    curHistory.removeAt(curHistory.lastIndex)
+                    break
+                }
+                historyTaken++
+            }
+            remHistory = remHistory.drop(historyTaken)
+
+            if (curDict.isEmpty() && curUsage.isEmpty() && curHistory.isEmpty() && curTotals.isEmpty()) {
+                throw SyncException("단일 동기화 항목이 5MiB 안전 상한을 초과하여 전송할 수 없습니다.")
+            }
+            batches.add(OutboundBatch(curDict, curUsage, curHistory, curTotals))
+        }
+
+        return batches
+    }
+
+    private fun mergeRemoteTotals(target: MutableMap<String, Double>, incoming: Map<String, Double>) {
+        for ((month, value) in incoming) {
+            val existing = target[month]
+            if (existing == null || value > existing) {
+                target[month] = value
+            }
+        }
+    }
+
+    private fun postSyncPayload(url: String, bearerToken: String, bodyBytes: ByteArray): SyncPayload {
+        val req = Request.Builder()
+            .url(url)
+            .header("Authorization", "Bearer ${bearerToken.trim()}")
+            .post(bodyBytes.toRequestBody(jsonMediaType))
+            .build()
+
+        val payload = executeRequest(req).use { r ->
+            checkHttpStatus(r.code)
+            val bodyStr = readBoundedBody(r, maxBodyBytes)
+            runCatching { json.decodeFromString<SyncPayload>(bodyStr) }
+                .getOrElse { throw SyncException("동기화 응답 형식이 올바르지 않습니다.") }
+        }
+        if (payload.schemaVersion != SYNC_SCHEMA_VERSION) {
+            throw SyncException("지원하지 않는 동기화 스키마 버전입니다: ${payload.schemaVersion}")
+        }
+        return payload
     }
 
     private fun validateEndpoint(host: String, port: Int, bearerToken: String) {
@@ -260,6 +402,8 @@ class TailscaleSyncClient(
 
     private fun executeRequest(req: Request): Response = try {
         client.newCall(req).execute()
+    } catch (e: UnknownHostException) {
+        throw SyncException(e.message ?: "Tailscale 사설망 호스트 검증에 실패했습니다.")
     } catch (e: SocketTimeoutException) {
         throw SyncException("Windows 동기화 호스트 응답 시간이 초과되었습니다. Tailscale 연결을 확인해 주세요.")
     } catch (e: IOException) {
@@ -269,6 +413,7 @@ class TailscaleSyncClient(
     private fun checkHttpStatus(code: Int) {
         when (code) {
             in 200..299 -> Unit
+            in 300..399 -> throw SyncException("동기화 서버의 리디렉션 응답(HTTP $code)은 보안상 차단됩니다.")
             401 -> throw SyncException("동기화 인증 토큰이 일치하지 않습니다. Windows에서 다시 페어링해 주세요.")
             403 -> throw SyncException("Tailscale 사설망 접근이 거부되었습니다 (HTTP 403).")
             413 -> throw SyncException("동기화 데이터 크기가 5MiB 상한을 초과했습니다 (HTTP 413).")
@@ -295,5 +440,18 @@ class TailscaleSyncClient(
             }
         }
         return out.toString(Charsets.UTF_8.name())
+    }
+
+    companion object {
+        fun createDefaultClient(dns: Dns = TailscalePinnedDns()): OkHttpClient =
+            OkHttpClient.Builder()
+                .proxy(Proxy.NO_PROXY)
+                .followRedirects(false)
+                .followSslRedirects(false)
+                .dns(dns)
+                .connectTimeout(5, TimeUnit.SECONDS)
+                .readTimeout(20, TimeUnit.SECONDS)
+                .writeTimeout(20, TimeUnit.SECONDS)
+                .build()
     }
 }
