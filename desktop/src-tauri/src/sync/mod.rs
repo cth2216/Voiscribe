@@ -680,7 +680,7 @@ async fn handle_sync(
         || serialized
             .windows(b"\"nextHistoryCursor\"".len())
             .any(|w| w == b"\"nextHistoryCursor\"");
-    if !has_more_pages {
+    if !has_more_pages && (incoming.include_usage || incoming.include_history) {
         if let Some(cb) = &state.on_sync_applied {
             cb();
         }

@@ -103,6 +103,7 @@ export function App() {
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const configQueueRef = useRef<Promise<void>>(Promise.resolve());
+  const latestConfigRef = useRef<AppConfig | null>(null);
 
   const flashNotice = useCallback((msg: string) => {
     setErrorMessage(null);
@@ -122,6 +123,7 @@ export function App() {
         invoke<string[]>("list_mic_devices"),
       ]);
       setSnapshot(snap);
+      latestConfigRef.current = snap.config;
       setBudgetDraft(String(snap.config.monthlyBudgetUsd));
       setWarnPercentDraft(String(snap.config.budgetWarnPercent));
       setHistoryItems(hist);
@@ -205,12 +207,17 @@ export function App() {
   };
 
   const persistConfig = (next: AppConfig) => {
+    const patch = next;
     const task = configQueueRef.current.then(async () => {
       setErrorMessage(null);
       try {
+        const merged = latestConfigRef.current
+          ? { ...latestConfigRef.current, ...patch }
+          : patch;
         const res = await invoke<ConfigUpdateResponse>("update_config", {
-          config: next,
+          config: merged,
         });
+        latestConfigRef.current = res.config;
         const dashboard = await invoke<UsageDashboardStats>("get_usage_dashboard");
         setSnapshot((prev) =>
           prev
@@ -235,18 +242,26 @@ export function App() {
 
   const commitBudgetSettings = () => {
     if (!snapshot) return;
-    const parsedBudget = Number(budgetDraft);
-    const parsedWarn = Number(warnPercentDraft);
-    const nextBudget = Number.isFinite(parsedBudget)
-      ? Math.min(500, Math.max(1, parsedBudget))
-      : snapshot.config.monthlyBudgetUsd;
-    const nextWarn = Number.isFinite(parsedWarn)
-      ? Math.min(99, Math.max(10, Math.round(parsedWarn)))
-      : snapshot.config.budgetWarnPercent;
+    const budgetTrimmed = budgetDraft.trim();
+    const warnTrimmed = warnPercentDraft.trim();
+    const parsedBudget = Number(budgetTrimmed);
+    const parsedWarn = Number(warnTrimmed);
+    if (
+      budgetTrimmed === "" ||
+      warnTrimmed === "" ||
+      !Number.isFinite(parsedBudget) ||
+      !Number.isFinite(parsedWarn)
+    ) {
+      setBudgetDraft(String(snapshot.config.monthlyBudgetUsd));
+      setWarnPercentDraft(String(snapshot.config.budgetWarnPercent));
+      return;
+    }
+    const nextBudget = Math.min(500, Math.max(1, parsedBudget));
+    const nextWarn = Math.min(99, Math.max(10, Math.round(parsedWarn)));
     setBudgetDraft(String(nextBudget));
     setWarnPercentDraft(String(nextWarn));
     void persistConfig({
-      ...snapshot.config,
+      ...(latestConfigRef.current ?? snapshot.config),
       monthlyBudgetUsd: nextBudget,
       budgetWarnPercent: nextWarn,
     });

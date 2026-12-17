@@ -89,7 +89,7 @@ fun OnboardingScreen(
     Scaffold(
         topBar = {
             TopAppBar(
-                title = { Text("voiscribe 초기 권한 설정 (4단계)") },
+                title = { Text("Voiscribe 초기 권한 설정 (4단계)") },
             )
         },
     ) { innerPadding ->
@@ -170,7 +170,7 @@ fun OnboardingScreen(
                 step = 4,
                 title = "접근성 서비스 활성화 & One UI 배터리 예외",
                 done = accessibilityEnabled,
-                description = "설치된 앱 → 'voiscribe 입력창 자동 감지 및 입력'을 켜세요.\n" +
+                description = "설치된 앱 → 'Voiscribe 입력창 자동 감지 및 입력'을 켜세요.\n" +
                     "비밀번호 입력창과 은행·보안 앱에서는 자동으로 숨겨지고 차단됩니다.\n" +
                     "One UI에서 백그라운드 종료를 방지하려면 배터리 사용량을 '제한 없음'으로 설정하는 것을 권장합니다.",
             ) {

@@ -24,7 +24,7 @@ class VoiscribeQuickTileService : TileService() {
         val tile = qsTile ?: return
         val visible = OverlayCoordinator.overlayVisible.value
         tile.state = if (visible) Tile.STATE_ACTIVE else Tile.STATE_INACTIVE
-        tile.label = if (visible) "voiscribe 켜짐" else "voiscribe 아이콘"
+        tile.label = if (visible) "Voiscribe 켜짐" else "Voiscribe 아이콘"
         tile.updateTile()
     }
 }

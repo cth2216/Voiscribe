@@ -224,6 +224,7 @@ pub enum TriggerAction {
     None,
     StartRecording,
     StopRecording,
+    ArmToggleVad,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -329,7 +330,7 @@ impl TriggerStateMachine {
                             TriggerAction::StopRecording
                         } else {
                             self.state = MachineState::ToggledRecording;
-                            TriggerAction::None
+                            TriggerAction::ArmToggleVad
                         }
                     }
                     MachineState::ToggledRecording | MachineState::Idle => TriggerAction::None,
@@ -606,6 +607,7 @@ mod low_level_hook {
                         match action {
                             TriggerAction::StartRecording => on_start(),
                             TriggerAction::StopRecording => on_stop(),
+                            TriggerAction::ArmToggleVad => {}
                             TriggerAction::None => {}
                         }
                     }
@@ -946,7 +948,7 @@ mod tests {
 
         // Short press (< 400ms) -> Toggle behavior
         assert_eq!(sm.on_key_event(true, 1000), TriggerAction::StartRecording);
-        assert_eq!(sm.on_key_event(false, 1399), TriggerAction::None); // stays recording
+        assert_eq!(sm.on_key_event(false, 1399), TriggerAction::ArmToggleVad); // stays recording & arms VAD
         assert_eq!(sm.on_key_event(true, 2000), TriggerAction::StopRecording);
         assert_eq!(sm.on_key_event(false, 2050), TriggerAction::None);
 
@@ -956,7 +958,7 @@ mod tests {
 
         // Reset idle after external cancel (Esc)
         assert_eq!(sm.on_key_event(true, 4000), TriggerAction::StartRecording);
-        assert_eq!(sm.on_key_event(false, 4100), TriggerAction::None);
+        assert_eq!(sm.on_key_event(false, 4100), TriggerAction::ArmToggleVad);
         sm.reset_idle();
         assert_eq!(sm.on_key_event(true, 5000), TriggerAction::StartRecording);
     }

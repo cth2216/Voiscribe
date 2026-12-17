@@ -124,7 +124,7 @@ class QrScannerActivity : ComponentActivity() {
                     .padding(top = 48.dp, start = 20.dp, end = 20.dp),
             ) {
                 Text(
-                    text = "Windows voiscribe의 Tailscale 페어링 QR 코드를 비춰주세요",
+                    text = "Windows Voiscribe의 Tailscale 페어링 QR 코드를 비춰주세요",
                     modifier = Modifier.padding(12.dp),
                 )
             }

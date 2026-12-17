@@ -209,8 +209,8 @@ object OverlayCoordinator {
 
     private var activeRecordingSessionId: Long = 0L
 
-    fun cancelActiveRecordingIfRunning() {
-        if (_phase.value is DictationPhase.Recording) {
+    fun cancelActiveRecordingIfRunning(sessionId: Long) {
+        if (sessionId == activeRecordingSessionId && _phase.value is DictationPhase.Recording) {
             activeRecordingSessionId++
             recorder?.cancel()
             recordingStartTarget = null
@@ -251,11 +251,11 @@ object OverlayCoordinator {
             recordingStartTarget = VoiscribeAccessibilityService.currentFocusTarget()
             val mgr = recorder ?: AudioRecorderManager(appContext).also { recorder = it }
 
-            if (!startMicForegroundService(appContext)) {
+            val sessionId = ++activeRecordingSessionId
+            if (!startMicForegroundService(appContext, sessionId)) {
                 recordingStartTarget = null
                 return@launch
             }
-            val sessionId = ++activeRecordingSessionId
             _phase.value = DictationPhase.Recording(elapsedSec = 0, countdownSec = null)
 
             val started = mgr.start(
@@ -430,8 +430,10 @@ object OverlayCoordinator {
         }
     }
 
-    private fun startMicForegroundService(context: Context): Boolean {
-        val intent = Intent(context, RecordingForegroundService::class.java)
+    private fun startMicForegroundService(context: Context, sessionId: Long): Boolean {
+        val intent = Intent(context, RecordingForegroundService::class.java).apply {
+            putExtra("session_id", sessionId)
+        }
         return try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 context.startForegroundService(intent)

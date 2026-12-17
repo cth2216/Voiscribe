@@ -471,7 +471,7 @@ fun SyncTab(
             Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("Windows 호스트 페어링", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
                 Text(
-                    "Windows voiscribe의 동기화 화면에서 QR 코드를 스캔하거나 연결 코드(voiscribe://pair?...)를 붙여넣으세요. Gemini API 키와 음성은 절대 전송되지 않습니다.",
+                    "Windows Voiscribe의 동기화 화면에서 QR 코드를 스캔하거나 연결 코드(voiscribe://pair?...)를 붙여넣으세요. Gemini API 키와 음성은 절대 전송되지 않습니다.",
                     style = MaterialTheme.typography.bodySmall,
                 )
                 Button(onClick = onScanQr, modifier = Modifier.fillMaxWidth()) {

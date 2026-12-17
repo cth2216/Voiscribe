@@ -441,6 +441,8 @@ fn start_recording(app: &AppHandle) {
         move || {
             let handle = app_for_auto_stop.clone();
             tauri::async_runtime::spawn(async move {
+                let st = handle.state::<AppState>();
+                let _transition_guard = st.recording_transition_lock.lock();
                 finish_recording_for_session(&handle, session_id);
             });
         },

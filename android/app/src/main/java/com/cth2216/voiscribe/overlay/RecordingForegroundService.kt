@@ -19,7 +19,10 @@ import com.cth2216.voiscribe.ui.MainActivity
  */
 class RecordingForegroundService : Service() {
 
+    private var startedSessionId: Long = -1L
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        startedSessionId = intent?.getLongExtra("session_id", -1L) ?: -1L
         ensureNotificationChannel()
         val notification = buildNotification()
         try {
@@ -51,8 +54,8 @@ class RecordingForegroundService : Service() {
     }
 
     override fun onDestroy() {
-        if (OverlayCoordinator.phase.value is DictationPhase.Recording) {
-            OverlayCoordinator.cancelActiveRecordingIfRunning()
+        if (startedSessionId > 0L && OverlayCoordinator.phase.value is DictationPhase.Recording) {
+            OverlayCoordinator.cancelActiveRecordingIfRunning(startedSessionId)
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
             stopForeground(STOP_FOREGROUND_REMOVE)
@@ -72,7 +75,7 @@ class RecordingForegroundService : Service() {
             if (existing == null) {
                 val channel = NotificationChannel(
                     CHANNEL_ID,
-                    "voiscribe 음성 녹음",
+                    "Voiscribe 음성 녹음",
                     NotificationManager.IMPORTANCE_LOW,
                 ).apply {
                     description = "음성 받아쓰기 녹음 중 마이크 포그라운드 서비스 알림"
@@ -92,7 +95,7 @@ class RecordingForegroundService : Service() {
         )
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_mic_tile)
-            .setContentTitle("voiscribe 녹음 중")
+            .setContentTitle("Voiscribe 녹음 중")
             .setContentText("플로팅 아이콘을 다시 탭하면 녹음을 종료하고 변환합니다.")
             .setOngoing(true)
             .setContentIntent(pending)
