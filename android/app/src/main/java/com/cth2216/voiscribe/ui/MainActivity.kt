@@ -160,7 +160,7 @@ private fun VoiscribeRootScreen(
 
     Scaffold(
         topBar = {
-            TopAppBar(title = { Text("voiscribe · ${activeTab.label}") })
+            TopAppBar(title = { Text("Voiscribe · ${activeTab.label}") })
         },
         snackbarHost = { SnackbarHost(snackbarHostState) },
         bottomBar = {

@@ -74,6 +74,22 @@ body.overlay-body {
   animation: overlayDoneFadeOut 500ms ease-out forwards;
 }
 
+@keyframes overlayDoneNoticeFadeOut {
+  0%,
+  88% {
+    opacity: 1;
+    transform: translateY(0);
+  }
+  100% {
+    opacity: 0;
+    transform: translateY(-4px);
+  }
+}
+
+.capsule.phase-done.done-notice {
+  animation: overlayDoneNoticeFadeOut 3000ms ease-out forwards;
+}
+
 .dot-error {
   background: #f59e0b;
 }

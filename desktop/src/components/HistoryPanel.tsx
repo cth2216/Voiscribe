@@ -64,7 +64,7 @@ export function HistoryPanel({
       {!saveHistory && (
         <div className="info-banner">
           기록 저장이 꺼져 있어 새 문장은 저장되지 않습니다. 대시보드와 월 예산
-          한도($10 하드 캡)를 위한 익명 사용량 통계(단어 수·토큰·금액)는 계속
+          한도를 위한 익명 사용량 통계(단어 수·토큰·금액)는 계속
           집계됩니다.
         </div>
       )}

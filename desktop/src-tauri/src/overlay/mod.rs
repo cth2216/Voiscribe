@@ -8,6 +8,7 @@ use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, Runtime, WebviewWindo
 pub const OVERLAY_WINDOW_LABEL: &str = "overlay";
 pub const OVERLAY_EVENT_NAME: &str = "voiscribe://overlay-state";
 pub const DONE_HIDE_DELAY_MS: u64 = 520;
+pub const DONE_NOTICE_HIDE_DELAY_MS: u64 = 3_000;
 pub const ERROR_HIDE_DELAY_MS: u64 = 3_500;
 
 #[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
@@ -57,7 +58,13 @@ impl OverlayController {
             show_without_focus(&win);
 
             let auto_hide_ms = match payload.phase {
-                OverlayPhase::Done => Some(DONE_HIDE_DELAY_MS),
+                OverlayPhase::Done => {
+                    if payload.message == "입력 완료" {
+                        Some(DONE_HIDE_DELAY_MS)
+                    } else {
+                        Some(DONE_NOTICE_HIDE_DELAY_MS)
+                    }
+                }
                 OverlayPhase::Error => Some(ERROR_HIDE_DELAY_MS),
                 _ => None,
             };

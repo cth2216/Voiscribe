@@ -84,6 +84,36 @@ object AudioSafetyRules {
  * Records 16kHz mono AAC 32kbps (.m4a) into app cache, monitors amplitude + max duration
  * (with 10-second countdown), and immediately overwrites/deletes the temp file on stop/cancel/error.
  */
+/**
+ * Pure VAD silence tracker requiring minimum cumulative speech (250ms)
+ * before arming silence auto-stop, preventing single-tick noise false triggers.
+ */
+class VadSilenceTracker(silenceSecs: Float) {
+    private val silenceThresholdMs: Long = (silenceSecs.coerceIn(0.8f, 5.0f) * 1000f).toLong()
+    private var cumulativeSpeechMs: Long = 0L
+    private var silenceMs: Long = 0L
+
+    fun update(amplitude: Int, dtMs: Long): Boolean {
+        if (amplitude >= SPEECH_THRESHOLD) {
+            cumulativeSpeechMs += dtMs.coerceAtLeast(0L)
+            silenceMs = 0L
+            return false
+        }
+        if (cumulativeSpeechMs >= MIN_CUMULATIVE_SPEECH_MS) {
+            silenceMs += dtMs.coerceAtLeast(0L)
+            return silenceMs >= silenceThresholdMs
+        }
+        cumulativeSpeechMs = 0L
+        silenceMs = 0L
+        return false
+    }
+
+    companion object {
+        const val SPEECH_THRESHOLD = 700
+        const val MIN_CUMULATIVE_SPEECH_MS = 250L
+    }
+}
+
 class AudioRecorderManager(private val context: Context) {
     private var recorder: MediaRecorder? = null
     private var outputFile: File? = null
@@ -97,11 +127,12 @@ class AudioRecorderManager(private val context: Context) {
 
     fun start(
         scope: CoroutineScope,
+        sessionId: Long,
         maxRecordingSec: Int,
         vadAutoStopEnabled: Boolean = false,
         vadSilenceSecs: Float = 1.8f,
         onTick: (elapsedSec: Int, countdownSec: Int?) -> Unit,
-        onMaxDurationReached: () -> Unit,
+        onMaxDurationReached: (Long) -> Unit,
     ): Result<Unit> {
         if (isRecording) return Result.failure(IllegalStateException("이미 녹음 중입니다."))
         val safeMaxSec = maxRecordingSec.coerceIn(30, 600)
@@ -137,35 +168,27 @@ class AudioRecorderManager(private val context: Context) {
 
             monitorJob?.cancel()
             monitorJob = scope.launch(Dispatchers.Default) {
-                var speechDetected = false
-                var silenceStartedAtMs: Long? = null
-                val vadSilenceMs = (vadSilenceSecs.coerceIn(0.8f, 5.0f) * 1000f).toLong()
-                val speechThreshold = 700
+                val vadTracker = if (vadAutoStopEnabled) VadSilenceTracker(vadSilenceSecs) else null
+                var lastTickMs = System.currentTimeMillis()
 
                 while (isActive && isRecording) {
                     val amp = runCatching { recorder?.maxAmplitude ?: 0 }.getOrDefault(0)
                     peakAmplitude = max(peakAmplitude, amp)
                     val now = System.currentTimeMillis()
+                    val dtMs = (now - lastTickMs).coerceAtLeast(0L)
+                    lastTickMs = now
                     val elapsedSec = ((now - startedAtMs) / 1000L).toInt()
                     val countdown = AudioSafetyRules.computeCountdownRemaining(elapsedSec, safeMaxSec)
                     onTick(elapsedSec, countdown)
-                    if (vadAutoStopEnabled) {
-                        if (amp >= speechThreshold) {
-                            speechDetected = true
-                            silenceStartedAtMs = null
-                        } else if (speechDetected) {
-                            val silStart = silenceStartedAtMs ?: now.also { silenceStartedAtMs = it }
-                            if (now - silStart >= vadSilenceMs) {
-                                onMaxDurationReached()
-                                break
-                            }
-                        }
-                    }
-                    if (elapsedSec >= safeMaxSec) {
-                        onMaxDurationReached()
+                    if (vadTracker != null && vadTracker.update(amp, dtMs)) {
+                        onMaxDurationReached(sessionId)
                         break
                     }
-                    delay(150L)
+                    if (elapsedSec >= safeMaxSec) {
+                        onMaxDurationReached(sessionId)
+                        break
+                    }
+                    delay(120L)
                 }
             }
         }.onFailure {

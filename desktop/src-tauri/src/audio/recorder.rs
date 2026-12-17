@@ -115,9 +115,53 @@ pub struct AudioRecorder {
     active: Mutex<Option<ActiveCapture>>,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct VadAutoStopConfig {
     pub silence_secs: f32,
+    pub armed: Arc<AtomicBool>,
+}
+
+#[derive(Debug, Clone)]
+pub struct VadAutoStopTracker {
+    silence_ms_threshold: u64,
+    cumulative_speech_ms: u64,
+    silence_ms: u64,
+}
+
+impl VadAutoStopTracker {
+    pub const SPEECH_RMS_THRESHOLD: f32 = 0.015;
+    pub const MIN_CUMULATIVE_SPEECH_MS: u64 = 240;
+
+    pub fn new(silence_secs: f32) -> Self {
+        let clamped = if silence_secs.is_finite() {
+            silence_secs.clamp(0.8, 5.0)
+        } else {
+            1.8
+        };
+        Self {
+            silence_ms_threshold: (clamped * 1000.0).round() as u64,
+            cumulative_speech_ms: 0,
+            silence_ms: 0,
+        }
+    }
+
+    pub fn update(&mut self, rms: f32, dt_ms: u64, armed: bool) -> bool {
+        if !armed {
+            return false;
+        }
+        if rms >= Self::SPEECH_RMS_THRESHOLD {
+            self.cumulative_speech_ms = self.cumulative_speech_ms.saturating_add(dt_ms);
+            self.silence_ms = 0;
+            false
+        } else if self.cumulative_speech_ms >= Self::MIN_CUMULATIVE_SPEECH_MS {
+            self.silence_ms = self.silence_ms.saturating_add(dt_ms);
+            self.silence_ms >= self.silence_ms_threshold
+        } else {
+            self.cumulative_speech_ms = 0;
+            self.silence_ms = 0;
+            false
+        }
+    }
 }
 
 pub fn list_input_devices() -> Vec<String> {
@@ -141,8 +185,18 @@ impl AudioRecorder {
         Self::default()
     }
 
-    pub fn check_microphone_status() -> MicStatus {
+    pub fn check_microphone_status(preferred_device: Option<&str>) -> MicStatus {
         let host = cpal::default_host();
+        if let Some(target) = preferred_device.filter(|s| !s.trim().is_empty()) {
+            if let Ok(mut devs) = host.input_devices() {
+                if let Some(device) = devs.find(|d| d.name().ok().as_deref() == Some(target)) {
+                    return MicStatus {
+                        connected: true,
+                        device_name: device.name().ok(),
+                    };
+                }
+            }
+        }
         match host.default_input_device() {
             Some(device) => MicStatus {
                 connected: true,
@@ -298,20 +352,45 @@ where
             devs.find(|d| d.name().ok().as_deref() == Some(target.as_str()))
         })
     });
-    let device = match selected.or_else(|| host.default_input_device()) {
-        Some(d) => d,
+    let (device, supported) = match selected {
+        Some(sel) => match sel.default_input_config() {
+            Ok(cfg) => (sel, cfg),
+            Err(_) => {
+                let fallback = match host.default_input_device() {
+                    Some(d) => d,
+                    None => {
+                        let _ = ready_tx.send(Err(AudioError::NoInputDevice));
+                        return Err(AudioError::NoInputDevice);
+                    }
+                };
+                let cfg = match fallback.default_input_config() {
+                    Ok(c) => c,
+                    Err(e) => {
+                        let err = AudioError::DeviceConfig(e.to_string());
+                        let _ = ready_tx.send(Err(AudioError::DeviceConfig(e.to_string())));
+                        return Err(err);
+                    }
+                };
+                (fallback, cfg)
+            }
+        },
         None => {
-            let _ = ready_tx.send(Err(AudioError::NoInputDevice));
-            return Err(AudioError::NoInputDevice);
-        }
-    };
-
-    let supported = match device.default_input_config() {
-        Ok(c) => c,
-        Err(e) => {
-            let err = AudioError::DeviceConfig(e.to_string());
-            let _ = ready_tx.send(Err(AudioError::DeviceConfig(e.to_string())));
-            return Err(err);
+            let dev = match host.default_input_device() {
+                Some(d) => d,
+                None => {
+                    let _ = ready_tx.send(Err(AudioError::NoInputDevice));
+                    return Err(AudioError::NoInputDevice);
+                }
+            };
+            let cfg = match dev.default_input_config() {
+                Ok(c) => c,
+                Err(e) => {
+                    let err = AudioError::DeviceConfig(e.to_string());
+                    let _ = ready_tx.send(Err(AudioError::DeviceConfig(e.to_string())));
+                    return Err(err);
+                }
+            };
+            (dev, cfg)
         }
     };
 
@@ -415,14 +494,20 @@ where
     let started = Instant::now();
     let max_dur = Duration::from_secs(max_duration_secs as u64);
     let mut auto_stop_callback = Some(on_auto_stop);
-    let mut speech_detected = false;
-    let mut silence_started_at: Option<Instant> = None;
+    let mut vad_tracker = vad_config
+        .as_ref()
+        .map(|cfg| (VadAutoStopTracker::new(cfg.silence_secs), Arc::clone(&cfg.armed)));
+    let mut last_tick = Instant::now();
 
     while !stop_flag.load(Ordering::SeqCst) {
         thread::sleep(Duration::from_millis(60));
         if stop_flag.load(Ordering::SeqCst) {
             break;
         }
+        let now = Instant::now();
+        let dt_ms = now.duration_since(last_tick).as_millis() as u64;
+        last_tick = now;
+
         let elapsed = started.elapsed();
         let elapsed_secs = elapsed.as_secs_f32();
         let remaining_secs = max_duration_secs.saturating_sub(elapsed.as_secs() as u32);
@@ -435,18 +520,12 @@ where
             countdown_active: remaining_secs <= 10,
         });
 
-        if let Some(vad_cfg) = vad_config {
-            if rms >= 0.015 {
-                speech_detected = true;
-                silence_started_at = None;
-            } else if speech_detected {
-                let sil_start = silence_started_at.get_or_insert_with(Instant::now);
-                if sil_start.elapsed().as_secs_f32() >= vad_cfg.silence_secs {
-                    if let Some(cb) = auto_stop_callback.take() {
-                        cb();
-                    }
-                    break;
+        if let Some((tracker, armed)) = vad_tracker.as_mut() {
+            if tracker.update(rms, dt_ms, armed.load(Ordering::SeqCst)) {
+                if let Some(cb) = auto_stop_callback.take() {
+                    cb();
                 }
+                break;
             }
         }
 
@@ -518,5 +597,38 @@ mod tests {
         assert_eq!(flat[0], data[0]);
         assert_eq!(flat[CHUNK_LEN], data[CHUNK_LEN]);
         assert_eq!(flat.last(), data.last());
+    }
+
+    #[test]
+    fn vad_auto_stop_ignores_single_tick_noise_and_respects_armed_flag() {
+        let mut tracker = VadAutoStopTracker::new(1.0);
+        // Single 60ms loud tick (< 240ms) followed by long silence should NOT trigger
+        assert!(!tracker.update(0.05, 60, true));
+        for _ in 0..30 {
+            assert!(!tracker.update(0.0, 60, true));
+        }
+
+        // Speech >= 240ms while unarmed (e.g. Both-mode PTT) should NOT trigger
+        for _ in 0..5 {
+            assert!(!tracker.update(0.05, 60, false));
+        }
+        for _ in 0..20 {
+            assert!(!tracker.update(0.0, 60, false));
+        }
+    }
+
+    #[test]
+    fn vad_auto_stop_triggers_after_speech_and_silence() {
+        let mut tracker = VadAutoStopTracker::new(1.0);
+        // 240ms speech (4 * 60ms)
+        for _ in 0..4 {
+            assert!(!tracker.update(0.04, 60, true));
+        }
+        // 960ms silence -> not yet
+        for _ in 0..16 {
+            assert!(!tracker.update(0.0, 60, true));
+        }
+        // +60ms silence -> 1020ms >= 1000ms -> triggers!
+        assert!(tracker.update(0.0, 60, true));
     }
 }

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 
@@ -97,9 +97,12 @@ export function App() {
   const [micDevices, setMicDevices] = useState<string[]>([]);
 
   const [apiKeyInput, setApiKeyInput] = useState("");
+  const [budgetDraft, setBudgetDraft] = useState("10");
+  const [warnPercentDraft, setWarnPercentDraft] = useState("80");
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const configQueueRef = useRef<Promise<void>>(Promise.resolve());
 
   const flashNotice = useCallback((msg: string) => {
     setErrorMessage(null);
@@ -119,6 +122,8 @@ export function App() {
         invoke<string[]>("list_mic_devices"),
       ]);
       setSnapshot(snap);
+      setBudgetDraft(String(snap.config.monthlyBudgetUsd));
+      setWarnPercentDraft(String(snap.config.budgetWarnPercent));
       setHistoryItems(hist);
       setDictionaryEntries(dict);
       setSyncStatus(sync);
@@ -199,27 +204,52 @@ export function App() {
     }
   };
 
-  const persistConfig = async (next: AppConfig) => {
-    setErrorMessage(null);
-    try {
-      const res = await invoke<ConfigUpdateResponse>("update_config", {
-        config: next,
-      });
-      const dashboard = await invoke<UsageDashboardStats>("get_usage_dashboard");
-      setSnapshot((prev) =>
-        prev
-          ? {
-              ...prev,
-              config: res.config,
-              hotkeyWarning: res.hotkeyWarning,
-              dashboard,
-            }
-          : prev,
-      );
-      flashNotice("설정이 저장되었습니다.");
-    } catch (err) {
-      setErrorMessage(String(err));
-    }
+  const persistConfig = (next: AppConfig) => {
+    const task = configQueueRef.current.then(async () => {
+      setErrorMessage(null);
+      try {
+        const res = await invoke<ConfigUpdateResponse>("update_config", {
+          config: next,
+        });
+        const dashboard = await invoke<UsageDashboardStats>("get_usage_dashboard");
+        setSnapshot((prev) =>
+          prev
+            ? {
+                ...prev,
+                config: res.config,
+                hotkeyWarning: res.hotkeyWarning,
+                dashboard,
+              }
+            : prev,
+        );
+        setBudgetDraft(String(res.config.monthlyBudgetUsd));
+        setWarnPercentDraft(String(res.config.budgetWarnPercent));
+        flashNotice("설정이 저장되었습니다.");
+      } catch (err) {
+        setErrorMessage(String(err));
+      }
+    });
+    configQueueRef.current = task.catch(() => {});
+    return task;
+  };
+
+  const commitBudgetSettings = () => {
+    if (!snapshot) return;
+    const parsedBudget = Number(budgetDraft);
+    const parsedWarn = Number(warnPercentDraft);
+    const nextBudget = Number.isFinite(parsedBudget)
+      ? Math.min(500, Math.max(1, parsedBudget))
+      : snapshot.config.monthlyBudgetUsd;
+    const nextWarn = Number.isFinite(parsedWarn)
+      ? Math.min(99, Math.max(10, Math.round(parsedWarn)))
+      : snapshot.config.budgetWarnPercent;
+    setBudgetDraft(String(nextBudget));
+    setWarnPercentDraft(String(nextWarn));
+    void persistConfig({
+      ...snapshot.config,
+      monthlyBudgetUsd: nextBudget,
+      budgetWarnPercent: nextWarn,
+    });
   };
 
   const handleRefreshMic = async () => {
@@ -391,7 +421,7 @@ export function App() {
     <main className="app-shell">
       <header className="top-header">
         <div>
-          <h1 className="brand-title">voiscribe</h1>
+          <h1 className="brand-title">Voiscribe</h1>
           <p className="brand-subtitle">
             Windows Gemini 2단계 음성 입력 · 개인 사전 · Tailscale 동기화
           </p>
@@ -748,13 +778,9 @@ export function App() {
                     max={500}
                     step={1}
                     className="text-input"
-                    value={config.monthlyBudgetUsd}
-                    onChange={(e) =>
-                      void persistConfig({
-                        ...config,
-                        monthlyBudgetUsd: Number(e.target.value) || 10,
-                      })
-                    }
+                    value={budgetDraft}
+                    onChange={(e) => setBudgetDraft(e.target.value)}
+                    onBlur={commitBudgetSettings}
                   />
                 </label>
                 <label className="inline-field">
@@ -765,15 +791,18 @@ export function App() {
                     max={99}
                     step={5}
                     className="text-input"
-                    value={config.budgetWarnPercent}
-                    onChange={(e) =>
-                      void persistConfig({
-                        ...config,
-                        budgetWarnPercent: Number(e.target.value) || 80,
-                      })
-                    }
+                    value={warnPercentDraft}
+                    onChange={(e) => setWarnPercentDraft(e.target.value)}
+                    onBlur={commitBudgetSettings}
                   />
                 </label>
+                <button
+                  type="button"
+                  className="btn-ghost btn-sm"
+                  onClick={commitBudgetSettings}
+                >
+                  예산 저장
+                </button>
               </div>
             </div>
 

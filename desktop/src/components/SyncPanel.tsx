@@ -144,7 +144,7 @@ export function SyncPanel({
       <div className="field-group">
         <label className="field-label">양방향 동기화 항목</label>
         <div className="muted-meta">
-          사용량·예상 결제액 (항상 ON) · 개인 사전 (항상 ON) · 입력 기록 ({config.syncHistory ? "ON" : "OFF"})
+          사용량·예상 결제액 (항상 ON) · 개인 사전 (항상 ON) · 입력 기록 (PC 설정: {config.syncHistory ? "ON" : "OFF"})
         </div>
       </div>
 

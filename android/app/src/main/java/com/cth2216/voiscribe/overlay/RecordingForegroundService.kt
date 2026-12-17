@@ -51,6 +51,9 @@ class RecordingForegroundService : Service() {
     }
 
     override fun onDestroy() {
+        if (OverlayCoordinator.phase.value is DictationPhase.Recording) {
+            OverlayCoordinator.cancelActiveRecordingIfRunning()
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
             stopForeground(STOP_FOREGROUND_REMOVE)
         } else {

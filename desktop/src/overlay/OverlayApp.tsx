@@ -40,8 +40,13 @@ export function OverlayApp() {
 
   const levelPct = Math.min(100, Math.max(8, Math.round(state.rms * 280)));
 
+  const isDoneNotice =
+    state.phase === "done" && state.message !== "입력 완료";
+
   return (
-    <div className={`capsule phase-${state.phase}`}>
+    <div
+      className={`capsule phase-${state.phase}${isDoneNotice ? " done-notice" : ""}`}
+    >
       <span className={`status-dot dot-${state.phase}`} />
       <div className="capsule-body">
         <div className="capsule-top">

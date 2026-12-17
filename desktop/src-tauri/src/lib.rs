@@ -104,6 +104,8 @@ pub struct AppState {
     pub sync_server: Arc<SyncServerManager>,
     pub sync_merge_lock: Arc<Mutex<()>>,
     pub last_synced_at: Arc<Mutex<Option<String>>>,
+    pub vad_armed: Arc<AtomicBool>,
+    pub recording_transition_lock: Mutex<()>,
     pub recorder: Arc<AudioRecorder>,
     pub hotkeys: Arc<HotkeyManager>,
     pub overlay: Arc<OverlayController>,
@@ -172,6 +174,8 @@ impl AppState {
             sync_server: Arc::new(SyncServerManager::new()),
             sync_merge_lock: Arc::new(Mutex::new(())),
             last_synced_at: Arc::new(Mutex::new(None)),
+            vad_armed: Arc::new(AtomicBool::new(false)),
+            recording_transition_lock: Mutex::new(()),
             recorder: Arc::new(AudioRecorder::new()),
             hotkeys: Arc::new(HotkeyManager::new()),
             overlay: Arc::new(OverlayController::new()),
@@ -321,6 +325,7 @@ pub fn handle_stop_recording(app: &AppHandle) {
 
 pub fn handle_toggle_recording(app: &AppHandle) {
     let state = app.state::<AppState>();
+    let _transition_guard = state.recording_transition_lock.lock();
 
     if state.shutting_down.load(Ordering::SeqCst) || state.processing.load(Ordering::SeqCst) {
         return;
@@ -395,9 +400,12 @@ fn start_recording(app: &AppHandle) {
     let level_msg_default = base_recording_msg.clone();
 
     let preferred_device = cfg.selected_mic_device.clone();
+    let armed_initial = cfg.trigger_mode == crate::storage::TriggerMode::Toggle;
+    state.vad_armed.store(armed_initial, Ordering::SeqCst);
     let vad_config = if cfg.vad_auto_stop_enabled && cfg.trigger_mode != crate::storage::TriggerMode::PushToTalk {
         Some(crate::audio::VadAutoStopConfig {
             silence_secs: cfg.vad_silence_secs,
+            armed: Arc::clone(&state.vad_armed),
         })
     } else {
         None
@@ -941,7 +949,9 @@ fn get_app_snapshot(state: State<'_, AppState>) -> Result<AppSnapshot, String> {
         dashboard_error,
         api_key_configured,
         api_key_masked,
-        mic_status: AudioRecorder::check_microphone_status(),
+        mic_status: AudioRecorder::check_microphone_status(
+            state.current_config().selected_mic_device.as_deref(),
+        ),
         is_recording: state.recorder.is_recording(),
         hotkey_warning,
         last_result,
@@ -1020,8 +1030,8 @@ async fn update_config(
 }
 
 #[tauri::command]
-fn check_mic_status() -> MicStatus {
-    AudioRecorder::check_microphone_status()
+fn check_mic_status(state: State<'_, AppState>) -> MicStatus {
+    AudioRecorder::check_microphone_status(state.current_config().selected_mic_device.as_deref())
 }
 
 #[tauri::command]
@@ -1269,7 +1279,7 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
 
     let mut builder = TrayIconBuilder::new()
         .menu(&menu)
-        .tooltip("voiscribe — 음성 입력")
+        .tooltip("Voiscribe — 음성 입력")
         .on_menu_event(|app, event| match event.id.as_ref() {
             "open_settings" => {
                 if let Some(win) = app.get_webview_window("main") {
@@ -1425,6 +1435,8 @@ mod tests {
             sync_server: Arc::new(SyncServerManager::new()),
             sync_merge_lock: Arc::new(Mutex::new(())),
             last_synced_at: Arc::new(Mutex::new(None)),
+            vad_armed: Arc::new(AtomicBool::new(false)),
+            recording_transition_lock: Mutex::new(()),
             recorder: Arc::new(AudioRecorder::new()),
             hotkeys: Arc::new(HotkeyManager::new()),
             overlay: Arc::new(OverlayController::new()),

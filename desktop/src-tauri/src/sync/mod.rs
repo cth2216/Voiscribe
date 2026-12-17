@@ -654,10 +654,6 @@ async fn handle_sync(
         )
     };
 
-    if let Some(cb) = &state.on_sync_applied {
-        cb();
-    }
-
     let serialized = match build_bounded_sync_response(
         device_id,
         incoming.since_created_at.as_deref(),
@@ -677,6 +673,18 @@ async fn handle_sync(
             return (status, "Failed to build bounded sync response").into_response();
         }
     };
+
+    let has_more_pages = serialized
+        .windows(b"\"nextUsageCursor\"".len())
+        .any(|w| w == b"\"nextUsageCursor\"")
+        || serialized
+            .windows(b"\"nextHistoryCursor\"".len())
+            .any(|w| w == b"\"nextHistoryCursor\"");
+    if !has_more_pages {
+        if let Some(cb) = &state.on_sync_applied {
+            cb();
+        }
+    }
 
     (
         StatusCode::OK,

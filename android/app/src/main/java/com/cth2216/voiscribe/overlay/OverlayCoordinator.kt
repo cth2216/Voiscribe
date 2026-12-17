@@ -207,6 +207,17 @@ object OverlayCoordinator {
         showTemporaryError(context.applicationContext, message)
     }
 
+    private var activeRecordingSessionId: Long = 0L
+
+    fun cancelActiveRecordingIfRunning() {
+        if (_phase.value is DictationPhase.Recording) {
+            activeRecordingSessionId++
+            recorder?.cancel()
+            recordingStartTarget = null
+            _phase.value = DictationPhase.Idle
+        }
+    }
+
     fun startRecording(context: Context) {
         if (isBusy) return
         val appContext = context.applicationContext
@@ -244,18 +255,28 @@ object OverlayCoordinator {
                 recordingStartTarget = null
                 return@launch
             }
+            val sessionId = ++activeRecordingSessionId
             _phase.value = DictationPhase.Recording(elapsedSec = 0, countdownSec = null)
 
             val started = mgr.start(
                 scope = scope,
+                sessionId = sessionId,
                 maxRecordingSec = settings.maxRecordingSec,
                 vadAutoStopEnabled = settings.vadAutoStopEnabled,
                 vadSilenceSecs = settings.vadSilenceSecs,
                 onTick = { elapsed, countdown ->
-                    _phase.value = DictationPhase.Recording(elapsedSec = elapsed, countdownSec = countdown)
+                    scope.launch(Dispatchers.Main) {
+                        if (sessionId == activeRecordingSessionId && _phase.value is DictationPhase.Recording) {
+                            _phase.value = DictationPhase.Recording(elapsedSec = elapsed, countdownSec = countdown)
+                        }
+                    }
                 },
-                onMaxDurationReached = {
-                    scope.launch { stopAndProcessRecording(appContext) }
+                onMaxDurationReached = { cbSessionId ->
+                    scope.launch(Dispatchers.Main) {
+                        if (cbSessionId == activeRecordingSessionId && _phase.value is DictationPhase.Recording) {
+                            stopAndProcessRecording(appContext)
+                        }
+                    }
                 },
             )
             if (started.isFailure) {
