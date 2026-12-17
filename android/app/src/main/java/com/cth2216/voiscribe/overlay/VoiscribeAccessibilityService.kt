@@ -124,13 +124,16 @@ class VoiscribeAccessibilityService : AccessibilityService() {
             return if (focused.isEditable) focused else null
         }
 
-        fun currentFocusTarget(): FocusTargetSnapshot? {
-            val node = currentEditableNode() ?: return null
-            return FocusTargetSnapshot(
+        fun snapshotOf(node: AccessibilityNodeInfo): FocusTargetSnapshot =
+            FocusTargetSnapshot(
                 packageName = node.packageName?.toString(),
                 windowId = node.windowId,
                 viewIdResourceName = node.viewIdResourceName,
             )
+
+        fun currentFocusTarget(): FocusTargetSnapshot? {
+            val node = currentEditableNode() ?: return null
+            return snapshotOf(node)
         }
     }
 }

@@ -3,48 +3,96 @@ package com.cth2216.voiscribe
 import android.text.InputType
 import com.cth2216.voiscribe.injector.AccessibilityTextInjector
 import com.cth2216.voiscribe.injector.ClipboardAdapter
+import com.cth2216.voiscribe.injector.ClipboardChangeWatchHandle
+import com.cth2216.voiscribe.injector.ClipboardInspection
 import com.cth2216.voiscribe.injector.DelayedTaskScheduler
 import com.cth2216.voiscribe.injector.EditableNodeAdapter
 import com.cth2216.voiscribe.injector.InjectionMethod
+import com.cth2216.voiscribe.injector.resolveVerifiedTargetNode
 import com.cth2216.voiscribe.overlay.FocusTargetMatcher
 import com.cth2216.voiscribe.overlay.FocusTargetSnapshot
 import com.cth2216.voiscribe.security.SensitiveFieldGuard
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class TextInjectorTest {
 
-    private class FakeClipboard : ClipboardAdapter {
+    private class FakeWatchHandle : ClipboardChangeWatchHandle {
+        override var hasExternalChange: Boolean = false
+        var unregistered: Boolean = false
+        override fun unregister() {
+            unregistered = true
+        }
+    }
+
+    private class FakeClipboard(
+        private val copySucceeds: Boolean = true,
+        var simulateAndroid10NullPrimaryClip: Boolean = false,
+        var simulateNullDescription: Boolean = false,
+    ) : ClipboardAdapter {
         var currentClip: String? = null
+        var currentLabel: String? = null
+        var itemCount: Int = 0
         var copyCount = 0
         var sensitiveCopyCount = 0
-        var clearAttemptCount = 0
-        var clearedCount = 0
+        var clearNowCount = 0
+        var lastWatchHandle: FakeWatchHandle? = null
 
         override fun copyText(label: String, text: String): Boolean {
             copyCount++
+            if (!copySucceeds) return false
+            currentLabel = label
             currentClip = text
+            itemCount = 1
             return true
         }
 
         override fun copyTextSensitive(label: String, text: String): Boolean {
             copyCount++
             sensitiveCopyCount++
+            if (!copySucceeds) return false
+            currentLabel = label
             currentClip = text
+            itemCount = 1
             return true
         }
 
-        override fun clearIfMatches(expectedText: String): Boolean {
-            clearAttemptCount++
-            if (currentClip == expectedText) {
-                currentClip = null
-                clearedCount++
-                return true
+        override fun registerChangeWatcher(expectedMarkerLabel: String): ClipboardChangeWatchHandle {
+            return FakeWatchHandle().also { lastWatchHandle = it }
+        }
+
+        fun simulateExternalUserCopy(newText: String, newLabel: String = "user-copy") {
+            currentClip = newText
+            currentLabel = newLabel
+            itemCount = 1
+            lastWatchHandle?.hasExternalChange = true
+        }
+
+        override fun inspectPrimaryClip(): ClipboardInspection {
+            if (simulateAndroid10NullPrimaryClip) {
+                return ClipboardInspection(
+                    primaryClipAvailable = false,
+                    label = if (simulateNullDescription) null else currentLabel,
+                )
             }
-            return false
+            return ClipboardInspection(
+                primaryClipAvailable = currentClip != null,
+                itemCount = itemCount,
+                label = currentLabel,
+                firstItemText = currentClip,
+            )
+        }
+
+        override fun clearPrimaryClipNow(): Boolean {
+            clearNowCount++
+            currentClip = null
+            currentLabel = null
+            itemCount = 0
+            return true
         }
     }
 
@@ -128,7 +176,7 @@ class TextInjectorTest {
     @Test
     fun tier1ActionSetTextIgnoresHintTextAndNormalizesSelectionBounds() {
         val clipboard = FakeClipboard()
-        val injector = AccessibilityTextInjector(clipboard)
+        val injector = AccessibilityTextInjector(clipboard, scheduler = FakeScheduler())
 
         // Hint text must be treated as empty string
         val hintNode = FakeNode(
@@ -168,11 +216,15 @@ class TextInjectorTest {
     }
 
     @Test
-    fun tier2ActionPasteFallbackClearsClipboardAfter300msOnlyWhenUnchanged() {
+    fun tier2ActionPasteFallbackUsesUniqueMarkerAndClearsAfter300msWhenUnchanged() {
         val clipboard = FakeClipboard()
         val scheduler = FakeScheduler()
         val node = FakeNode(setTextResult = false, pasteResult = true)
-        val injector = AccessibilityTextInjector(clipboard, scheduler = scheduler)
+        val injector = AccessibilityTextInjector(
+            clipboard = clipboard,
+            scheduler = scheduler,
+            markerFactory = { "Voiscribe-temp-test-uuid-1" },
+        )
 
         val res = injector.inject("웹뷰 텍스트", node, clipboardOnlyMode = false)
         assertEquals(InjectionMethod.ACTION_PASTE, res.method)
@@ -181,15 +233,59 @@ class TextInjectorTest {
         assertNull(res.userMessage)
         assertTrue(node.pasteCalled)
         assertEquals(1, clipboard.sensitiveCopyCount)
+        assertEquals("Voiscribe-temp-test-uuid-1", clipboard.currentLabel)
         assertEquals("웹뷰 텍스트", clipboard.currentClip)
         assertEquals(300L, scheduler.lastDelayMs)
         assertEquals(1, scheduler.pendingCount)
 
-        // After 300ms with unchanged clipboard, text is cleared
+        // After 300ms with unchanged clipboard, listener is unregistered and clip is cleared
         scheduler.runAll()
-        assertEquals(1, clipboard.clearAttemptCount)
-        assertEquals(1, clipboard.clearedCount)
+        assertTrue(clipboard.lastWatchHandle!!.unregistered)
+        assertEquals(1, clipboard.clearNowCount)
         assertNull(clipboard.currentClip)
+    }
+
+    @Test
+    fun tier2Android10NullPrimaryClipClearsViaMarkerAndListenerAndSkipsOnExternalChange() {
+        // Case A: Android 10+ background getPrimaryClip()==null, description label matches marker, no listener change -> clears
+        val clipA = FakeClipboard(simulateAndroid10NullPrimaryClip = true, simulateNullDescription = false)
+        val schedA = FakeScheduler()
+        val injA = AccessibilityTextInjector(
+            clipboard = clipA,
+            scheduler = schedA,
+            markerFactory = { "Voiscribe-temp-a10-1" },
+        )
+        injA.inject("배경 붙여넣기", FakeNode(setTextResult = false, pasteResult = true), clipboardOnlyMode = false)
+        schedA.runAll()
+        assertEquals(1, clipA.clearNowCount)
+        assertTrue(clipA.lastWatchHandle!!.unregistered)
+
+        // Case B: Android 10+ background getPrimaryClip()==null AND description==null, no listener change -> clears
+        val clipB = FakeClipboard(simulateAndroid10NullPrimaryClip = true, simulateNullDescription = true)
+        val schedB = FakeScheduler()
+        val injB = AccessibilityTextInjector(
+            clipboard = clipB,
+            scheduler = schedB,
+            markerFactory = { "Voiscribe-temp-a10-2" },
+        )
+        injB.inject("배경 붙여넣기2", FakeNode(setTextResult = false, pasteResult = true), clipboardOnlyMode = false)
+        schedB.runAll()
+        assertEquals(1, clipB.clearNowCount)
+
+        // Case C: Android 10+ background getPrimaryClip()==null AND description==null, BUT user copied during 300ms -> MUST NOT clear
+        val clipC = FakeClipboard(simulateAndroid10NullPrimaryClip = true, simulateNullDescription = true)
+        val schedC = FakeScheduler()
+        val injC = AccessibilityTextInjector(
+            clipboard = clipC,
+            scheduler = schedC,
+            markerFactory = { "Voiscribe-temp-a10-3" },
+        )
+        injC.inject("임시 텍스트", FakeNode(setTextResult = false, pasteResult = true), clipboardOnlyMode = false)
+        clipC.simulateExternalUserCopy("사용자 중요 복사")
+        schedC.runAll()
+        assertEquals(0, clipC.clearNowCount)
+        assertEquals("사용자 중요 복사", clipC.currentClip)
+        assertTrue(clipC.lastWatchHandle!!.unregistered)
     }
 
     @Test
@@ -204,11 +300,10 @@ class TextInjectorTest {
         assertEquals("임시 받아쓰기", clipboard.currentClip)
 
         // User copies something else before the 300ms timer fires
-        clipboard.currentClip = "사용자가 직접 복사한 중요한 내용"
+        clipboard.simulateExternalUserCopy("사용자가 직접 복사한 중요한 내용")
         scheduler.runAll()
 
-        assertEquals(1, clipboard.clearAttemptCount)
-        assertEquals(0, clipboard.clearedCount)
+        assertEquals(0, clipboard.clearNowCount)
         assertEquals("사용자가 직접 복사한 중요한 내용", clipboard.currentClip)
     }
 
@@ -226,6 +321,57 @@ class TextInjectorTest {
         assertTrue(res.userMessage!!.contains("클립보드에 복사됨"))
         assertEquals("백업 텍스트", clipboard.currentClip)
         assertEquals(0, scheduler.pendingCount)
+        assertTrue(clipboard.lastWatchHandle!!.unregistered)
+    }
+
+    @Test
+    fun clipboardCopyFailureReturnsHonestErrorInsteadOfCopiedNotice() {
+        val failingClipboard = FakeClipboard(copySucceeds = false)
+        val scheduler = FakeScheduler()
+        val injector = AccessibilityTextInjector(failingClipboard, scheduler = scheduler)
+
+        // 1. clipboardOnlyMode
+        val resOnly = injector.inject("텍스트", FakeNode(), clipboardOnlyMode = true)
+        assertEquals(InjectionMethod.COPY_FAILED, resOnly.method)
+        assertFalse(resOnly.copiedToClipboard)
+        assertEquals("클립보드 복사에 실패했습니다", resOnly.userMessage)
+
+        // 2. Null target node
+        val resNull = injector.inject("텍스트", targetNode = null, clipboardOnlyMode = false)
+        assertEquals(InjectionMethod.COPY_FAILED, resNull.method)
+        assertFalse(resNull.copiedToClipboard)
+        assertEquals("클립보드 복사에 실패했습니다", resNull.userMessage)
+
+        // 3. ACTION_SET_TEXT failed and copyTextSensitive failed
+        val node = FakeNode(setTextResult = false, pasteResult = true)
+        val resFallback = injector.inject("텍스트", node, clipboardOnlyMode = false)
+        assertEquals(InjectionMethod.COPY_FAILED, resFallback.method)
+        assertFalse(resFallback.injectedIntoField)
+        assertFalse(resFallback.copiedToClipboard)
+        assertFalse(node.pasteCalled)
+        assertEquals("클립보드 복사에 실패했습니다", resFallback.userMessage)
+    }
+
+    @Test
+    fun resolveVerifiedTargetNodeReturnsExactSameValidatedNodeWithoutRefetching() {
+        val started = FocusTargetSnapshot("com.kakao.talk", windowId = 42, viewIdResourceName = "chat_input")
+        val node = FakeNode(packageName = "com.kakao.talk")
+
+        val matched = resolveVerifiedTargetNode(
+            capturedTarget = started,
+            currentNode = node,
+            snapshotProvider = { FocusTargetSnapshot(it.packageName, windowId = 42, viewIdResourceName = "chat_input") },
+        )
+        assertTrue(matched.targetStillMatches)
+        assertSame(node, matched.verifiedNode)
+
+        val mismatched = resolveVerifiedTargetNode(
+            capturedTarget = started,
+            currentNode = node,
+            snapshotProvider = { FocusTargetSnapshot("com.android.chrome", windowId = 99, viewIdResourceName = "url") },
+        )
+        assertFalse(mismatched.targetStillMatches)
+        assertNull(mismatched.verifiedNode)
     }
 
     @Test
@@ -247,7 +393,7 @@ class TextInjectorTest {
     @Test
     fun blocksPasswordFieldsAndBankingSecurityAppsCompletely() {
         val clipboard = FakeClipboard()
-        val injector = AccessibilityTextInjector(clipboard)
+        val injector = AccessibilityTextInjector(clipboard, scheduler = FakeScheduler())
 
         // 1. isPassword == true
         val pwNode = FakeNode(isPassword = true)

@@ -17,6 +17,7 @@ import com.cth2216.voiscribe.budget.BudgetExceededException
 import com.cth2216.voiscribe.injector.AccessibilityNodeInfoAdapter
 import com.cth2216.voiscribe.injector.AccessibilityTextInjector
 import com.cth2216.voiscribe.injector.AndroidClipboardAdapter
+import com.cth2216.voiscribe.injector.resolveVerifiedTargetNode
 import com.cth2216.voiscribe.providers.DictationPipeline
 import com.cth2216.voiscribe.providers.GeminiPolisherProvider
 import com.cth2216.voiscribe.providers.GeminiSttProvider
@@ -374,13 +375,15 @@ object OverlayCoordinator {
                         }
                     },
                 )
-                val currentTarget = VoiscribeAccessibilityService.currentFocusTarget()
-                val targetStillMatches = FocusTargetMatcher.isSameTarget(capturedTarget, currentTarget)
-                val targetNode = if (targetStillMatches) {
-                    VoiscribeAccessibilityService.currentEditableNode()
-                } else {
-                    null
-                }
+                // Fetch editable node ONCE and reuse that exact node after FocusTargetMatcher verification (no TOCTOU)
+                val focusedNode = VoiscribeAccessibilityService.currentEditableNode()
+                val resolution = resolveVerifiedTargetNode(
+                    capturedTarget = capturedTarget,
+                    currentNode = focusedNode,
+                    snapshotProvider = { VoiscribeAccessibilityService.snapshotOf(it) },
+                )
+                val targetStillMatches = resolution.targetStillMatches
+                val targetNode = resolution.verifiedNode
 
                 val injectionResult = injector.inject(
                     text = result.finalText,
@@ -389,7 +392,9 @@ object OverlayCoordinator {
                     blockedPackages = settings.blockedPackages,
                 )
 
-                val toastMsg = if (!targetStillMatches && !settings.clipboardOnlyMode) {
+                val toastMsg = if (!injectionResult.injectedIntoField && !injectionResult.copiedToClipboard) {
+                    injectionResult.userMessage ?: AccessibilityTextInjector.MSG_COPY_FAILED
+                } else if (!targetStillMatches && !settings.clipboardOnlyMode) {
                     "입력 대상 창이 변경되어 클립보드에 복사했습니다 — 붙여넣으세요"
                 } else {
                     injectionResult.userMessage ?: result.warningMessage
@@ -402,9 +407,15 @@ object OverlayCoordinator {
                 container.triggerBackgroundSync()
 
                 resetStatusJob?.cancel()
-                _phase.value = DictationPhase.Done(if (injectionResult.injectedIntoField) "입력 완료" else "복사 완료")
+                val nextPhase = when {
+                    injectionResult.injectedIntoField -> DictationPhase.Done("입력 완료")
+                    injectionResult.copiedToClipboard -> DictationPhase.Done("복사 완료")
+                    else -> DictationPhase.Error(toastMsg ?: AccessibilityTextInjector.MSG_COPY_FAILED)
+                }
+                _phase.value = nextPhase
+                val resetDelayMs = if (nextPhase is DictationPhase.Error) 3500L else 900L
                 resetStatusJob = scope.launch {
-                    delay(900L)
+                    delay(resetDelayMs)
                     _phase.value = DictationPhase.Idle
                     recheckSensitiveHideAfterIdle(appContext)
                 }
