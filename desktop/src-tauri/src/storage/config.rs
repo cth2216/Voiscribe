@@ -58,6 +58,14 @@ impl PolishMode {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
+pub enum InputMethod {
+    #[default]
+    DirectTyping,
+    ClipboardPaste,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
 pub enum TerminalPasteMode {
     CtrlV,
     #[default]
@@ -226,6 +234,8 @@ pub struct AppConfig {
     #[serde(default = "default_max_recording_secs")]
     pub max_recording_secs: u32,
     #[serde(default)]
+    pub input_method: InputMethod,
+    #[serde(default)]
     pub terminal_paste_mode: TerminalPasteMode,
     #[serde(default)]
     pub app_rules_enabled: bool,
@@ -301,6 +311,7 @@ impl Default for AppConfig {
             hotkey: default_hotkey(),
             trigger_mode: TriggerMode::default(),
             max_recording_secs: default_max_recording_secs(),
+            input_method: InputMethod::default(),
             terminal_paste_mode: TerminalPasteMode::default(),
             app_rules_enabled: false,
             app_rules: default_app_rules(),
@@ -493,6 +504,7 @@ mod tests {
         assert!(!initial.app_rules_enabled);
         assert!(initial.save_history);
         assert_eq!(initial.trigger_mode, TriggerMode::Toggle);
+        assert_eq!(initial.input_method, InputMethod::DirectTyping);
         assert!((initial.monthly_budget_usd - 10.0).abs() < 1e-9);
         assert_eq!(initial.budget_warn_percent, 80);
         assert_eq!(initial.sync_port, 18420);
@@ -586,5 +598,30 @@ mod tests {
             cfg.resolve_polish_mode(Some("chrome.exe"), Some("YouTube")),
             PolishMode::Light
         );
+    }
+
+    #[test]
+    fn input_method_defaults_to_direct_typing_when_missing_and_roundtrips() {
+        // Legacy config.json without inputMethod field deserializes safely to DirectTyping
+        let legacy_json = r#"{
+            "polisherModel": "gemini-3.8-flash",
+            "polishMode": "light",
+            "hotkey": "Ctrl+Shift+Space"
+        }"#;
+        let parsed: AppConfig = serde_json::from_str(legacy_json).expect("legacy json");
+        assert_eq!(parsed.input_method, InputMethod::DirectTyping);
+
+        // Explicit clipboard_paste roundtrip
+        let mut cfg = AppConfig::default();
+        assert_eq!(cfg.input_method, InputMethod::DirectTyping);
+        cfg.input_method = InputMethod::ClipboardPaste;
+        let json = serde_json::to_string(&cfg).expect("serialize");
+        assert!(json.contains(r#""inputMethod":"clipboard_paste""#));
+        let reloaded: AppConfig = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(reloaded.input_method, InputMethod::ClipboardPaste);
+
+        // Direct typing serialization check
+        let direct_json = serde_json::to_string(&AppConfig::default()).expect("serialize default");
+        assert!(direct_json.contains(r#""inputMethod":"direct_typing""#));
     }
 }

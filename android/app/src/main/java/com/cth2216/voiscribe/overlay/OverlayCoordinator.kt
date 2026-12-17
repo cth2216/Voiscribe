@@ -66,6 +66,7 @@ object OverlayCoordinator {
 
     private var hideDebounceJob: Job? = null
     private var resetStatusJob: Job? = null
+    private var clipboardClearJob: Job? = null
     private var recorder: AudioRecorderManager? = null
 
     @Volatile
@@ -359,7 +360,20 @@ object OverlayCoordinator {
                 // Immediately notify UI (dashboard + history) even when unpaired/offline
                 container.notifyDataChanged()
 
-                val injector = AccessibilityTextInjector(AndroidClipboardAdapter(appContext))
+                val injector = AccessibilityTextInjector(
+                    clipboard = AndroidClipboardAdapter(appContext),
+                    scheduler = { delayMs, task ->
+                        clipboardClearJob?.cancel()
+                        clipboardClearJob = scope.launch(Dispatchers.Main.immediate) {
+                            delay(delayMs)
+                            try {
+                                task()
+                            } catch (_: Exception) {
+                                // Ignore background clipboard access errors on cleanup
+                            }
+                        }
+                    },
+                )
                 val currentTarget = VoiscribeAccessibilityService.currentFocusTarget()
                 val targetStillMatches = FocusTargetMatcher.isSameTarget(capturedTarget, currentTarget)
                 val targetNode = if (targetStillMatches) {

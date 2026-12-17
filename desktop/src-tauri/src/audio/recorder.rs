@@ -3,8 +3,7 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use cpal::SampleFormat;
+use cpal::traits::{DeviceTrait, HostTrait};
 use serde::Serialize;
 use zeroize::{Zeroize, Zeroizing};
 
@@ -429,6 +428,7 @@ fn open_device_stream(
     Ok((stream, sample_rate, channels))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn capture_thread_main<FLevel, FAutoStop>(
     max_duration_secs: u32,
     preferred_device: Option<String>,

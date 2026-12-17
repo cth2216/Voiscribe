@@ -1,5 +1,6 @@
 export type PolisherModel = "gemini-3.8-flash" | "gemini-3.5-flash-lite";
 export type PolishMode = "raw" | "light" | "coding" | "formal";
+export type InputMethod = "direct_typing" | "clipboard_paste";
 export type TerminalPasteMode = "ctrl_v" | "ctrl_shift_v" | "shift_insert";
 export type TriggerMode = "toggle" | "push_to_talk" | "both";
 export type DictionaryImportMode = "merge" | "overwrite";
@@ -19,6 +20,7 @@ export interface AppConfig {
   hotkey: string;
   triggerMode: TriggerMode;
   maxRecordingSecs: number;
+  inputMethod: InputMethod;
   terminalPasteMode: TerminalPasteMode;
   appRulesEnabled: boolean;
   appRules: AppRule[];

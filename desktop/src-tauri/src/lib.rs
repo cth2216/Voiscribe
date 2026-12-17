@@ -784,13 +784,20 @@ fn finish_recording_for_session(app: &AppHandle, expected_session_id: u64) {
 
         let text_to_inject = output.final_text.clone();
         let target_clone = target.clone();
+        let input_method = cfg.input_method;
         let term_mode = cfg.terminal_paste_mode;
         let paste_override = cfg.resolve_paste_mode_override(
             target.process_name.as_deref(),
             target.window_title.as_deref(),
         );
         let injection = tokio::task::spawn_blocking(move || {
-            inject_text_with_override(&text_to_inject, &target_clone, term_mode, paste_override)
+            inject_text_with_override(
+                &text_to_inject,
+                &target_clone,
+                input_method,
+                term_mode,
+                paste_override,
+            )
         })
         .await
         .unwrap_or(InjectionOutcome {

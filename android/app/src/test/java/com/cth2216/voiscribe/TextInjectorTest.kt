@@ -3,6 +3,7 @@ package com.cth2216.voiscribe
 import android.text.InputType
 import com.cth2216.voiscribe.injector.AccessibilityTextInjector
 import com.cth2216.voiscribe.injector.ClipboardAdapter
+import com.cth2216.voiscribe.injector.DelayedTaskScheduler
 import com.cth2216.voiscribe.injector.EditableNodeAdapter
 import com.cth2216.voiscribe.injector.InjectionMethod
 import com.cth2216.voiscribe.overlay.FocusTargetMatcher
@@ -17,13 +18,53 @@ import org.junit.Test
 class TextInjectorTest {
 
     private class FakeClipboard : ClipboardAdapter {
-        var lastText: String? = null
+        var currentClip: String? = null
         var copyCount = 0
+        var sensitiveCopyCount = 0
+        var clearAttemptCount = 0
+        var clearedCount = 0
+
         override fun copyText(label: String, text: String): Boolean {
             copyCount++
-            lastText = text
+            currentClip = text
             return true
         }
+
+        override fun copyTextSensitive(label: String, text: String): Boolean {
+            copyCount++
+            sensitiveCopyCount++
+            currentClip = text
+            return true
+        }
+
+        override fun clearIfMatches(expectedText: String): Boolean {
+            clearAttemptCount++
+            if (currentClip == expectedText) {
+                currentClip = null
+                clearedCount++
+                return true
+            }
+            return false
+        }
+    }
+
+    private class FakeScheduler : DelayedTaskScheduler {
+        var lastDelayMs: Long? = null
+        private val pending = mutableListOf<() -> Unit>()
+
+        override fun schedule(delayMs: Long, task: () -> Unit) {
+            lastDelayMs = delayMs
+            pending.add(task)
+        }
+
+        fun runAll() {
+            val copy = pending.toList()
+            pending.clear()
+            copy.forEach { it() }
+        }
+
+        val pendingCount: Int
+            get() = pending.size
     }
 
     private class FakeNode(
@@ -32,6 +73,7 @@ class TextInjectorTest {
         override val isPassword: Boolean = false,
         override val inputType: Int = InputType.TYPE_CLASS_TEXT,
         override val currentText: String = "",
+        override val isShowingHintText: Boolean = false,
         override val selectionStart: Int = 0,
         override val selectionEnd: Int = 0,
         private val pasteResult: Boolean = true,
@@ -39,6 +81,7 @@ class TextInjectorTest {
     ) : EditableNodeAdapter {
         var pasteCalled = false
         var setTextArg: String? = null
+        var setSelectionPos: Int? = null
 
         override fun performPaste(): Boolean {
             pasteCalled = true
@@ -49,66 +92,156 @@ class TextInjectorTest {
             setTextArg = newText
             return setTextResult
         }
+
+        override fun performSetSelection(position: Int): Boolean {
+            setSelectionPos = position
+            return true
+        }
     }
 
     @Test
-    fun tier1ActionPasteSucceedsWithoutCallingSetText() {
+    fun tier1ActionSetTextInsertsAtCursorMovesSelectionAndNeverTouchesClipboard() {
         val clipboard = FakeClipboard()
-        val node = FakeNode(pasteResult = true)
-        val injector = AccessibilityTextInjector(clipboard)
-
-        val res = injector.inject("안녕하세요", node, clipboardOnlyMode = false)
-        assertEquals(InjectionMethod.ACTION_PASTE, res.method)
-        assertTrue(res.injectedIntoField)
-        assertTrue(node.pasteCalled)
-        assertNull(node.setTextArg)
-        assertEquals("안녕하세요", clipboard.lastText)
-    }
-
-    @Test
-    fun tier2ActionSetTextMergesSelectionWhenPasteFails() {
-        val clipboard = FakeClipboard()
+        val scheduler = FakeScheduler()
         val node = FakeNode(
             currentText = "Hello world!",
             selectionStart = 6,
             selectionEnd = 11,
-            pasteResult = false,
+            pasteResult = true,
             setTextResult = true,
         )
-        val injector = AccessibilityTextInjector(clipboard)
+        val injector = AccessibilityTextInjector(clipboard, scheduler = scheduler)
 
         val res = injector.inject("voiscribe", node, clipboardOnlyMode = false)
         assertEquals(InjectionMethod.ACTION_SET_TEXT, res.method)
         assertTrue(res.injectedIntoField)
+        assertFalse(res.copiedToClipboard)
+        assertNull(res.userMessage)
         assertEquals("Hello voiscribe!", node.setTextArg)
+        assertEquals(15, node.setSelectionPos)
+        assertFalse(node.pasteCalled)
+        assertEquals(0, clipboard.copyCount)
+        assertNull(clipboard.currentClip)
+        assertEquals(0, scheduler.pendingCount)
     }
 
     @Test
-    fun tier3FallsBackToClipboardWhenBothPasteAndSetTextFail() {
+    fun tier1ActionSetTextIgnoresHintTextAndNormalizesSelectionBounds() {
         val clipboard = FakeClipboard()
-        val node = FakeNode(pasteResult = false, setTextResult = false)
         val injector = AccessibilityTextInjector(clipboard)
+
+        // Hint text must be treated as empty string
+        val hintNode = FakeNode(
+            currentText = "메시지를 입력하세요",
+            isShowingHintText = true,
+            selectionStart = 0,
+            selectionEnd = 0,
+            setTextResult = true,
+        )
+        val hintRes = injector.inject("안녕하세요", hintNode, clipboardOnlyMode = false)
+        assertEquals(InjectionMethod.ACTION_SET_TEXT, hintRes.method)
+        assertEquals("안녕하세요", hintNode.setTextArg)
+        assertEquals(5, hintNode.setSelectionPos)
+        assertEquals(0, clipboard.copyCount)
+
+        // Both -1 -> append at end
+        val endNode = FakeNode(
+            currentText = "Hello",
+            selectionStart = -1,
+            selectionEnd = -1,
+            setTextResult = true,
+        )
+        injector.inject(" world", endNode, clipboardOnlyMode = false)
+        assertEquals("Hello world", endNode.setTextArg)
+        assertEquals(11, endNode.setSelectionPos)
+
+        // Reversed start > end -> normalized
+        val reversedNode = FakeNode(
+            currentText = "abcdef",
+            selectionStart = 4,
+            selectionEnd = 2,
+            setTextResult = true,
+        )
+        injector.inject("XY", reversedNode, clipboardOnlyMode = false)
+        assertEquals("abXYef", reversedNode.setTextArg)
+        assertEquals(4, reversedNode.setSelectionPos)
+    }
+
+    @Test
+    fun tier2ActionPasteFallbackClearsClipboardAfter300msOnlyWhenUnchanged() {
+        val clipboard = FakeClipboard()
+        val scheduler = FakeScheduler()
+        val node = FakeNode(setTextResult = false, pasteResult = true)
+        val injector = AccessibilityTextInjector(clipboard, scheduler = scheduler)
+
+        val res = injector.inject("웹뷰 텍스트", node, clipboardOnlyMode = false)
+        assertEquals(InjectionMethod.ACTION_PASTE, res.method)
+        assertTrue(res.injectedIntoField)
+        assertTrue(res.copiedToClipboard)
+        assertNull(res.userMessage)
+        assertTrue(node.pasteCalled)
+        assertEquals(1, clipboard.sensitiveCopyCount)
+        assertEquals("웹뷰 텍스트", clipboard.currentClip)
+        assertEquals(300L, scheduler.lastDelayMs)
+        assertEquals(1, scheduler.pendingCount)
+
+        // After 300ms with unchanged clipboard, text is cleared
+        scheduler.runAll()
+        assertEquals(1, clipboard.clearAttemptCount)
+        assertEquals(1, clipboard.clearedCount)
+        assertNull(clipboard.currentClip)
+    }
+
+    @Test
+    fun tier2ActionPasteFallbackDoesNotClearIfUserCopiedSomethingElseDuring300ms() {
+        val clipboard = FakeClipboard()
+        val scheduler = FakeScheduler()
+        val node = FakeNode(setTextResult = false, pasteResult = true)
+        val injector = AccessibilityTextInjector(clipboard, scheduler = scheduler)
+
+        val res = injector.inject("임시 받아쓰기", node, clipboardOnlyMode = false)
+        assertEquals(InjectionMethod.ACTION_PASTE, res.method)
+        assertEquals("임시 받아쓰기", clipboard.currentClip)
+
+        // User copies something else before the 300ms timer fires
+        clipboard.currentClip = "사용자가 직접 복사한 중요한 내용"
+        scheduler.runAll()
+
+        assertEquals(1, clipboard.clearAttemptCount)
+        assertEquals(0, clipboard.clearedCount)
+        assertEquals("사용자가 직접 복사한 중요한 내용", clipboard.currentClip)
+    }
+
+    @Test
+    fun tier3FallsBackToClipboardAndRetainsTextWhenBothSetTextAndPasteFail() {
+        val clipboard = FakeClipboard()
+        val scheduler = FakeScheduler()
+        val node = FakeNode(setTextResult = false, pasteResult = false)
+        val injector = AccessibilityTextInjector(clipboard, scheduler = scheduler)
 
         val res = injector.inject("백업 텍스트", node, clipboardOnlyMode = false)
         assertEquals(InjectionMethod.FALLBACK_CLIPBOARD, res.method)
         assertFalse(res.injectedIntoField)
         assertTrue(res.copiedToClipboard)
         assertTrue(res.userMessage!!.contains("클립보드에 복사됨"))
-        assertEquals("백업 텍스트", clipboard.lastText)
+        assertEquals("백업 텍스트", clipboard.currentClip)
+        assertEquals(0, scheduler.pendingCount)
     }
 
     @Test
-    fun clipboardOnlyModeSkipsAllAccessibilityActions() {
+    fun clipboardOnlyModeSkipsAllAccessibilityActionsAndNeverClearsClipboard() {
         val clipboard = FakeClipboard()
+        val scheduler = FakeScheduler()
         val node = FakeNode(pasteResult = true, setTextResult = true)
-        val injector = AccessibilityTextInjector(clipboard)
+        val injector = AccessibilityTextInjector(clipboard, scheduler = scheduler)
 
         val res = injector.inject("복사 전용", node, clipboardOnlyMode = true)
         assertEquals(InjectionMethod.CLIPBOARD_ONLY_MODE, res.method)
         assertFalse(res.injectedIntoField)
         assertFalse(node.pasteCalled)
         assertNull(node.setTextArg)
-        assertEquals("복사 전용", clipboard.lastText)
+        assertEquals("복사 전용", clipboard.currentClip)
+        assertEquals(0, scheduler.pendingCount)
     }
 
     @Test
@@ -121,6 +254,7 @@ class TextInjectorTest {
         val resPw = injector.inject("secret", pwNode, clipboardOnlyMode = false)
         assertEquals(InjectionMethod.BLOCKED_SENSITIVE, resPw.method)
         assertFalse(pwNode.pasteCalled)
+        assertNull(pwNode.setTextArg)
         assertEquals(0, clipboard.copyCount)
 
         // 2. Password inputType
@@ -136,6 +270,7 @@ class TextInjectorTest {
             val resBank = injector.inject("secret", bankNode, clipboardOnlyMode = false)
             assertEquals("Package $pkg must be blocked", InjectionMethod.BLOCKED_SENSITIVE, resBank.method)
             assertFalse(bankNode.pasteCalled)
+            assertNull(bankNode.setTextArg)
         }
 
         // 4. Custom user-added package in blacklist

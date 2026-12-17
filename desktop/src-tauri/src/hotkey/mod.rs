@@ -698,6 +698,7 @@ impl HotkeyManager {
     /// Registers the active hotkey according to `trigger_mode`:
     /// - `Toggle` (without standalone RightAlt): uses `tauri-plugin-global-shortcut` and stops any LL hook.
     /// - `PushToTalk` / `Both` / standalone `RightAlt`: uses dedicated `WH_KEYBOARD_LL` hook thread and unregisters Tauri shortcut.
+    #[allow(clippy::too_many_arguments)]
     pub fn register_hotkey<R: Runtime, FStart, FStop, FToggle, FArmVad>(
         &self,
         app: &AppHandle<R>,

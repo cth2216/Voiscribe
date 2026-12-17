@@ -3,6 +3,9 @@ use serde::Serialize;
 use crate::storage::TerminalPasteMode;
 
 pub const CLIPBOARD_RESTORE_DELAY_MS: u64 = 200;
+pub const DIRECT_TYPING_BATCH_UNITS: usize = 128;
+pub const DIRECT_TYPING_FALLBACK_NOTICE: &str =
+    "직접 입력이 차단된 창입니다. 클립보드에 복사됨 (Ctrl+V로 붙여넣으세요)";
 pub const MAX_CLIPBOARD_SNAPSHOT_BYTES: usize = 10 * 1024 * 1024; // 10 MiB
 pub const CLIPBOARD_HISTORY_FORMAT_NAME: &str = "CanIncludeInClipboardHistory";
 pub const CLIPBOARD_CLOUD_EXCLUDE_FORMAT_NAME: &str =
@@ -208,6 +211,110 @@ pub fn should_skip_auto_paste(target: &ForegroundTarget, current_foreground_hwnd
     target.hwnd == 0 || target.is_elevated || current_foreground_hwnd != target.hwnd
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DirectTypingUnit {
+    Return,
+    Unicode(u16),
+}
+
+/// Converts text into ordered `DirectTypingUnit` batches for `SendInput`.
+/// - `\r\n`, `\n`, and standalone `\r` are emitted as a single `DirectTypingUnit::Return` (`VK_RETURN`).
+/// - Non-BMP characters (e.g. emoji) are encoded as UTF-16 surrogate pairs in high-then-low order
+///   and are NEVER split across batch boundaries.
+pub fn build_direct_typing_batches(
+    text: &str,
+    max_units_per_batch: usize,
+) -> Vec<Vec<DirectTypingUnit>> {
+    let batch_cap = max_units_per_batch.max(2);
+    let mut batches: Vec<Vec<DirectTypingUnit>> = Vec::new();
+    let mut current: Vec<DirectTypingUnit> = Vec::new();
+    let mut chars = text.chars().peekable();
+    let mut utf16_buf = [0u16; 2];
+
+    while let Some(ch) = chars.next() {
+        if ch == '\r' {
+            if chars.peek() == Some(&'\n') {
+                chars.next();
+            }
+            if current.len() + 1 > batch_cap && !current.is_empty() {
+                batches.push(std::mem::take(&mut current));
+            }
+            current.push(DirectTypingUnit::Return);
+            continue;
+        }
+        if ch == '\n' {
+            if current.len() + 1 > batch_cap && !current.is_empty() {
+                batches.push(std::mem::take(&mut current));
+            }
+            current.push(DirectTypingUnit::Return);
+            continue;
+        }
+
+        let encoded = ch.encode_utf16(&mut utf16_buf);
+        if current.len() + encoded.len() > batch_cap && !current.is_empty() {
+            batches.push(std::mem::take(&mut current));
+        }
+        for &unit in encoded.iter() {
+            current.push(DirectTypingUnit::Unicode(unit));
+        }
+    }
+
+    if !current.is_empty() {
+        batches.push(current);
+    }
+    batches
+}
+
+/// Sends direct-typing batches sequentially, stopping immediately if any batch fails.
+pub fn send_direct_typing_batches<F>(
+    text: &str,
+    max_units_per_batch: usize,
+    mut send_batch: F,
+) -> bool
+where
+    F: FnMut(&[DirectTypingUnit]) -> bool,
+{
+    if text.is_empty() {
+        return true;
+    }
+    for batch in build_direct_typing_batches(text, max_units_per_batch) {
+        if !send_batch(&batch) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Executes direct-typing flow without touching the clipboard on the happy path.
+/// Falls back to `copy_fallback` when the target window is missing, UAC-elevated, unfocused,
+/// or `send_direct` reports failure.
+pub fn execute_direct_typing_flow<FSend, FFallback>(
+    text: &str,
+    target: &ForegroundTarget,
+    current_foreground_hwnd: isize,
+    send_direct: FSend,
+    copy_fallback: FFallback,
+) -> InjectionOutcome
+where
+    FSend: FnOnce(&str) -> bool,
+    FFallback: FnOnce(&str) -> InjectionOutcome,
+{
+    if should_skip_auto_paste(target, current_foreground_hwnd) {
+        return copy_fallback(text);
+    }
+    if send_direct(text) {
+        InjectionOutcome {
+            method: "direct_typing".to_string(),
+            clipboard_only: false,
+            failed: false,
+            notice: None,
+            clipboard_restored: false,
+        }
+    } else {
+        copy_fallback(text)
+    }
+}
+
 #[cfg(windows)]
 mod win_impl {
     use std::ffi::OsStr;
@@ -238,7 +345,7 @@ mod win_impl {
     };
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
         SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE,
-        VK_CONTROL, VK_INSERT, VK_SHIFT, VK_V,
+        VK_CONTROL, VK_INSERT, VK_RETURN, VK_SHIFT, VK_V,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, GetForegroundWindow, GetWindowTextLengthW,
@@ -246,13 +353,14 @@ mod win_impl {
     };
 
     use super::{
-        has_unsupported_clipboard_format, is_terminal_process, resolve_paste_shortcut_with_override,
-        should_restore_clipboard, should_skip_auto_paste, BoundedReadResult, ClipboardGuardFlags,
-        ClipboardSnapshot, ForegroundTarget, InjectionOutcome, PairingClipboardToken,
-        PasteShortcut, CLIPBOARD_HTML_FORMAT_NAME, CLIPBOARD_RESTORE_DELAY_MS,
-        MAX_CLIPBOARD_SNAPSHOT_BYTES, PAIRING_MARKER_FORMAT_NAME,
+        execute_direct_typing_flow, has_unsupported_clipboard_format, is_terminal_process,
+        resolve_paste_shortcut_with_override, send_direct_typing_batches, should_restore_clipboard,
+        should_skip_auto_paste, BoundedReadResult, ClipboardGuardFlags, ClipboardSnapshot,
+        DirectTypingUnit, ForegroundTarget, InjectionOutcome, PairingClipboardToken, PasteShortcut,
+        CLIPBOARD_HTML_FORMAT_NAME, CLIPBOARD_RESTORE_DELAY_MS, DIRECT_TYPING_BATCH_UNITS,
+        DIRECT_TYPING_FALLBACK_NOTICE, MAX_CLIPBOARD_SNAPSHOT_BYTES, PAIRING_MARKER_FORMAT_NAME,
     };
-    use crate::storage::TerminalPasteMode;
+    use crate::storage::{InputMethod, TerminalPasteMode};
 
     const CF_DIB: u32 = 8;
     const CF_UNICODETEXT: u32 = 13;
@@ -723,45 +831,86 @@ mod win_impl {
         sent as usize == inputs.len()
     }
 
-    fn send_unicode_fallback(text: &str) -> bool {
-        let mut inputs = Vec::new();
-        for unit in text.encode_utf16() {
-            inputs.push(INPUT {
-                r#type: INPUT_KEYBOARD,
-                Anonymous: INPUT_0 {
-                    ki: KEYBDINPUT {
-                        wVk: 0,
-                        wScan: unit,
-                        dwFlags: KEYEVENTF_UNICODE,
-                        time: 0,
-                        dwExtraInfo: 0,
-                    },
+    fn unicode_key_input(scan: u16, flags: u32) -> INPUT {
+        INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: 0,
+                    wScan: scan,
+                    dwFlags: flags,
+                    time: 0,
+                    dwExtraInfo: 0,
                 },
-            });
-            inputs.push(INPUT {
-                r#type: INPUT_KEYBOARD,
-                Anonymous: INPUT_0 {
-                    ki: KEYBDINPUT {
-                        wVk: 0,
-                        wScan: unit,
-                        dwFlags: KEYEVENTF_UNICODE | KEYEVENTF_KEYUP,
-                        time: 0,
-                        dwExtraInfo: 0,
-                    },
-                },
-            });
+            },
         }
-        if inputs.is_empty() {
-            return true;
+    }
+
+    fn send_unicode_direct(text: &str) -> bool {
+        send_direct_typing_batches(text, DIRECT_TYPING_BATCH_UNITS, |batch| {
+            let mut inputs = Vec::with_capacity(batch.len() * 2);
+            for unit in batch {
+                match *unit {
+                    DirectTypingUnit::Return => {
+                        inputs.push(key_input(VK_RETURN, 0));
+                        inputs.push(key_input(VK_RETURN, KEYEVENTF_KEYUP));
+                    }
+                    DirectTypingUnit::Unicode(code_unit) => {
+                        inputs.push(unicode_key_input(code_unit, KEYEVENTF_UNICODE));
+                        inputs.push(unicode_key_input(
+                            code_unit,
+                            KEYEVENTF_UNICODE | KEYEVENTF_KEYUP,
+                        ));
+                    }
+                }
+            }
+            if inputs.is_empty() {
+                return true;
+            }
+            let sent = unsafe {
+                SendInput(
+                    inputs.len() as u32,
+                    inputs.as_ptr(),
+                    size_of::<INPUT>() as i32,
+                )
+            };
+            sent as usize == inputs.len()
+        })
+    }
+
+    fn copy_to_clipboard_fallback(text: &str, notice_msg: &str) -> InjectionOutcome {
+        let owner_window = MessageOwnerWindow::create();
+        let owner_hwnd = owner_window
+            .as_ref()
+            .map(|w| w.hwnd)
+            .unwrap_or(ptr::null_mut());
+
+        match atomic_snapshot_and_write(owner_hwnd, text) {
+            Ok(AtomicWriteStatus::Written { .. }) => InjectionOutcome {
+                method: "clipboard_only".to_string(),
+                clipboard_only: true,
+                failed: false,
+                notice: Some(notice_msg.to_string()),
+                clipboard_restored: false,
+            },
+            Ok(AtomicWriteStatus::SkippedOversizedOriginal) => InjectionOutcome {
+                method: "clipboard_preserved_oversized".to_string(),
+                clipboard_only: false,
+                failed: true,
+                notice: Some(
+                    "기존 클립보드(10MB 초과/특수 포맷) 보호를 위해 덮어쓰기를 생략했습니다. 일반 입력창에서 다시 시도해 주세요."
+                        .to_string(),
+                ),
+                clipboard_restored: true,
+            },
+            Err(err) => InjectionOutcome {
+                method: "clipboard_failed".to_string(),
+                clipboard_only: true,
+                failed: true,
+                notice: Some(format!("자동 입력 및 클립보드 복사 실패: {err}")),
+                clipboard_restored: false,
+            },
         }
-        let sent = unsafe {
-            SendInput(
-                inputs.len() as u32,
-                inputs.as_ptr(),
-                size_of::<INPUT>() as i32,
-            )
-        };
-        sent as usize == inputs.len()
     }
 
     pub fn inject_text(
@@ -769,15 +918,33 @@ mod win_impl {
         target: &ForegroundTarget,
         terminal_mode: TerminalPasteMode,
     ) -> InjectionOutcome {
-        inject_text_with_override(text, target, terminal_mode, None)
+        inject_text_with_override(
+            text,
+            target,
+            InputMethod::default(),
+            terminal_mode,
+            None,
+        )
     }
 
     pub fn inject_text_with_override(
         text: &str,
         target: &ForegroundTarget,
+        input_method: InputMethod,
         terminal_mode: TerminalPasteMode,
         app_paste_override: Option<TerminalPasteMode>,
     ) -> InjectionOutcome {
+        if input_method == InputMethod::DirectTyping {
+            let current_fg = unsafe { GetForegroundWindow() as isize };
+            return execute_direct_typing_flow(
+                text,
+                target,
+                current_fg,
+                send_unicode_direct,
+                |t| copy_to_clipboard_fallback(t, DIRECT_TYPING_FALLBACK_NOTICE),
+            );
+        }
+
         let owner_window = MessageOwnerWindow::create();
         let owner_hwnd = owner_window
             .as_ref()
@@ -840,7 +1007,7 @@ mod win_impl {
                     };
                 }
 
-                if send_unicode_fallback(text) {
+                if send_unicode_direct(text) {
                     let restored = atomic_verify_and_restore(owner_hwnd, expected_seq, &snapshot);
                     return InjectionOutcome {
                         method: "send_input_unicode".to_string(),
@@ -861,7 +1028,7 @@ mod win_impl {
             }
             Ok(AtomicWriteStatus::SkippedOversizedOriginal) => {
                 // Preserve oversized/uncapturable original clipboard and type via KEYEVENTF_UNICODE
-                if send_unicode_fallback(text) {
+                if send_unicode_direct(text) {
                     InjectionOutcome {
                         method: "send_input_unicode_preserve_clipboard".to_string(),
                         clipboard_only: false,
@@ -882,7 +1049,7 @@ mod win_impl {
                 }
             }
             Err(_) => {
-                if send_unicode_fallback(text) {
+                if send_unicode_direct(text) {
                     InjectionOutcome {
                         method: "send_input_unicode".to_string(),
                         clipboard_only: false,
@@ -992,7 +1159,7 @@ mod win_impl {
 #[cfg(not(windows))]
 mod win_impl {
     use super::{ForegroundTarget, InjectionOutcome, PairingClipboardToken};
-    use crate::storage::TerminalPasteMode;
+    use crate::storage::{InputMethod, TerminalPasteMode};
 
     pub fn capture_foreground_target() -> ForegroundTarget {
         ForegroundTarget::default()
@@ -1015,6 +1182,7 @@ mod win_impl {
     pub fn inject_text_with_override(
         text: &str,
         target: &ForegroundTarget,
+        _input_method: InputMethod,
         terminal_mode: TerminalPasteMode,
         _app_paste_override: Option<TerminalPasteMode>,
     ) -> InjectionOutcome {
@@ -1156,6 +1324,146 @@ mod tests {
                 Some(TerminalPasteMode::ShiftInsert)
             ),
             PasteShortcut::ShiftInsert
+        );
+    }
+
+    #[test]
+    fn direct_typing_batches_handle_newlines_korean_and_surrogate_pairs_without_splitting() {
+        // \r\n -> single Return, \n -> single Return, emoji 😀 -> [0xD83D, 0xDE00] kept intact
+        let text = "안녕\r\nA😀B\n끝";
+        let batches = build_direct_typing_batches(text, 4);
+
+        // Verify no batch exceeds capacity and no surrogate pair is split across batch boundaries
+        let mut flat = Vec::new();
+        for batch in &batches {
+            assert!(batch.len() <= 4);
+            let mut i = 0;
+            while i < batch.len() {
+                if let DirectTypingUnit::Unicode(u) = batch[i] {
+                    if (0xD800..=0xDBFF).contains(&u) {
+                        assert!(
+                            i + 1 < batch.len(),
+                            "high surrogate must never be split at batch boundary"
+                        );
+                        match batch[i + 1] {
+                            DirectTypingUnit::Unicode(low) => {
+                                assert!((0xDC00..=0xDFFF).contains(&low));
+                            }
+                            _ => panic!("expected low surrogate after high surrogate"),
+                        }
+                        i += 2;
+                        continue;
+                    }
+                }
+                i += 1;
+            }
+            flat.extend_from_slice(batch);
+        }
+
+        // Reconstruct string from flat units to verify exact order & newline normalization
+        let mut utf16 = Vec::new();
+        for unit in flat {
+            match unit {
+                DirectTypingUnit::Return => utf16.push(b'\n' as u16),
+                DirectTypingUnit::Unicode(u) => utf16.push(u),
+            }
+        }
+        assert_eq!(String::from_utf16(&utf16).expect("valid utf16"), "안녕\nA😀B\n끝");
+    }
+
+    #[test]
+    fn direct_typing_batches_split_long_text_and_abort_on_send_failure() {
+        let long_text = "가".repeat(300);
+        let mut sent_batches = Vec::new();
+        let ok = send_direct_typing_batches(&long_text, DIRECT_TYPING_BATCH_UNITS, |batch| {
+            sent_batches.push(batch.len());
+            true
+        });
+        assert!(ok);
+        assert_eq!(sent_batches, vec![128, 128, 44]);
+
+        // Abort on second batch failure
+        let mut attempts = 0usize;
+        let failed = send_direct_typing_batches(&long_text, DIRECT_TYPING_BATCH_UNITS, |_| {
+            attempts += 1;
+            attempts < 2
+        });
+        assert!(!failed);
+        assert_eq!(attempts, 2);
+    }
+
+    #[test]
+    fn direct_typing_flow_skips_clipboard_on_success_and_falls_back_on_uac_or_send_error() {
+        let normal = ForegroundTarget {
+            hwnd: 1234,
+            is_elevated: false,
+            ..Default::default()
+        };
+        let mut fallback_called = false;
+        let outcome = execute_direct_typing_flow(
+            "테스트",
+            &normal,
+            1234,
+            |_| true,
+            |_| {
+                fallback_called = true;
+                unreachable!("clipboard fallback must not run when direct typing succeeds");
+            },
+        );
+        assert_eq!(outcome.method, "direct_typing");
+        assert!(!outcome.clipboard_only);
+        assert!(!outcome.failed);
+        assert!(!fallback_called);
+
+        // UAC elevated window: SendInput must NEVER be called; clipboard fallback runs instead
+        let elevated = ForegroundTarget {
+            hwnd: 5678,
+            is_elevated: true,
+            ..Default::default()
+        };
+        let mut send_called = false;
+        let uac_outcome = execute_direct_typing_flow(
+            "관리자창",
+            &elevated,
+            5678,
+            |_| {
+                send_called = true;
+                true
+            },
+            |_| InjectionOutcome {
+                method: "clipboard_only".to_string(),
+                clipboard_only: true,
+                failed: false,
+                notice: Some(DIRECT_TYPING_FALLBACK_NOTICE.to_string()),
+                clipboard_restored: false,
+            },
+        );
+        assert!(!send_called);
+        assert!(uac_outcome.clipboard_only);
+        assert_eq!(
+            uac_outcome.notice.as_deref(),
+            Some(DIRECT_TYPING_FALLBACK_NOTICE)
+        );
+
+        // SendInput failure: falls back cleanly to clipboard copy with Korean notice
+        let fail_outcome = execute_direct_typing_flow(
+            "실패테스트",
+            &normal,
+            1234,
+            |_| false,
+            |_| InjectionOutcome {
+                method: "clipboard_only".to_string(),
+                clipboard_only: true,
+                failed: false,
+                notice: Some(DIRECT_TYPING_FALLBACK_NOTICE.to_string()),
+                clipboard_restored: false,
+            },
+        );
+        assert!(fail_outcome.clipboard_only);
+        assert!(!fail_outcome.failed);
+        assert_eq!(
+            fail_outcome.notice.as_deref(),
+            Some(DIRECT_TYPING_FALLBACK_NOTICE)
         );
     }
 }

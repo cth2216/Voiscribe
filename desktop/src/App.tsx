@@ -17,6 +17,7 @@ import type {
   DictionaryMergeReport,
   DictionaryUpsertInput,
   HistoryItem,
+  InputMethod,
   LastDictationSummary,
   PolishMode,
   PolisherModel,
@@ -74,6 +75,23 @@ const TRIGGER_MODES: Array<{
     id: "both",
     label: "둘 다 (0.4초 기준)",
     desc: "짧게 누르면 토글, 0.4초 이상 누르고 떼면 PTT",
+  },
+];
+
+const INPUT_METHODS: Array<{
+  id: InputMethod;
+  label: string;
+  desc: string;
+}> = [
+  {
+    id: "direct_typing",
+    label: "직접 타이핑 (클립보드 미사용, 기본)",
+    desc: "클립보드와 Win+V 기록을 전혀 건드리지 않고 커서 위치에 바로 입력",
+  },
+  {
+    id: "clipboard_paste",
+    label: "클립보드 붙여넣기 (기존 내용 복원)",
+    desc: "긴 문장이나 특수 앱에서 유리, 붙여넣기 후 기존 클립보드 복원",
   },
 ];
 
@@ -812,6 +830,25 @@ export function App() {
                 >
                   예산 저장
                 </button>
+              </div>
+            </div>
+
+            <div className="field-group">
+              <label className="field-label">텍스트 입력 방식</label>
+              <div className="segmented-grid two-col">
+                {INPUT_METHODS.map((im) => (
+                  <button
+                    key={im.id}
+                    type="button"
+                    className={`option-card ${config.inputMethod === im.id ? "selected" : ""}`}
+                    onClick={() =>
+                      void persistConfig({ inputMethod: im.id })
+                    }
+                  >
+                    <span className="option-title">{im.label}</span>
+                    <span className="option-desc">{im.desc}</span>
+                  </button>
+                ))}
               </div>
             </div>
 
