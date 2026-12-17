@@ -36,22 +36,18 @@ class RecordingForegroundService : Service() {
                 startForeground(NOTIFICATION_ID, notification)
             }
         } catch (_: SecurityException) {
-            if (startedSessionId > 0L) {
-                OverlayCoordinator.cancelActiveRecordingIfRunning(startedSessionId)
-            }
             OverlayCoordinator.onForegroundServiceFailed(
                 applicationContext,
                 "마이크 포그라운드 서비스 권한이 없어 녹음을 중단했습니다. 마이크 권한을 확인해 주세요.",
+                startedSessionId,
             )
             stopSelf()
             return START_NOT_STICKY
         } catch (_: IllegalStateException) {
-            if (startedSessionId > 0L) {
-                OverlayCoordinator.cancelActiveRecordingIfRunning(startedSessionId)
-            }
             OverlayCoordinator.onForegroundServiceFailed(
                 applicationContext,
                 "백그라운드 마이크 서비스를 시작할 수 없습니다. 앱을 한 번 연 뒤 다시 시도해 주세요.",
+                startedSessionId,
             )
             stopSelf()
             return START_NOT_STICKY

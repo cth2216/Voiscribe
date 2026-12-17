@@ -201,9 +201,10 @@ object OverlayCoordinator {
         }
     }
 
-    fun onForegroundServiceFailed(context: Context, message: String) {
-        recorder?.cancel()
-        recordingStartTarget = null
+    fun onForegroundServiceFailed(context: Context, message: String, sessionId: Long? = null) {
+        if (sessionId != null && sessionId > 0L) {
+            cancelActiveRecordingIfRunning(sessionId)
+        }
         showTemporaryError(context.applicationContext, message)
     }
 

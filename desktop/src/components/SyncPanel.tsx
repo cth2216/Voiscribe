@@ -23,7 +23,7 @@ interface SyncPanelProps {
   config: AppConfig;
   syncStatus: SyncStatusInfo | null;
   onRefreshStatus: () => Promise<void>;
-  onUpdateConfig: (next: AppConfig) => Promise<void>;
+  onUpdateConfig: (patch: Partial<AppConfig>) => Promise<void>;
   onRegenerateToken: () => Promise<void>;
   onCopyPairingCode: () => Promise<void>;
 }
@@ -63,12 +63,12 @@ export function SyncPanel({
       setQrVisible(false);
       setQrSvg(null);
       scheduleReleaseProtectionAfterDomCommit(owner);
-      await onUpdateConfig({ ...config, allowRemoteQr: false });
+      await onUpdateConfig({ allowRemoteQr: false });
       return;
     }
 
     try {
-      await onUpdateConfig({ ...config, allowRemoteQr: true });
+      await onUpdateConfig({ allowRemoteQr: true });
       if (globalQrProtectionOwner !== owner) return;
       await invoke("set_window_content_protected", { protected: true });
       if (globalQrProtectionOwner !== owner) return;
@@ -92,7 +92,7 @@ export function SyncPanel({
       return;
     }
     setQrError(null);
-    await onUpdateConfig({ ...config, syncPort: parsed });
+    await onUpdateConfig({ syncPort: parsed });
     await onRefreshStatus();
   };
 
@@ -175,7 +175,7 @@ export function SyncPanel({
             type="checkbox"
             checked={config.syncHistory}
             onChange={(e) =>
-              void onUpdateConfig({ ...config, syncHistory: e.target.checked })
+              void onUpdateConfig({ syncHistory: e.target.checked })
             }
           />
           <span>입력 기록 텍스트 동기화 허용 (기본 ON · OFF여도 사전·사용량 통계는 동기화됨)</span>

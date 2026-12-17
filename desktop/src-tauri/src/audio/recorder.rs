@@ -457,6 +457,10 @@ where
     let open_res = match selected {
         Some(sel) => open_device_stream(&sel, &raw_samples, &recent_rms, &device_error, &stop_flag)
             .or_else(|_| {
+                stop_flag.store(false, Ordering::SeqCst);
+                if let Ok(mut slot) = device_error.lock() {
+                    *slot = None;
+                }
                 let fallback = host
                     .default_input_device()
                     .ok_or(AudioError::NoInputDevice)?;
