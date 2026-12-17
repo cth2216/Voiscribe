@@ -608,7 +608,7 @@ export function App() {
                     type="button"
                     className={`option-card ${config.polisherModel === opt.id ? "selected" : ""}`}
                     onClick={() =>
-                      void persistConfig({ ...config, polisherModel: opt.id })
+                      void persistConfig({ polisherModel: opt.id })
                     }
                   >
                     <span className="option-title">{opt.title}</span>
@@ -627,7 +627,7 @@ export function App() {
                     type="button"
                     className={`option-card ${config.polishMode === m.id ? "selected" : ""}`}
                     onClick={() =>
-                      void persistConfig({ ...config, polishMode: m.id })
+                      void persistConfig({ polishMode: m.id })
                     }
                   >
                     <span className="option-title">{m.label}</span>
@@ -653,7 +653,7 @@ export function App() {
                     type="button"
                     className={`option-card ${config.triggerMode === tm.id ? "selected" : ""}`}
                     onClick={() =>
-                      void persistConfig({ ...config, triggerMode: tm.id })
+                      void persistConfig({ triggerMode: tm.id })
                     }
                   >
                     <span className="option-title">{tm.label}</span>
@@ -668,7 +668,7 @@ export function App() {
               <HotkeyRecorder
                 value={config.hotkey}
                 warning={snapshot.hotkeyWarning}
-                onChange={(hotkey) => void persistConfig({ ...config, hotkey })}
+                onChange={(hotkey) => void persistConfig({ hotkey })}
               />
             </div>
 
@@ -692,7 +692,6 @@ export function App() {
                 value={config.maxRecordingSecs}
                 onChange={(e) =>
                   void persistConfig({
-                    ...config,
                     maxRecordingSecs: Number(e.target.value),
                   })
                 }
@@ -719,7 +718,6 @@ export function App() {
                 value={config.selectedMicDevice ?? ""}
                 onChange={(e) =>
                   void persistConfig({
-                    ...config,
                     selectedMicDevice: e.target.value || null,
                   })
                 }
@@ -747,7 +745,6 @@ export function App() {
                   checked={config.vadAutoStopEnabled}
                   onChange={(e) =>
                     void persistConfig({
-                      ...config,
                       vadAutoStopEnabled: e.target.checked,
                     })
                   }
@@ -770,7 +767,6 @@ export function App() {
                     value={config.vadSilenceSecs}
                     onChange={(e) =>
                       void persistConfig({
-                        ...config,
                         vadSilenceSecs: Number(e.target.value),
                       })
                     }
@@ -828,7 +824,7 @@ export function App() {
                     type="button"
                     className={`option-chip ${config.terminalPasteMode === opt.id ? "selected" : ""}`}
                     onClick={() =>
-                      void persistConfig({ ...config, terminalPasteMode: opt.id })
+                      void persistConfig({ terminalPasteMode: opt.id })
                     }
                   >
                     {opt.label}
@@ -843,10 +839,10 @@ export function App() {
             enabled={config.appRulesEnabled}
             rules={config.appRules}
             onToggleEnabled={(appRulesEnabled) =>
-              void persistConfig({ ...config, appRulesEnabled })
+              void persistConfig({ appRulesEnabled })
             }
             onChangeRules={(appRules) =>
-              void persistConfig({ ...config, appRules })
+              void persistConfig({ appRules })
             }
           />
 
@@ -878,7 +874,7 @@ export function App() {
           items={historyItems}
           saveHistory={config.saveHistory}
           onToggleSaveHistory={(saveHistory) =>
-            void persistConfig({ ...config, saveHistory })
+            void persistConfig({ saveHistory })
           }
           onCopyText={(text) => void handleCopyText(text)}
           onDeleteItem={(id) => void handleDeleteHistoryItem(id)}

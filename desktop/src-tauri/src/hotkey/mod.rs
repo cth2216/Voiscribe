@@ -663,15 +663,17 @@ mod low_level_hook {
     pub struct LowLevelHookHandle;
 
     impl LowLevelHookHandle {
-        pub fn start<FStart, FStop>(
+        pub fn start<FStart, FStop, FArmVad>(
             _parsed: ParsedHotkey,
             _mode: TriggerMode,
             _on_start: FStart,
             _on_stop: FStop,
+            _on_arm_vad: FArmVad,
         ) -> Result<Self, String>
         where
             FStart: Fn() + Send + Sync + 'static,
             FStop: Fn() + Send + Sync + 'static,
+            FArmVad: Fn() + Send + Sync + 'static,
         {
             Err("저수준 키보드 훅(WH_KEYBOARD_LL)은 Windows에서만 지원됩니다.".to_string())
         }

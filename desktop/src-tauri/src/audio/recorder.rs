@@ -332,81 +332,28 @@ impl AudioRecorder {
     }
 }
 
-fn capture_thread_main<FLevel, FAutoStop>(
-    max_duration_secs: u32,
-    preferred_device: Option<String>,
-    vad_config: Option<VadAutoStopConfig>,
-    stop_flag: Arc<AtomicBool>,
-    cancel_flag: Arc<AtomicBool>,
-    ready_tx: mpsc::Sender<Result<(), AudioError>>,
-    on_level: FLevel,
-    on_auto_stop: FAutoStop,
-) -> Result<RecordedAudio, AudioError>
-where
-    FLevel: Fn(LevelUpdate) + Send + 'static,
-    FAutoStop: FnOnce() + Send + 'static,
-{
-    let host = cpal::default_host();
-    let selected = preferred_device.and_then(|target| {
-        host.input_devices().ok().and_then(|mut devs| {
-            devs.find(|d| d.name().ok().as_deref() == Some(target.as_str()))
-        })
-    });
-    let (device, supported) = match selected {
-        Some(sel) => match sel.default_input_config() {
-            Ok(cfg) => (sel, cfg),
-            Err(_) => {
-                let fallback = match host.default_input_device() {
-                    Some(d) => d,
-                    None => {
-                        let _ = ready_tx.send(Err(AudioError::NoInputDevice));
-                        return Err(AudioError::NoInputDevice);
-                    }
-                };
-                let cfg = match fallback.default_input_config() {
-                    Ok(c) => c,
-                    Err(e) => {
-                        let err = AudioError::DeviceConfig(e.to_string());
-                        let _ = ready_tx.send(Err(AudioError::DeviceConfig(e.to_string())));
-                        return Err(err);
-                    }
-                };
-                (fallback, cfg)
-            }
-        },
-        None => {
-            let dev = match host.default_input_device() {
-                Some(d) => d,
-                None => {
-                    let _ = ready_tx.send(Err(AudioError::NoInputDevice));
-                    return Err(AudioError::NoInputDevice);
-                }
-            };
-            let cfg = match dev.default_input_config() {
-                Ok(c) => c,
-                Err(e) => {
-                    let err = AudioError::DeviceConfig(e.to_string());
-                    let _ = ready_tx.send(Err(AudioError::DeviceConfig(e.to_string())));
-                    return Err(err);
-                }
-            };
-            (dev, cfg)
-        }
-    };
+fn open_device_stream(
+    device: &cpal::Device,
+    raw_samples: &Arc<Mutex<ChunkedF32Buffer>>,
+    recent_rms: &Arc<Mutex<f32>>,
+    device_error: &Arc<Mutex<Option<String>>>,
+    stop_flag: &Arc<AtomicBool>,
+) -> Result<(cpal::Stream, u32, usize), AudioError> {
+    use cpal::traits::{DeviceTrait, StreamTrait};
+    use cpal::SampleFormat;
 
+    let supported = device
+        .default_input_config()
+        .map_err(|e| AudioError::DeviceConfig(e.to_string()))?;
     let sample_rate = supported.sample_rate().0;
     let channels = supported.channels() as usize;
     let sample_format = supported.sample_format();
     let stream_config: cpal::StreamConfig = supported.into();
 
-    let raw_samples: Arc<Mutex<ChunkedF32Buffer>> = Arc::new(Mutex::new(ChunkedF32Buffer::new()));
-    let recent_rms: Arc<Mutex<f32>> = Arc::new(Mutex::new(0.0));
-    let device_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
-
-    let buf_ref = Arc::clone(&raw_samples);
-    let rms_ref = Arc::clone(&recent_rms);
-    let err_slot = Arc::clone(&device_error);
-    let stop_on_err = Arc::clone(&stop_flag);
+    let buf_ref = Arc::clone(raw_samples);
+    let rms_ref = Arc::clone(recent_rms);
+    let err_slot = Arc::clone(device_error);
+    let stop_on_err = Arc::clone(stop_flag);
     let err_fn = move |err: cpal::StreamError| {
         tracing::warn!("cpal input stream error: {err}");
         if let Ok(mut slot) = err_slot.lock() {
@@ -468,26 +415,68 @@ where
             None,
         ),
         other => {
-            let msg = format!("지원하지 않는 오디오 포맷: {other:?}");
-            let _ = ready_tx.send(Err(AudioError::StreamBuild(msg.clone())));
-            return Err(AudioError::StreamBuild(msg));
+            return Err(AudioError::StreamBuild(format!(
+                "지원하지 않는 오디오 포맷: {other:?}"
+            )));
         }
-    };
-
-    let stream = match stream {
-        Ok(s) => s,
-        Err(e) => {
-            let msg = e.to_string();
-            let _ = ready_tx.send(Err(AudioError::StreamBuild(msg.clone())));
-            return Err(AudioError::StreamBuild(msg));
-        }
-    };
-
-    if let Err(e) = stream.play() {
-        let msg = e.to_string();
-        let _ = ready_tx.send(Err(AudioError::StreamBuild(msg.clone())));
-        return Err(AudioError::StreamBuild(msg));
     }
+    .map_err(|e| AudioError::StreamBuild(e.to_string()))?;
+
+    stream
+        .play()
+        .map_err(|e| AudioError::StreamBuild(e.to_string()))?;
+
+    Ok((stream, sample_rate, channels))
+}
+
+fn capture_thread_main<FLevel, FAutoStop>(
+    max_duration_secs: u32,
+    preferred_device: Option<String>,
+    vad_config: Option<VadAutoStopConfig>,
+    stop_flag: Arc<AtomicBool>,
+    cancel_flag: Arc<AtomicBool>,
+    ready_tx: mpsc::Sender<Result<(), AudioError>>,
+    on_level: FLevel,
+    on_auto_stop: FAutoStop,
+) -> Result<RecordedAudio, AudioError>
+where
+    FLevel: Fn(LevelUpdate) + Send + 'static,
+    FAutoStop: FnOnce() + Send + 'static,
+{
+    let host = cpal::default_host();
+    let selected = preferred_device.and_then(|target| {
+        host.input_devices().ok().and_then(|mut devs| {
+            devs.find(|d| d.name().ok().as_deref() == Some(target.as_str()))
+        })
+    });
+
+    let raw_samples: Arc<Mutex<ChunkedF32Buffer>> = Arc::new(Mutex::new(ChunkedF32Buffer::new()));
+    let recent_rms: Arc<Mutex<f32>> = Arc::new(Mutex::new(0.0));
+    let device_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+
+    let open_res = match selected {
+        Some(sel) => open_device_stream(&sel, &raw_samples, &recent_rms, &device_error, &stop_flag)
+            .or_else(|_| {
+                let fallback = host
+                    .default_input_device()
+                    .ok_or(AudioError::NoInputDevice)?;
+                open_device_stream(&fallback, &raw_samples, &recent_rms, &device_error, &stop_flag)
+            }),
+        None => match host.default_input_device() {
+            Some(dev) => {
+                open_device_stream(&dev, &raw_samples, &recent_rms, &device_error, &stop_flag)
+            }
+            None => Err(AudioError::NoInputDevice),
+        },
+    };
+
+    let (stream, sample_rate, channels) = match open_res {
+        Ok(res) => res,
+        Err(err) => {
+            let _ = ready_tx.send(Err(AudioError::StreamBuild(err.to_string())));
+            return Err(err);
+        }
+    };
 
     let _ = ready_tx.send(Ok(()));
 
