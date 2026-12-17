@@ -260,7 +260,7 @@ class TextInjectorTest {
         assertEquals(1, clipA.clearNowCount)
         assertTrue(clipA.lastWatchHandle!!.unregistered)
 
-        // Case B: Android 10+ background getPrimaryClip()==null AND description==null, no listener change -> clears
+        // Case B: Android 10+ background getPrimaryClip()==null AND description==null (marker unreadable) -> fail-closed, MUST NOT clear
         val clipB = FakeClipboard(simulateAndroid10NullPrimaryClip = true, simulateNullDescription = true)
         val schedB = FakeScheduler()
         val injB = AccessibilityTextInjector(
@@ -270,10 +270,11 @@ class TextInjectorTest {
         )
         injB.inject("배경 붙여넣기2", FakeNode(setTextResult = false, pasteResult = true), clipboardOnlyMode = false)
         schedB.runAll()
-        assertEquals(1, clipB.clearNowCount)
+        assertEquals(0, clipB.clearNowCount)
+        assertTrue(clipB.lastWatchHandle!!.unregistered)
 
-        // Case C: Android 10+ background getPrimaryClip()==null AND description==null, BUT user copied during 300ms -> MUST NOT clear
-        val clipC = FakeClipboard(simulateAndroid10NullPrimaryClip = true, simulateNullDescription = true)
+        // Case C: Android 10+ background getPrimaryClip()==null, description matches, BUT user copied during 300ms -> MUST NOT clear
+        val clipC = FakeClipboard(simulateAndroid10NullPrimaryClip = true, simulateNullDescription = false)
         val schedC = FakeScheduler()
         val injC = AccessibilityTextInjector(
             clipboard = clipC,

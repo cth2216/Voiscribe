@@ -7,6 +7,8 @@ pub const DIRECT_TYPING_BATCH_UNITS: usize = 128;
 pub const DIRECT_TYPING_FALLBACK_NOTICE: &str =
     "직접 입력이 차단된 창입니다. 클립보드에 복사됨 (Ctrl+V로 붙여넣으세요)";
 pub const DIRECT_TYPING_INTERRUPTED_NOTICE: &str = "창이 전환되어 입력을 중단했습니다";
+pub const DIRECT_TYPING_PARTIAL_FAIL_NOTICE: &str =
+    "직접 입력 도중 오류가 발생해 입력을 중단했습니다";
 pub const MAX_CLIPBOARD_SNAPSHOT_BYTES: usize = 10 * 1024 * 1024; // 10 MiB
 pub const CLIPBOARD_HISTORY_FORMAT_NAME: &str = "CanIncludeInClipboardHistory";
 pub const CLIPBOARD_CLOUD_EXCLUDE_FORMAT_NAME: &str =
@@ -271,11 +273,18 @@ pub enum DirectTypingSendOutcome {
     Completed,
     FocusLostBeforeStart,
     FocusLostMidway,
-    SendFailed,
+    SendFailedBeforeStart,
+    SendFailedMidway,
 }
 
 pub fn text_contains_newline(text: &str) -> bool {
     text.contains('\n') || text.contains('\r')
+}
+
+/// Returns `true` only when `KEYEVENTF_UNICODE` + `VK_RETURN` fallback is safe (single-line text).
+/// Multiline text is never sent via `VK_RETURN` in any fallback path to avoid premature chat submission.
+pub fn can_use_unicode_fallback(text: &str) -> bool {
+    !text_contains_newline(text)
 }
 
 /// Prevents `VK_RETURN` from prematurely submitting messages in chat apps (KakaoTalk, Slack, Orca, etc.):
@@ -316,7 +325,11 @@ where
             };
         }
         if !send_batch(&batch) {
-            return DirectTypingSendOutcome::SendFailed;
+            return if idx == 0 {
+                DirectTypingSendOutcome::SendFailedBeforeStart
+            } else {
+                DirectTypingSendOutcome::SendFailedMidway
+            };
         }
     }
     DirectTypingSendOutcome::Completed
@@ -336,9 +349,10 @@ where
 }
 
 /// Executes direct-typing flow without touching the clipboard on the happy path.
-/// - Target missing, UAC-elevated, unfocused before start, or `SendFailed`: falls back to `copy_fallback`.
-/// - `FocusLostMidway` (after >= 1 batch was already typed): aborts immediately WITHOUT copying the full
-///   text to the clipboard (preventing duplicate paste) and returns an interruption notice.
+/// - Target missing, UAC-elevated, unfocused before start, or first-batch `SendFailedBeforeStart`:
+///   falls back to `copy_fallback`.
+/// - `FocusLostMidway` or `SendFailedMidway` (after >= 1 batch was already typed): aborts immediately
+///   WITHOUT copying the full text to the clipboard (preventing duplicate paste).
 pub fn execute_direct_typing_flow<FSend, FFallback>(
     text: &str,
     target: &ForegroundTarget,
@@ -368,9 +382,15 @@ where
             notice: Some(DIRECT_TYPING_INTERRUPTED_NOTICE.to_string()),
             clipboard_restored: false,
         },
-        DirectTypingSendOutcome::FocusLostBeforeStart | DirectTypingSendOutcome::SendFailed => {
-            copy_fallback(text)
-        }
+        DirectTypingSendOutcome::SendFailedMidway => InjectionOutcome {
+            method: "direct_typing_interrupted".to_string(),
+            clipboard_only: false,
+            failed: true,
+            notice: Some(DIRECT_TYPING_PARTIAL_FAIL_NOTICE.to_string()),
+            clipboard_restored: false,
+        },
+        DirectTypingSendOutcome::FocusLostBeforeStart
+        | DirectTypingSendOutcome::SendFailedBeforeStart => copy_fallback(text),
     }
 }
 
@@ -412,8 +432,8 @@ mod win_impl {
     };
 
     use super::{
-        execute_direct_typing_flow, has_unsupported_clipboard_format, is_terminal_process,
-        resolve_effective_input_method, resolve_paste_shortcut_with_override,
+        can_use_unicode_fallback, execute_direct_typing_flow, has_unsupported_clipboard_format,
+        is_terminal_process, resolve_effective_input_method, resolve_paste_shortcut_with_override,
         send_direct_typing_batches_checked, should_restore_clipboard, should_skip_auto_paste,
         BoundedReadResult, ClipboardGuardFlags, ClipboardSnapshot, DirectTypingSendOutcome,
         DirectTypingUnit, ForegroundTarget, InjectionOutcome, PairingClipboardToken, PasteShortcut,
@@ -1078,7 +1098,7 @@ mod win_impl {
                     };
                 }
 
-                if send_unicode_direct(text, target.hwnd) {
+                if can_use_unicode_fallback(text) && send_unicode_direct(text, target.hwnd) {
                     let restored = atomic_verify_and_restore(owner_hwnd, expected_seq, &snapshot);
                     return InjectionOutcome {
                         method: "send_input_unicode".to_string(),
@@ -1098,8 +1118,8 @@ mod win_impl {
                 }
             }
             Ok(AtomicWriteStatus::SkippedOversizedOriginal) => {
-                // Preserve oversized/uncapturable original clipboard and type via KEYEVENTF_UNICODE
-                if send_unicode_direct(text, target.hwnd) {
+                // Preserve oversized/uncapturable original clipboard; only type single-line text via KEYEVENTF_UNICODE
+                if can_use_unicode_fallback(text) && send_unicode_direct(text, target.hwnd) {
                     InjectionOutcome {
                         method: "send_input_unicode_preserve_clipboard".to_string(),
                         clipboard_only: false,
@@ -1108,19 +1128,22 @@ mod win_impl {
                         clipboard_restored: true,
                     }
                 } else {
+                    let msg = if !can_use_unicode_fallback(text) {
+                        "기존 클립보드 보호 중 여러 줄 직접 입력은 조기 전송 방지를 위해 생략했습니다."
+                    } else {
+                        "기존 클립보드 보호 중 직접 입력에 실패했습니다."
+                    };
                     InjectionOutcome {
                         method: "injection_failed".to_string(),
                         clipboard_only: false,
                         failed: true,
-                        notice: Some(
-                            "기존 클립보드 보호 중 직접 입력에 실패했습니다.".to_string(),
-                        ),
+                        notice: Some(msg.to_string()),
                         clipboard_restored: true,
                     }
                 }
             }
             Err(_) => {
-                if send_unicode_direct(text, target.hwnd) {
+                if can_use_unicode_fallback(text) && send_unicode_direct(text, target.hwnd) {
                     InjectionOutcome {
                         method: "send_input_unicode".to_string(),
                         clipboard_only: false,
@@ -1516,12 +1539,12 @@ mod tests {
             Some(DIRECT_TYPING_FALLBACK_NOTICE)
         );
 
-        // SendInput failure: falls back cleanly to clipboard copy with Korean notice
+        // First-batch SendInput failure (0 chars typed): falls back cleanly to clipboard copy with Korean notice
         let fail_outcome = execute_direct_typing_flow(
             "실패테스트",
             &normal,
             1234,
-            |_| DirectTypingSendOutcome::SendFailed,
+            |_| DirectTypingSendOutcome::SendFailedBeforeStart,
             |_| InjectionOutcome {
                 method: "clipboard_only".to_string(),
                 clipboard_only: true,
@@ -1536,6 +1559,56 @@ mod tests {
             fail_outcome.notice.as_deref(),
             Some(DIRECT_TYPING_FALLBACK_NOTICE)
         );
+    }
+
+    #[test]
+    fn direct_typing_send_failure_midway_aborts_without_clipboard_fallback() {
+        let long_text = "가".repeat(300); // 3 batches
+        let mut attempts = 0usize;
+        let send_outcome = send_direct_typing_batches_checked(
+            &long_text,
+            DIRECT_TYPING_BATCH_UNITS,
+            || true,
+            |_| {
+                attempts += 1;
+                attempts < 2 // Batch 0 succeeds, batch 1 fails
+            },
+        );
+        assert_eq!(send_outcome, DirectTypingSendOutcome::SendFailedMidway);
+        assert_eq!(attempts, 2);
+
+        let target = ForegroundTarget {
+            hwnd: 100,
+            is_elevated: false,
+            ..Default::default()
+        };
+        let mut fallback_called = false;
+        let outcome = execute_direct_typing_flow(
+            &long_text,
+            &target,
+            100,
+            |_| send_outcome,
+            |_| {
+                fallback_called = true;
+                unreachable!("must not copy full text to clipboard after partial send failure");
+            },
+        );
+        assert!(!fallback_called);
+        assert_eq!(outcome.method, "direct_typing_interrupted");
+        assert!(!outcome.clipboard_only);
+        assert!(outcome.failed);
+        assert_eq!(
+            outcome.notice.as_deref(),
+            Some(DIRECT_TYPING_PARTIAL_FAIL_NOTICE)
+        );
+    }
+
+    #[test]
+    fn unicode_fallback_blocks_multiline_text_to_prevent_premature_submit() {
+        assert!(can_use_unicode_fallback("한 줄 텍스트"));
+        assert!(!can_use_unicode_fallback("첫 줄\n둘째 줄"));
+        assert!(!can_use_unicode_fallback("첫 줄\r\n둘째 줄"));
+        assert!(!can_use_unicode_fallback("첫 줄\r둘째 줄"));
     }
 
     #[test]

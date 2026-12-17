@@ -311,9 +311,8 @@ class AccessibilityTextInjector(
          * Determines whether it is safe to clear our temporary ACTION_PASTE clip after 300ms:
          * 1. If any external clipboard change was detected by the listener, NEVER clear.
          * 2. If `getPrimaryClip()` is readable, clear ONLY when `itemCount == 1 && label == markerLabel && text == expectedText`.
-         * 3. On Android 10+ background where `getPrimaryClip()` returns `null`, clear when
-         *    `primaryClipDescription?.label == markerLabel`, or when description is also `null`
-         *    and no external change was observed during the 300ms window.
+         * 3. On Android 10+ background where `getPrimaryClip()` returns `null`, clear ONLY when
+         *    `primaryClipDescription?.label == markerLabel` (fail-closed if marker cannot be verified).
          */
         fun shouldClearTemporaryClip(
             markerLabel: String,
@@ -327,7 +326,7 @@ class AccessibilityTextInjector(
                     inspection.label == markerLabel &&
                     inspection.firstItemText == expectedText
             }
-            return inspection.label == null || inspection.label == markerLabel
+            return inspection.label == markerLabel
         }
 
         fun mergeTextAtSelectionWithCursor(
