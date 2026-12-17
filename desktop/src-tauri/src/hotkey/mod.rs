@@ -512,15 +512,17 @@ mod low_level_hook {
     }
 
     impl LowLevelHookHandle {
-        pub fn start<FStart, FStop>(
+        pub fn start<FStart, FStop, FArmVad>(
             parsed: ParsedHotkey,
             mode: TriggerMode,
             on_start: FStart,
             on_stop: FStop,
+            on_arm_vad: FArmVad,
         ) -> Result<Self, String>
         where
             FStart: Fn() + Send + Sync + 'static,
             FStop: Fn() + Send + Sync + 'static,
+            FArmVad: Fn() + Send + Sync + 'static,
         {
             let (tx, rx) = mpsc::sync_channel::<HookKeyEvent>(128);
             let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<u32, String>>(1);
@@ -607,7 +609,7 @@ mod low_level_hook {
                         match action {
                             TriggerAction::StartRecording => on_start(),
                             TriggerAction::StopRecording => on_stop(),
-                            TriggerAction::ArmToggleVad => {}
+                            TriggerAction::ArmToggleVad => on_arm_vad(),
                             TriggerAction::None => {}
                         }
                     }
@@ -694,7 +696,7 @@ impl HotkeyManager {
     /// Registers the active hotkey according to `trigger_mode`:
     /// - `Toggle` (without standalone RightAlt): uses `tauri-plugin-global-shortcut` and stops any LL hook.
     /// - `PushToTalk` / `Both` / standalone `RightAlt`: uses dedicated `WH_KEYBOARD_LL` hook thread and unregisters Tauri shortcut.
-    pub fn register_hotkey<R: Runtime, FStart, FStop, FToggle>(
+    pub fn register_hotkey<R: Runtime, FStart, FStop, FToggle, FArmVad>(
         &self,
         app: &AppHandle<R>,
         hotkey: &str,
@@ -702,11 +704,13 @@ impl HotkeyManager {
         on_start: FStart,
         on_stop: FStop,
         on_toggle: FToggle,
+        on_arm_vad: FArmVad,
     ) -> Result<String, String>
     where
         FStart: Fn() + Send + Sync + 'static,
         FStop: Fn() + Send + Sync + 'static,
         FToggle: Fn() + Send + Sync + 'static,
+        FArmVad: Fn() + Send + Sync + 'static,
     {
         let parsed = parse_hotkey(hotkey)?;
 
@@ -716,8 +720,13 @@ impl HotkeyManager {
             // Stop previous LL hook before installing new one
             self.stop_low_level_hook();
 
-            let handle =
-                low_level_hook::LowLevelHookHandle::start(parsed.clone(), trigger_mode, on_start, on_stop)?;
+            let handle = low_level_hook::LowLevelHookHandle::start(
+                parsed.clone(),
+                trigger_mode,
+                on_start,
+                on_stop,
+                on_arm_vad,
+            )?;
             if let Ok(mut guard) = self.low_level_hook.lock() {
                 *guard = Some(handle);
             }

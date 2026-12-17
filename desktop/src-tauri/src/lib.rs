@@ -293,6 +293,7 @@ fn register_configured_hotkey(app: &AppHandle, cfg: &AppConfig) -> Result<String
     let app_start = app.clone();
     let app_stop = app.clone();
     let app_toggle = app.clone();
+    let app_arm_vad = app.clone();
     state.hotkeys.register_hotkey(
         app,
         &cfg.hotkey,
@@ -300,6 +301,12 @@ fn register_configured_hotkey(app: &AppHandle, cfg: &AppConfig) -> Result<String
         move || handle_start_recording(&app_start),
         move || handle_stop_recording(&app_stop),
         move || handle_toggle_recording(&app_toggle),
+        move || {
+            app_arm_vad
+                .state::<AppState>()
+                .vad_armed
+                .store(true, Ordering::SeqCst);
+        },
     )
 }
 

@@ -206,14 +206,13 @@ export function App() {
     }
   };
 
-  const persistConfig = (next: AppConfig) => {
-    const patch = next;
+  const persistConfig = (patch: Partial<AppConfig>) => {
     const task = configQueueRef.current.then(async () => {
       setErrorMessage(null);
       try {
         const merged = latestConfigRef.current
           ? { ...latestConfigRef.current, ...patch }
-          : patch;
+          : (patch as AppConfig);
         const res = await invoke<ConfigUpdateResponse>("update_config", {
           config: merged,
         });
@@ -261,7 +260,6 @@ export function App() {
     setBudgetDraft(String(nextBudget));
     setWarnPercentDraft(String(nextWarn));
     void persistConfig({
-      ...(latestConfigRef.current ?? snapshot.config),
       monthlyBudgetUsd: nextBudget,
       budgetWarnPercent: nextWarn,
     });

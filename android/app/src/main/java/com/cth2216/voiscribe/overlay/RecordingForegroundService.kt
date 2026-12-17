@@ -36,6 +36,9 @@ class RecordingForegroundService : Service() {
                 startForeground(NOTIFICATION_ID, notification)
             }
         } catch (_: SecurityException) {
+            if (startedSessionId > 0L) {
+                OverlayCoordinator.cancelActiveRecordingIfRunning(startedSessionId)
+            }
             OverlayCoordinator.onForegroundServiceFailed(
                 applicationContext,
                 "마이크 포그라운드 서비스 권한이 없어 녹음을 중단했습니다. 마이크 권한을 확인해 주세요.",
@@ -43,6 +46,9 @@ class RecordingForegroundService : Service() {
             stopSelf()
             return START_NOT_STICKY
         } catch (_: IllegalStateException) {
+            if (startedSessionId > 0L) {
+                OverlayCoordinator.cancelActiveRecordingIfRunning(startedSessionId)
+            }
             OverlayCoordinator.onForegroundServiceFailed(
                 applicationContext,
                 "백그라운드 마이크 서비스를 시작할 수 없습니다. 앱을 한 번 연 뒤 다시 시도해 주세요.",
@@ -71,17 +77,14 @@ class RecordingForegroundService : Service() {
     private fun ensureNotificationChannel() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val manager = getSystemService(NotificationManager::class.java) ?: return
-            val existing = manager.getNotificationChannel(CHANNEL_ID)
-            if (existing == null) {
-                val channel = NotificationChannel(
-                    CHANNEL_ID,
-                    "Voiscribe 음성 녹음",
-                    NotificationManager.IMPORTANCE_LOW,
-                ).apply {
-                    description = "음성 받아쓰기 녹음 중 마이크 포그라운드 서비스 알림"
-                }
-                manager.createNotificationChannel(channel)
+            val channel = NotificationChannel(
+                CHANNEL_ID,
+                "Voiscribe 음성 녹음",
+                NotificationManager.IMPORTANCE_LOW,
+            ).apply {
+                description = "음성 받아쓰기 녹음 중 마이크 포그라운드 서비스 알림"
             }
+            manager.createNotificationChannel(channel)
         }
     }
 
