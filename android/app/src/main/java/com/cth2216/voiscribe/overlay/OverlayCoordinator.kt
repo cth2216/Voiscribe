@@ -202,9 +202,10 @@ object OverlayCoordinator {
     }
 
     fun onForegroundServiceFailed(context: Context, message: String, sessionId: Long? = null) {
-        if (sessionId != null && sessionId > 0L) {
-            cancelActiveRecordingIfRunning(sessionId)
+        if (sessionId == null || sessionId <= 0L || sessionId != activeRecordingSessionId) {
+            return
         }
+        cancelActiveRecordingIfRunning(sessionId)
         showTemporaryError(context.applicationContext, message)
     }
 
@@ -446,12 +447,14 @@ object OverlayCoordinator {
             onForegroundServiceFailed(
                 context,
                 "마이크 포그라운드 서비스 권한이 없어 녹음을 중단했습니다. 마이크 권한을 확인해 주세요.",
+                sessionId,
             )
             false
         } catch (_: IllegalStateException) {
             onForegroundServiceFailed(
                 context,
                 "백그라운드 마이크 서비스를 시작할 수 없습니다. 앱을 한 번 연 뒤 다시 시도해 주세요.",
+                sessionId,
             )
             false
         }
