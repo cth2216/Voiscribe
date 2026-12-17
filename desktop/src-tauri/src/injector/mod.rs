@@ -300,6 +300,9 @@ pub fn resolve_effective_input_method(configured: InputMethod, text: &str) -> In
 
 /// Sends direct-typing batches sequentially, re-verifying foreground window focus immediately
 /// before EVERY batch so focus switch midway aborts immediately without leaking keystrokes.
+/// `send_batch` returns the actual number of `INPUT` events sent (expected: `batch.len() * 2`).
+/// Even on the first batch, a partial send (`0 < sent < batch.len() * 2`) returns
+/// `SendFailedMidway` so full-text clipboard fallback is never triggered after partial input.
 pub fn send_direct_typing_batches_checked<FFocus, FSend>(
     text: &str,
     max_units_per_batch: usize,
@@ -308,7 +311,7 @@ pub fn send_direct_typing_batches_checked<FFocus, FSend>(
 ) -> DirectTypingSendOutcome
 where
     FFocus: FnMut() -> bool,
-    FSend: FnMut(&[DirectTypingUnit]) -> bool,
+    FSend: FnMut(&[DirectTypingUnit]) -> usize,
 {
     if text.is_empty() {
         return DirectTypingSendOutcome::Completed;
@@ -324,8 +327,10 @@ where
                 DirectTypingSendOutcome::FocusLostMidway
             };
         }
-        if !send_batch(&batch) {
-            return if idx == 0 {
+        let expected_events = batch.len() * 2;
+        let sent_events = send_batch(&batch);
+        if sent_events < expected_events {
+            return if idx == 0 && sent_events == 0 {
                 DirectTypingSendOutcome::SendFailedBeforeStart
             } else {
                 DirectTypingSendOutcome::SendFailedMidway
@@ -339,13 +344,17 @@ where
 pub fn send_direct_typing_batches<F>(
     text: &str,
     max_units_per_batch: usize,
-    send_batch: F,
+    mut send_batch: F,
 ) -> bool
 where
     F: FnMut(&[DirectTypingUnit]) -> bool,
 {
-    send_direct_typing_batches_checked(text, max_units_per_batch, || true, send_batch)
-        == DirectTypingSendOutcome::Completed
+    send_direct_typing_batches_checked(
+        text,
+        max_units_per_batch,
+        || true,
+        |batch| if send_batch(batch) { batch.len() * 2 } else { 0 },
+    ) == DirectTypingSendOutcome::Completed
 }
 
 /// Executes direct-typing flow without touching the clipboard on the happy path.
@@ -949,7 +958,7 @@ mod win_impl {
                     }
                 }
                 if inputs.is_empty() {
-                    return true;
+                    return 0;
                 }
                 let sent = unsafe {
                     SendInput(
@@ -958,7 +967,7 @@ mod win_impl {
                         size_of::<INPUT>() as i32,
                     )
                 };
-                sent as usize == inputs.len()
+                sent as usize
             },
         )
     }
@@ -1569,9 +1578,13 @@ mod tests {
             &long_text,
             DIRECT_TYPING_BATCH_UNITS,
             || true,
-            |_| {
+            |batch| {
                 attempts += 1;
-                attempts < 2 // Batch 0 succeeds, batch 1 fails
+                if attempts < 2 {
+                    batch.len() * 2 // Batch 0 succeeds
+                } else {
+                    0 // Batch 1 fails
+                }
             },
         );
         assert_eq!(send_outcome, DirectTypingSendOutcome::SendFailedMidway);
@@ -1604,6 +1617,47 @@ mod tests {
     }
 
     #[test]
+    fn first_batch_partial_send_returns_midway_and_blocks_clipboard_fallback() {
+        let text = "안녕하세요"; // 5 units -> 10 expected INPUT events
+        let partial_outcome = send_direct_typing_batches_checked(
+            text,
+            DIRECT_TYPING_BATCH_UNITS,
+            || true,
+            |_batch| 4, // 0 < 4 < 10: partial first batch already typed
+        );
+        assert_eq!(partial_outcome, DirectTypingSendOutcome::SendFailedMidway);
+
+        let zero_outcome = send_direct_typing_batches_checked(
+            text,
+            DIRECT_TYPING_BATCH_UNITS,
+            || true,
+            |_batch| 0, // 0 events sent -> safe to fall back
+        );
+        assert_eq!(zero_outcome, DirectTypingSendOutcome::SendFailedBeforeStart);
+
+        let target = ForegroundTarget {
+            hwnd: 100,
+            is_elevated: false,
+            ..Default::default()
+        };
+        let mut fallback_called = false;
+        let outcome = execute_direct_typing_flow(
+            text,
+            &target,
+            100,
+            |_| partial_outcome,
+            |_| {
+                fallback_called = true;
+                unreachable!("must not copy full text to clipboard after partial first-batch send");
+            },
+        );
+        assert!(!fallback_called);
+        assert_eq!(outcome.method, "direct_typing_interrupted");
+        assert!(!outcome.clipboard_only);
+        assert!(outcome.failed);
+    }
+
+    #[test]
     fn unicode_fallback_blocks_multiline_text_to_prevent_premature_submit() {
         assert!(can_use_unicode_fallback("한 줄 텍스트"));
         assert!(!can_use_unicode_fallback("첫 줄\n둘째 줄"));
@@ -1625,9 +1679,9 @@ mod tests {
                 // Focused for batch 0, focus switched before batch 1
                 focus_checks <= 1
             },
-            |_| {
+            |batch| {
                 batches_sent += 1;
-                true
+                batch.len() * 2
             },
         );
         assert_eq!(send_outcome, DirectTypingSendOutcome::FocusLostMidway);
