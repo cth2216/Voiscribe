@@ -115,6 +115,27 @@ pub struct AudioRecorder {
     active: Mutex<Option<ActiveCapture>>,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct VadAutoStopConfig {
+    pub silence_secs: f32,
+}
+
+pub fn list_input_devices() -> Vec<String> {
+    let host = cpal::default_host();
+    let Ok(devices) = host.input_devices() else {
+        return Vec::new();
+    };
+    let mut names = Vec::new();
+    for dev in devices {
+        if let Ok(name) = dev.name() {
+            if !name.trim().is_empty() && !names.contains(&name) {
+                names.push(name);
+            }
+        }
+    }
+    names
+}
+
 impl AudioRecorder {
     pub fn new() -> Self {
         Self::default()
@@ -152,6 +173,8 @@ impl AudioRecorder {
         &self,
         session_id: u64,
         max_duration_secs: u32,
+        preferred_device: Option<String>,
+        vad_config: Option<VadAutoStopConfig>,
         on_level: FLevel,
         on_auto_stop: FAutoStop,
     ) -> Result<(), AudioError>
@@ -177,6 +200,8 @@ impl AudioRecorder {
         let join_handle = thread::spawn(move || {
             capture_thread_main(
                 max_duration_secs,
+                preferred_device,
+                vad_config,
                 stop_clone,
                 cancel_clone,
                 ready_tx,
@@ -255,6 +280,8 @@ impl AudioRecorder {
 
 fn capture_thread_main<FLevel, FAutoStop>(
     max_duration_secs: u32,
+    preferred_device: Option<String>,
+    vad_config: Option<VadAutoStopConfig>,
     stop_flag: Arc<AtomicBool>,
     cancel_flag: Arc<AtomicBool>,
     ready_tx: mpsc::Sender<Result<(), AudioError>>,
@@ -266,7 +293,12 @@ where
     FAutoStop: FnOnce() + Send + 'static,
 {
     let host = cpal::default_host();
-    let device = match host.default_input_device() {
+    let selected = preferred_device.and_then(|target| {
+        host.input_devices().ok().and_then(|mut devs| {
+            devs.find(|d| d.name().ok().as_deref() == Some(target.as_str()))
+        })
+    });
+    let device = match selected.or_else(|| host.default_input_device()) {
         Some(d) => d,
         None => {
             let _ = ready_tx.send(Err(AudioError::NoInputDevice));
@@ -383,6 +415,8 @@ where
     let started = Instant::now();
     let max_dur = Duration::from_secs(max_duration_secs as u64);
     let mut auto_stop_callback = Some(on_auto_stop);
+    let mut speech_detected = false;
+    let mut silence_started_at: Option<Instant> = None;
 
     while !stop_flag.load(Ordering::SeqCst) {
         thread::sleep(Duration::from_millis(60));
@@ -400,6 +434,21 @@ where
             remaining_secs,
             countdown_active: remaining_secs <= 10,
         });
+
+        if let Some(vad_cfg) = vad_config {
+            if rms >= 0.015 {
+                speech_detected = true;
+                silence_started_at = None;
+            } else if speech_detected {
+                let sil_start = silence_started_at.get_or_insert_with(Instant::now);
+                if sil_start.elapsed().as_secs_f32() >= vad_cfg.silence_secs {
+                    if let Some(cb) = auto_stop_callback.take() {
+                        cb();
+                    }
+                    break;
+                }
+            }
+        }
 
         if elapsed >= max_dur {
             if let Some(cb) = auto_stop_callback.take() {

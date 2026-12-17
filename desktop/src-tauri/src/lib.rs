@@ -89,6 +89,7 @@ pub struct SyncStatusInfo {
     pub token_masked: Option<String>,
     pub tailscale: TailscaleStatus,
     pub device_id: String,
+    pub last_synced_at: Option<String>,
 }
 
 pub struct AppState {
@@ -102,6 +103,7 @@ pub struct AppState {
     pub usage_history_store: UsageHistoryStore,
     pub sync_server: Arc<SyncServerManager>,
     pub sync_merge_lock: Arc<Mutex<()>>,
+    pub last_synced_at: Arc<Mutex<Option<String>>>,
     pub recorder: Arc<AudioRecorder>,
     pub hotkeys: Arc<HotkeyManager>,
     pub overlay: Arc<OverlayController>,
@@ -169,6 +171,7 @@ impl AppState {
             usage_history_store,
             sync_server: Arc::new(SyncServerManager::new()),
             sync_merge_lock: Arc::new(Mutex::new(())),
+            last_synced_at: Arc::new(Mutex::new(None)),
             recorder: Arc::new(AudioRecorder::new()),
             hotkeys: Arc::new(HotkeyManager::new()),
             overlay: Arc::new(OverlayController::new()),
@@ -246,6 +249,7 @@ impl AppState {
 
     fn sync_service_state(&self, app: &AppHandle) -> SyncServiceState {
         let app_clone = app.clone();
+        let last_synced_at = Arc::clone(&self.last_synced_at);
         SyncServiceState {
             dictionary: self.dictionary_store.clone(),
             usage_history: self.usage_history_store.clone(),
@@ -253,6 +257,9 @@ impl AppState {
             config: Arc::clone(&self.config),
             merge_lock: Arc::clone(&self.sync_merge_lock),
             on_sync_applied: Some(Arc::new(move || {
+                if let Ok(mut guard) = last_synced_at.lock() {
+                    *guard = Some(chrono::Utc::now().to_rfc3339());
+                }
                 let _ = app_clone.emit(DATA_UPDATED_EVENT_NAME, true);
             })),
         }
@@ -387,9 +394,20 @@ fn start_recording(app: &AppHandle) {
     let max_secs = cfg.max_recording_secs;
     let level_msg_default = base_recording_msg.clone();
 
+    let preferred_device = cfg.selected_mic_device.clone();
+    let vad_config = if cfg.vad_auto_stop_enabled && cfg.trigger_mode != crate::storage::TriggerMode::PushToTalk {
+        Some(crate::audio::VadAutoStopConfig {
+            silence_secs: cfg.vad_silence_secs,
+        })
+    } else {
+        None
+    };
+
     let start_res = state.recorder.start(
         session_id,
         max_secs,
+        preferred_device,
+        vad_config,
         move |level| {
             let st = app_for_level.state::<AppState>();
             if st.recording_session_id.load(Ordering::SeqCst) != session_id {
@@ -1007,6 +1025,11 @@ fn check_mic_status() -> MicStatus {
 }
 
 #[tauri::command]
+fn list_mic_devices() -> Vec<String> {
+    crate::audio::list_input_devices()
+}
+
+#[tauri::command]
 fn toggle_recording(app: AppHandle) {
     handle_toggle_recording(&app);
 }
@@ -1175,6 +1198,7 @@ fn get_sync_status(state: State<'_, AppState>) -> Result<SyncStatusInfo, String>
         .map(|t| mask_api_key(t.as_str()));
     let tailscale = detect_tailscale_status();
     let running_port = state.sync_server.running_port();
+    let last_synced_at = state.last_synced_at.lock().ok().and_then(|g| g.clone());
     Ok(SyncStatusInfo {
         server_running: running_port.is_some(),
         port: running_port.unwrap_or(cfg.sync_port),
@@ -1182,6 +1206,7 @@ fn get_sync_status(state: State<'_, AppState>) -> Result<SyncStatusInfo, String>
         token_masked,
         tailscale,
         device_id: cfg.device_id,
+        last_synced_at,
     })
 }
 
@@ -1341,6 +1366,7 @@ pub fn run() {
             delete_api_key,
             update_config,
             check_mic_status,
+            list_mic_devices,
             toggle_recording,
             cancel_recording,
             list_dictionary,
@@ -1398,6 +1424,7 @@ mod tests {
             usage_history_store: UsageHistoryStore::new(dir.path().to_path_buf()),
             sync_server: Arc::new(SyncServerManager::new()),
             sync_merge_lock: Arc::new(Mutex::new(())),
+            last_synced_at: Arc::new(Mutex::new(None)),
             recorder: Arc::new(AudioRecorder::new()),
             hotkeys: Arc::new(HotkeyManager::new()),
             overlay: Arc::new(OverlayController::new()),

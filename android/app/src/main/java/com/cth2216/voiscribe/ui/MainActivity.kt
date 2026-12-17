@@ -220,6 +220,7 @@ private fun VoiscribeRootScreen(
                     onSelectOverlayMode = vm::updateOverlayDisplayMode,
                     onToggleClipboardOnly = vm::updateClipboardOnlyMode,
                     onChangeMaxRecSec = vm::updateMaxRecordingSec,
+                    onChangeVadSettings = vm::updateVadSettings,
                     onChangeMonthlyLimit = vm::updateMonthlyBudgetLimitUsd,
                     onUpdateBlockedPackages = vm::updateBlockedPackages,
                     onReopenOnboarding = { forceOnboarding = true },

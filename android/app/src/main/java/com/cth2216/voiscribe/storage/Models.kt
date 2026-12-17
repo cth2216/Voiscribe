@@ -174,6 +174,8 @@ data class AppSettings(
     val overlayDisplayMode: OverlayDisplayMode = OverlayDisplayMode.AUTO_FOCUS,
     val clipboardOnlyMode: Boolean = false,
     val maxRecordingSec: Int = 180,
+    val vadAutoStopEnabled: Boolean = true,
+    val vadSilenceSecs: Float = 1.8f,
     val monthlyBudgetLimitUsd: Double = 10.0,
     val budgetWarnPercent: Int = 80,
     val saveHistory: Boolean = true,

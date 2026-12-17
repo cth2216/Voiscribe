@@ -29,6 +29,9 @@ export interface AppConfig {
   syncHistory: boolean;
   allowRemoteQr: boolean;
   deviceId: string;
+  vadAutoStopEnabled: boolean;
+  vadSilenceSecs: number;
+  selectedMicDevice: string | null;
 }
 
 export interface MicStatus {
@@ -198,6 +201,7 @@ export interface SyncStatusInfo {
   tokenMasked: string | null;
   tailscale: TailscaleStatus;
   deviceId: string;
+  lastSyncedAt: string | null;
 }
 
 export type OverlayPhase =

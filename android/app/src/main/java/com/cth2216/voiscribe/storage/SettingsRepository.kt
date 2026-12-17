@@ -33,6 +33,8 @@ class SettingsRepository(private val dataStore: DataStore<Preferences>) {
             overlayDisplayMode = OverlayDisplayMode.fromId(prefs[KEY_OVERLAY_DISPLAY_MODE]),
             clipboardOnlyMode = prefs[KEY_CLIPBOARD_ONLY_MODE] ?: false,
             maxRecordingSec = (prefs[KEY_MAX_RECORDING_SEC] ?: 180).coerceIn(30, 600),
+            vadAutoStopEnabled = prefs[KEY_VAD_AUTO_STOP_ENABLED] ?: true,
+            vadSilenceSecs = (prefs[KEY_VAD_SILENCE_SECS] ?: 1.8).toFloat().coerceIn(0.8f, 5.0f),
             monthlyBudgetLimitUsd = (prefs[KEY_MONTHLY_BUDGET_LIMIT_USD] ?: 10.0).coerceIn(0.5, 500.0),
             budgetWarnPercent = (prefs[KEY_BUDGET_WARN_PERCENT] ?: 80).coerceIn(10, 99),
             saveHistory = prefs[KEY_SAVE_HISTORY] ?: true,
@@ -76,6 +78,13 @@ class SettingsRepository(private val dataStore: DataStore<Preferences>) {
 
     suspend fun updateMaxRecordingSec(sec: Int) {
         dataStore.edit { it[KEY_MAX_RECORDING_SEC] = sec.coerceIn(30, 600) }
+    }
+
+    suspend fun updateVadSettings(enabled: Boolean, silenceSecs: Float) {
+        dataStore.edit {
+            it[KEY_VAD_AUTO_STOP_ENABLED] = enabled
+            it[KEY_VAD_SILENCE_SECS] = silenceSecs.coerceIn(0.8f, 5.0f).toDouble()
+        }
     }
 
     suspend fun updateMonthlyBudgetLimitUsd(limitUsd: Double) {
@@ -134,6 +143,8 @@ class SettingsRepository(private val dataStore: DataStore<Preferences>) {
         private val KEY_OVERLAY_DISPLAY_MODE = stringPreferencesKey("overlay_display_mode")
         private val KEY_CLIPBOARD_ONLY_MODE = booleanPreferencesKey("clipboard_only_mode")
         private val KEY_MAX_RECORDING_SEC = intPreferencesKey("max_recording_sec")
+        private val KEY_VAD_AUTO_STOP_ENABLED = booleanPreferencesKey("vad_auto_stop_enabled")
+        private val KEY_VAD_SILENCE_SECS = doublePreferencesKey("vad_silence_secs")
         private val KEY_MONTHLY_BUDGET_LIMIT_USD = doublePreferencesKey("monthly_budget_limit_usd")
         private val KEY_BUDGET_WARN_PERCENT = intPreferencesKey("budget_warn_percent")
         private val KEY_SAVE_HISTORY = booleanPreferencesKey("save_history")

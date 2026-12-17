@@ -525,6 +525,7 @@ fun SettingsTab(
     onSelectOverlayMode: (OverlayDisplayMode) -> Unit,
     onToggleClipboardOnly: (Boolean) -> Unit,
     onChangeMaxRecSec: (Int) -> Unit,
+    onChangeVadSettings: (Boolean, Float) -> Unit,
     onChangeMonthlyLimit: (Double) -> Unit,
     onUpdateBlockedPackages: (Set<String>) -> Unit,
     onReopenOnboarding: () -> Unit,
@@ -661,6 +662,29 @@ fun SettingsTab(
                     valueRange = 30f..600f,
                     steps = 18,
                 )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text("무음 감지 자동 종료 (VAD)", style = MaterialTheme.typography.bodyMedium)
+                    Switch(
+                        checked = state.settings.vadAutoStopEnabled,
+                        onCheckedChange = { onChangeVadSettings(it, state.settings.vadSilenceSecs) },
+                    )
+                }
+                if (state.settings.vadAutoStopEnabled) {
+                    Text(
+                        "발화 후 무음 대기 시간: ${String.format("%.1f", state.settings.vadSilenceSecs)}초",
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                    Slider(
+                        value = state.settings.vadSilenceSecs,
+                        onValueChange = { onChangeVadSettings(true, (it * 5f).roundToInt() / 5f) },
+                        valueRange = 0.8f..5.0f,
+                        steps = 20,
+                    )
+                }
                 Row(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalAlignment = Alignment.CenterVertically,

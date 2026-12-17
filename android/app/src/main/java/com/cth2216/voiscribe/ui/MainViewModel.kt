@@ -150,6 +150,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch { container.settingsRepository.updateMaxRecordingSec(sec) }
     }
 
+    fun updateVadSettings(enabled: Boolean, silenceSecs: Float) {
+        viewModelScope.launch { container.settingsRepository.updateVadSettings(enabled, silenceSecs) }
+    }
+
     fun updateMonthlyBudgetLimitUsd(limitUsd: Double) {
         viewModelScope.launch { container.settingsRepository.updateMonthlyBudgetLimitUsd(limitUsd) }
     }

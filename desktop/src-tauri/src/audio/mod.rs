@@ -5,7 +5,9 @@ pub use dsp::{
     compute_rms_f32, encode_wav_16khz_mono, f32_to_i16_pcm, mixdown_to_mono, resample_linear,
     trim_silence_vad, VadConfig, VadResult, TARGET_SAMPLE_RATE,
 };
-pub use recorder::{AudioRecorder, LevelUpdate, MicStatus, RecordedAudio};
+pub use recorder::{
+    list_input_devices, AudioRecorder, LevelUpdate, MicStatus, RecordedAudio, VadAutoStopConfig,
+};
 
 use thiserror::Error;
 

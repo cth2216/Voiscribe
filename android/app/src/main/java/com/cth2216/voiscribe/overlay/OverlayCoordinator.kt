@@ -249,6 +249,8 @@ object OverlayCoordinator {
             val started = mgr.start(
                 scope = scope,
                 maxRecordingSec = settings.maxRecordingSec,
+                vadAutoStopEnabled = settings.vadAutoStopEnabled,
+                vadSilenceSecs = settings.vadSilenceSecs,
                 onTick = { elapsed, countdown ->
                     _phase.value = DictationPhase.Recording(elapsedSec = elapsed, countdownSec = countdown)
                 },

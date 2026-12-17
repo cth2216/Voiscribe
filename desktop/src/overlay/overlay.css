@@ -58,6 +58,22 @@ body.overlay-body {
   background: #10b981;
 }
 
+@keyframes overlayDoneFadeOut {
+  0%,
+  45% {
+    opacity: 1;
+    transform: translateY(0);
+  }
+  100% {
+    opacity: 0;
+    transform: translateY(-4px);
+  }
+}
+
+.capsule.phase-done {
+  animation: overlayDoneFadeOut 500ms ease-out forwards;
+}
+
 .dot-error {
   background: #f59e0b;
 }

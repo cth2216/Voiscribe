@@ -132,11 +132,21 @@ export function SyncPanel({
                 : "중지됨"}
             </span>
             <span className="metric-sub">
-              {syncStatus.lastError ?? `기기 ID: ${syncStatus.deviceId.slice(0, 8)}…`}
+              {syncStatus.lastError ??
+                (syncStatus.lastSyncedAt
+                  ? `마지막 동기화: ${new Date(syncStatus.lastSyncedAt).toLocaleString("ko-KR")}`
+                  : `기기 ID: ${syncStatus.deviceId.slice(0, 8)}… · 대기 중`)}
             </span>
           </div>
         </div>
       )}
+
+      <div className="field-group">
+        <label className="field-label">양방향 동기화 항목</label>
+        <div className="muted-meta">
+          사용량·예상 결제액 (항상 ON) · 개인 사전 (항상 ON) · 입력 기록 ({config.syncHistory ? "ON" : "OFF"})
+        </div>
+      </div>
 
       <div className="field-group">
         <label className="field-label">동기화 포트 (기본 18420)</label>
@@ -247,7 +257,7 @@ export function SyncPanel({
           </li>
           <li>
             사용량 이벤트는 고유 <code>eventId</code>로 중복 없이 합산되어
-            PC+Android 월 $10 하드 캡을 정확히 유지합니다.
+            PC+Android 월 예산 한도를 정확히 유지합니다.
           </li>
         </ul>
       </div>

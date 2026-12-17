@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">voiscribe</string>
-    <string name="accessibility_service_label">voiscribe 입력창 자동 감지 및 입력</string>
+    <string name="app_name">Voiscribe</string>
+    <string name="accessibility_service_label">Voiscribe 입력창 자동 감지 및 입력</string>
     <string name="accessibility_service_description">일반 입력창에 커서가 있을 때 플로팅 마이크 아이콘을 표시하고 변환된 문장을 자동으로 입력합니다. 비밀번호 입력창과 금융·보안 앱에서는 자동으로 차단됩니다.</string>
-    <string name="quick_tile_label">voiscribe 아이콘</string>
+    <string name="quick_tile_label">Voiscribe 아이콘</string>
     <string name="qr_scanner_title">Tailscale 페어링 QR 스캔</string>
 </resources>

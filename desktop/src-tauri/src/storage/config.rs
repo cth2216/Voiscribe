@@ -245,6 +245,12 @@ pub struct AppConfig {
     pub allow_remote_qr: bool,
     #[serde(default = "default_device_id")]
     pub device_id: String,
+    #[serde(default = "default_vad_auto_stop_enabled")]
+    pub vad_auto_stop_enabled: bool,
+    #[serde(default = "default_vad_silence_secs")]
+    pub vad_silence_secs: f32,
+    #[serde(default)]
+    pub selected_mic_device: Option<String>,
 }
 
 fn default_hotkey() -> String {
@@ -279,6 +285,14 @@ fn default_device_id() -> String {
     Uuid::new_v4().to_string()
 }
 
+fn default_vad_auto_stop_enabled() -> bool {
+    true
+}
+
+fn default_vad_silence_secs() -> f32 {
+    1.8
+}
+
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
@@ -297,6 +311,9 @@ impl Default for AppConfig {
             sync_history: default_sync_history(),
             allow_remote_qr: false,
             device_id: default_device_id(),
+            vad_auto_stop_enabled: default_vad_auto_stop_enabled(),
+            vad_silence_secs: default_vad_silence_secs(),
+            selected_mic_device: None,
         }
     }
 }
@@ -327,6 +344,17 @@ impl AppConfig {
         } else {
             self.device_id = self.device_id.trim().to_string();
         }
+        if !self.vad_silence_secs.is_finite() {
+            self.vad_silence_secs = default_vad_silence_secs();
+        } else {
+            self.vad_silence_secs = self.vad_silence_secs.clamp(0.8, 5.0);
+        }
+        self.selected_mic_device = self
+            .selected_mic_device
+            .and_then(|s| {
+                let t = s.trim().to_string();
+                if t.is_empty() { None } else { Some(t) }
+            });
         self.app_rules = self
             .app_rules
             .into_iter()

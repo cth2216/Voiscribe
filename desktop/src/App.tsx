@@ -94,6 +94,7 @@ export function App() {
     [],
   );
   const [syncStatus, setSyncStatus] = useState<SyncStatusInfo | null>(null);
+  const [micDevices, setMicDevices] = useState<string[]>([]);
 
   const [apiKeyInput, setApiKeyInput] = useState("");
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
@@ -110,16 +111,18 @@ export function App() {
 
   const refreshAllData = useCallback(async () => {
     try {
-      const [snap, hist, dict, sync] = await Promise.all([
+      const [snap, hist, dict, sync, devices] = await Promise.all([
         invoke<AppSnapshot>("get_app_snapshot"),
         invoke<HistoryItem[]>("list_history"),
         invoke<DictionaryEntry[]>("list_dictionary"),
         invoke<SyncStatusInfo>("get_sync_status"),
+        invoke<string[]>("list_mic_devices"),
       ]);
       setSnapshot(snap);
       setHistoryItems(hist);
       setDictionaryEntries(dict);
       setSyncStatus(sync);
+      setMicDevices(devices);
     } catch (err) {
       setErrorMessage(String(err));
     }
@@ -221,10 +224,12 @@ export function App() {
 
   const handleRefreshMic = async () => {
     try {
-      const micStatus = await invoke<AppSnapshot["micStatus"]>(
-        "check_mic_status",
-      );
+      const [micStatus, devices] = await Promise.all([
+        invoke<AppSnapshot["micStatus"]>("check_mic_status"),
+        invoke<string[]>("list_mic_devices"),
+      ]);
       setSnapshot((prev) => (prev ? { ...prev, micStatus } : prev));
+      setMicDevices(devices);
     } catch (err) {
       setErrorMessage(String(err));
     }
@@ -650,6 +655,86 @@ export function App() {
                 }
                 className="range-slider"
               />
+            </div>
+
+            <div className="field-group">
+              <div className="duration-header">
+                <label className="field-label" htmlFor="mic-device-select">
+                  마이크 입력 장치
+                </label>
+                <button
+                  type="button"
+                  className="btn-ghost btn-sm"
+                  onClick={() => void handleRefreshMic()}
+                >
+                  장치 새로고침
+                </button>
+              </div>
+              <select
+                id="mic-device-select"
+                className="text-input"
+                value={config.selectedMicDevice ?? ""}
+                onChange={(e) =>
+                  void persistConfig({
+                    ...config,
+                    selectedMicDevice: e.target.value || null,
+                  })
+                }
+              >
+                <option value="">시스템 기본 마이크 (자동)</option>
+                {micDevices.map((dev) => (
+                  <option key={dev} value={dev}>
+                    {dev}
+                  </option>
+                ))}
+              </select>
+              {config.selectedMicDevice &&
+                micDevices.length > 0 &&
+                !micDevices.includes(config.selectedMicDevice) && (
+                  <p className="hint-text">
+                    선택한 마이크({config.selectedMicDevice})가 현재 연결되어 있지 않아 시스템 기본 마이크로 자동 전환됩니다.
+                  </p>
+                )}
+            </div>
+
+            <div className="field-group">
+              <label className="toggle-label">
+                <input
+                  type="checkbox"
+                  checked={config.vadAutoStopEnabled}
+                  onChange={(e) =>
+                    void persistConfig({
+                      ...config,
+                      vadAutoStopEnabled: e.target.checked,
+                    })
+                  }
+                />
+                <span>토글 녹음 중 무음 감지 시 자동 종료 (VAD)</span>
+              </label>
+              {config.vadAutoStopEnabled && (
+                <div style={{ marginTop: "8px" }}>
+                  <div className="duration-header">
+                    <span className="muted-meta">발화 후 무음 대기 시간</span>
+                    <span className="duration-value">
+                      {config.vadSilenceSecs.toFixed(1)}초
+                    </span>
+                  </div>
+                  <input
+                    type="range"
+                    min={0.8}
+                    max={5.0}
+                    step={0.2}
+                    value={config.vadSilenceSecs}
+                    onChange={(e) =>
+                      void persistConfig({
+                        ...config,
+                        vadSilenceSecs: Number(e.target.value),
+                      })
+                    }
+                    className="range-slider"
+                  />
+                </div>
+              )}
             </div>
 
             <div className="field-group">

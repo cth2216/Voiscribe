@@ -98,6 +98,8 @@ class AudioRecorderManager(private val context: Context) {
     fun start(
         scope: CoroutineScope,
         maxRecordingSec: Int,
+        vadAutoStopEnabled: Boolean = false,
+        vadSilenceSecs: Float = 1.8f,
         onTick: (elapsedSec: Int, countdownSec: Int?) -> Unit,
         onMaxDurationReached: () -> Unit,
     ): Result<Unit> {
@@ -135,12 +137,30 @@ class AudioRecorderManager(private val context: Context) {
 
             monitorJob?.cancel()
             monitorJob = scope.launch(Dispatchers.Default) {
+                var speechDetected = false
+                var silenceStartedAtMs: Long? = null
+                val vadSilenceMs = (vadSilenceSecs.coerceIn(0.8f, 5.0f) * 1000f).toLong()
+                val speechThreshold = 700
+
                 while (isActive && isRecording) {
                     val amp = runCatching { recorder?.maxAmplitude ?: 0 }.getOrDefault(0)
                     peakAmplitude = max(peakAmplitude, amp)
-                    val elapsedSec = ((System.currentTimeMillis() - startedAtMs) / 1000L).toInt()
+                    val now = System.currentTimeMillis()
+                    val elapsedSec = ((now - startedAtMs) / 1000L).toInt()
                     val countdown = AudioSafetyRules.computeCountdownRemaining(elapsedSec, safeMaxSec)
                     onTick(elapsedSec, countdown)
+                    if (vadAutoStopEnabled) {
+                        if (amp >= speechThreshold) {
+                            speechDetected = true
+                            silenceStartedAtMs = null
+                        } else if (speechDetected) {
+                            val silStart = silenceStartedAtMs ?: now.also { silenceStartedAtMs = it }
+                            if (now - silStart >= vadSilenceMs) {
+                                onMaxDurationReached()
+                                break
+                            }
+                        }
+                    }
                     if (elapsedSec >= safeMaxSec) {
                         onMaxDurationReached()
                         break

@@ -7,7 +7,7 @@ use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, Runtime, WebviewWindo
 
 pub const OVERLAY_WINDOW_LABEL: &str = "overlay";
 pub const OVERLAY_EVENT_NAME: &str = "voiscribe://overlay-state";
-pub const DONE_HIDE_DELAY_MS: u64 = 800;
+pub const DONE_HIDE_DELAY_MS: u64 = 520;
 pub const ERROR_HIDE_DELAY_MS: u64 = 3_500;
 
 #[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
