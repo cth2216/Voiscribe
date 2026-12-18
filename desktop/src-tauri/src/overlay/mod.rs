@@ -90,7 +90,21 @@ impl OverlayController {
                     tokio::time::sleep(Duration::from_millis(delay_ms)).await;
                     if gen_ref.load(Ordering::SeqCst) == gen {
                         if let Some(w) = app_handle.get_webview_window(OVERLAY_WINDOW_LABEL) {
-                            let _ = w.hide();
+                            let _ = w.emit(
+                                OVERLAY_EVENT_NAME,
+                                &OverlayStatePayload {
+                                    phase: OverlayPhase::Hidden,
+                                    message: String::new(),
+                                    rms: 0.0,
+                                    elapsed_secs: 0.0,
+                                    remaining_secs: 0,
+                                    countdown_active: false,
+                                },
+                            );
+                            tokio::time::sleep(Duration::from_millis(200)).await;
+                            if gen_ref.load(Ordering::SeqCst) == gen {
+                                let _ = w.hide();
+                            }
                         }
                     }
                 });

@@ -291,19 +291,42 @@ export default function SettingsApp() {
     }
   };
 
+  const persistInstantPatch = async (patch: Partial<AppConfig>) => {
+    if (!snapshot) return;
+    try {
+      const nextSaved = { ...snapshot.config, ...patch };
+      const res = await invoke<ConfigUpdateResponse>("update_config", {
+        config: nextSaved,
+      });
+      setSnapshot((prev) => (prev ? { ...prev, config: res.config } : prev));
+      setDraft((prev) => (prev ? { ...prev, ...patch } : prev));
+      setNotice(res.hotkeyWarning ?? "설정이 즉시 적용되었습니다.");
+    } catch (err) {
+      setNotice(err instanceof Error ? err.message : String(err));
+    }
+  };
+
   const handleSaveApiKey = async () => {
     const key = apiKeyInput.trim();
     if (!key) return;
-    await invoke("save_api_key", { apiKey: key });
-    setApiKeyInput("");
-    await loadSnapshot(false);
-    setNotice("API 키가 저장되었습니다.");
+    try {
+      await invoke("save_api_key", { apiKey: key });
+      setApiKeyInput("");
+      await loadSnapshot(false);
+      setNotice("API 키가 저장되었습니다.");
+    } catch (err) {
+      setNotice(err instanceof Error ? err.message : String(err));
+    }
   };
 
   const handleDeleteApiKey = async () => {
-    await invoke("delete_api_key");
-    await loadSnapshot(false);
-    setNotice("API 키가 삭제되었습니다.");
+    try {
+      await invoke("delete_api_key");
+      await loadSnapshot(false);
+      setNotice("API 키가 삭제되었습니다.");
+    } catch (err) {
+      setNotice(err instanceof Error ? err.message : String(err));
+    }
   };
 
   return (
@@ -430,6 +453,13 @@ export default function SettingsApp() {
                         ? micStatus.deviceName ?? "시스템 기본 마이크"
                         : "연결된 마이크 없음 (기본 마이크로 안전 전환)"}
                     </span>
+                    {draft.selectedMicDevice &&
+                      micStatus.deviceName &&
+                      micStatus.deviceName !== draft.selectedMicDevice && (
+                        <span className="error-text">
+                          선택한 마이크({draft.selectedMicDevice})가 분리되어 시스템 기본 마이크({micStatus.deviceName})로 폴백되었습니다.
+                        </span>
+                      )}
                   </div>
 
                   <div className="field-row">
@@ -661,6 +691,46 @@ export default function SettingsApp() {
                       }
                     />
                   </div>
+                  <div className="field-row">
+                    <label htmlFor="budget-warn">예산 경고 비율 (%)</label>
+                    <input
+                      id="budget-warn"
+                      type="number"
+                      min={10}
+                      max={100}
+                      value={draft.budgetWarnPercent}
+                      onChange={(e) =>
+                        updateDraft({
+                          budgetWarnPercent: Math.min(
+                            100,
+                            Math.max(10, Number(e.target.value) || 80),
+                          ),
+                        })
+                      }
+                    />
+                  </div>
+                  {snapshot.dashboardError && (
+                    <div className="warning-banner">
+                      <span>{snapshot.dashboardError}</span>
+                      <button
+                        type="button"
+                        className="btn-secondary"
+                        onClick={async () => {
+                          try {
+                            await invoke("recover_usage_storage");
+                            await loadSnapshot(false);
+                            setNotice("사용량 저장소를 복구했습니다.");
+                          } catch (err) {
+                            setNotice(
+                              err instanceof Error ? err.message : String(err),
+                            );
+                          }
+                        }}
+                      >
+                        저장소 복구
+                      </button>
+                    </div>
+                  )}
                   <UsageDashboard
                     stats={snapshot.dashboard}
                     onResetStats={async () => {
@@ -721,7 +791,7 @@ export default function SettingsApp() {
                     items={historyItems}
                     saveHistory={draft.saveHistory}
                     onToggleSaveHistory={async (enabled: boolean) => {
-                      await persistConfig({ ...draft, saveHistory: enabled });
+                      await persistInstantPatch({ saveHistory: enabled });
                     }}
                     onCopyText={async (text: string) => {
                       await invoke("copy_text_to_clipboard", { text });
@@ -749,7 +819,7 @@ export default function SettingsApp() {
                       setSyncStatus(s);
                     }}
                     onUpdateConfig={async (patch) => {
-                      await persistConfig({ ...draft, ...patch });
+                      await persistInstantPatch(patch);
                     }}
                     onRegenerateToken={async () => {
                       await invoke("regenerate_sync_token_cmd");

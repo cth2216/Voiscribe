@@ -64,7 +64,7 @@ desktop.ini
 *.swp
 
 # External AI design skills & hooks (local only)
-.agent/
-.agents/
-.kiro/
-.codex/
+.agent/skills/
+.agents/hooks.json
+.kiro/skills/
+.codex/hooks.json

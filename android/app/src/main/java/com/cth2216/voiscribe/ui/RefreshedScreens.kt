@@ -5,6 +5,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.provider.Settings
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -227,6 +228,10 @@ fun SettingsHubScreen(
     var selectedCategory by remember { mutableStateOf<SettingsCategory?>(null) }
     val context = LocalContext.current
 
+    BackHandler(enabled = selectedCategory != null) {
+        selectedCategory = null
+    }
+
     Scaffold(
         topBar = {
             TopAppBar(
@@ -285,8 +290,25 @@ fun SettingsHubScreen(
             ) {
                 when (cat) {
                     SettingsCategory.GENERAL -> {
-                        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .verticalScroll(rememberScrollState())
+                                .padding(16.dp),
+                            verticalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
                             Text("테마는 시스템 설정(라이트/다크 모드)을 자동으로 따릅니다.", style = MaterialTheme.typography.bodyMedium)
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text("클립보드 전용 모드")
+                                Switch(
+                                    checked = state.settings.clipboardOnlyMode,
+                                    onCheckedChange = { vm.updateClipboardOnlyMode(it) },
+                                )
+                            }
                             OutlinedButton(onClick = onReplayOnboarding) {
                                 Text("온보딩 안내 다시 보기")
                             }
@@ -297,9 +319,30 @@ fun SettingsHubScreen(
                             context,
                             Manifest.permission.RECORD_AUDIO,
                         ) == PackageManager.PERMISSION_GRANTED
-                        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                        var maxRecInput by remember(state.settings.maxRecordingSec) {
+                            mutableStateOf(state.settings.maxRecordingSec.toString())
+                        }
+                        var vadSilenceInput by remember(state.settings.vadSilenceSecs) {
+                            mutableStateOf(state.settings.vadSilenceSecs.toString())
+                        }
+                        Column(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .verticalScroll(rememberScrollState())
+                                .padding(16.dp),
+                            verticalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
                             StatusRow("현재 입력 장치", "시스템 기본 마이크 (Android OS 관리)")
                             StatusRow("마이크 권한", if (micGranted) "허용됨" else "거부됨")
+                            OutlinedTextField(
+                                value = maxRecInput,
+                                onValueChange = { v ->
+                                    maxRecInput = v
+                                    v.toIntOrNull()?.let { vm.updateMaxRecordingSec(it.coerceIn(10, 600)) }
+                                },
+                                label = { Text("최대 녹음 시간 (초)") },
+                                modifier = Modifier.fillMaxWidth(),
+                            )
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -313,10 +356,32 @@ fun SettingsHubScreen(
                                     },
                                 )
                             }
+                            if (state.settings.vadAutoStopEnabled) {
+                                OutlinedTextField(
+                                    value = vadSilenceInput,
+                                    onValueChange = { v ->
+                                        vadSilenceInput = v
+                                        v.toFloatOrNull()?.let {
+                                            vm.updateVadSettings(true, it.coerceIn(1f, 30f))
+                                        }
+                                    },
+                                    label = { Text("VAD 무음 대기 시간 (초)") },
+                                    modifier = Modifier.fillMaxWidth(),
+                                )
+                            }
                         }
                     }
                     SettingsCategory.FLOATING_BUTTON -> {
-                        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        var blockedInput by remember(state.settings.blockedPackages) {
+                            mutableStateOf(state.settings.blockedPackages.joinToString("\n"))
+                        }
+                        Column(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .verticalScroll(rememberScrollState())
+                                .padding(16.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
                             Text("플로팅 버튼 표시 모드", style = MaterialTheme.typography.titleSmall)
                             OverlayDisplayMode.entries.forEach { mode ->
                                 Row(
@@ -331,6 +396,20 @@ fun SettingsHubScreen(
                                     )
                                     Text(mode.name)
                                 }
+                            }
+                            Spacer(modifier = Modifier.height(8.dp))
+                            OutlinedTextField(
+                                value = blockedInput,
+                                onValueChange = { blockedInput = it },
+                                label = { Text("차단 앱 패키지 (줄바꿈 구분)") },
+                                modifier = Modifier.fillMaxWidth(),
+                                minLines = 3,
+                            )
+                            Button(onClick = {
+                                val pkgs = blockedInput.lines().map { it.trim() }.filter { it.isNotEmpty() }.toSet()
+                                vm.updateBlockedPackages(pkgs)
+                            }) {
+                                Text("차단 앱 저장")
                             }
                         }
                     }
@@ -396,7 +475,16 @@ fun SettingsHubScreen(
                     }
                     SettingsCategory.API_CONNECTION -> {
                         var apiKeyInput by remember { mutableStateOf("") }
-                        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                        var budgetInput by remember(state.settings.monthlyBudgetLimitUsd) {
+                            mutableStateOf(state.settings.monthlyBudgetLimitUsd.toString())
+                        }
+                        Column(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .verticalScroll(rememberScrollState())
+                                .padding(16.dp),
+                            verticalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
                             StatusRow("API 키 상태", if (state.hasApiKey) "키 저장됨 (${state.maskedApiKey})" else "미설정")
                             OutlinedTextField(
                                 value = apiKeyInput,
@@ -412,6 +500,23 @@ fun SettingsHubScreen(
                                 }
                             }) {
                                 Text("저장")
+                            }
+                            HorizontalDivider()
+                            OutlinedTextField(
+                                value = budgetInput,
+                                onValueChange = { v ->
+                                    budgetInput = v
+                                    v.toDoubleOrNull()?.let {
+                                        vm.updateMonthlyBudgetLimitUsd(it.coerceIn(1.0, 1000.0))
+                                    }
+                                },
+                                label = { Text("월 예산 한도 (USD)") },
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                            if (state.storageCorruptMessage != null) {
+                                OutlinedButton(onClick = { vm.recoverCorruptUsageFiles() }) {
+                                    Text("손상된 사용량 저장소 복구")
+                                }
                             }
                         }
                     }
