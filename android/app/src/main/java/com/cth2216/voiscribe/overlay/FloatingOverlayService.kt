@@ -1,7 +1,10 @@
 package com.cth2216.voiscribe.overlay
 
+import android.animation.ObjectAnimator
+import android.animation.ValueAnimator
 import android.app.Service
 import android.content.Intent
+import android.content.res.ColorStateList
 import android.graphics.Color
 import android.graphics.PixelFormat
 import android.graphics.drawable.GradientDrawable
@@ -13,9 +16,9 @@ import android.view.MotionEvent
 import android.view.View
 import android.view.ViewConfiguration
 import android.view.WindowManager
+import android.widget.FrameLayout
 import android.widget.ImageView
-import android.widget.LinearLayout
-import android.widget.TextView
+import android.widget.ProgressBar
 import com.cth2216.voiscribe.R
 import com.cth2216.voiscribe.VoiscribeAppContainer
 import kotlin.math.abs
@@ -36,7 +39,8 @@ class FloatingOverlayService : Service() {
     private lateinit var windowManager: WindowManager
     private var overlayView: View? = null
     private var iconView: ImageView? = null
-    private var statusLabel: TextView? = null
+    private var processingSpinner: ProgressBar? = null
+    private var pulseAnimator: ObjectAnimator? = null
     private var pillBackground: GradientDrawable? = null
     private var layoutParams: WindowManager.LayoutParams? = null
     private var phaseJob: Job? = null
@@ -69,49 +73,39 @@ class FloatingOverlayService : Service() {
         if (overlayView != null) return
 
         val density = resources.displayMetrics.density
+        val overlaySize = (48 * density).toInt()
         val bg = GradientDrawable().apply {
-            shape = GradientDrawable.RECTANGLE
-            cornerRadius = 28f * density
+            shape = GradientDrawable.OVAL
             setColor(COLOR_IDLE)
             setStroke((1.5f * density).toInt(), COLOR_BORDER_IDLE)
         }
         pillBackground = bg
 
-        val iconSize = (32 * density).toInt()
+        val iconSize = (42 * density).toInt()
         val icon = ImageView(this).apply {
             setImageResource(R.drawable.ic_launcher_foreground)
             scaleType = ImageView.ScaleType.FIT_CENTER
             contentDescription = "Voiscribe"
-            layoutParams = LinearLayout.LayoutParams(iconSize, iconSize)
+            layoutParams = FrameLayout.LayoutParams(iconSize, iconSize, Gravity.CENTER)
         }
         iconView = icon
 
-        val label = TextView(this).apply {
-            setTextColor(Color.WHITE)
-            textSize = 13f
-            gravity = Gravity.CENTER_VERTICAL
+        val spinnerSize = (44 * density).toInt()
+        val spinner = ProgressBar(this).apply {
+            isIndeterminate = true
+            indeterminateTintList = ColorStateList.valueOf(COLOR_PROCESSING_RING)
             visibility = View.GONE
-            setPadding(
-                (6 * density).toInt(),
-                0,
-                (4 * density).toInt(),
-                0,
-            )
+            layoutParams = FrameLayout.LayoutParams(spinnerSize, spinnerSize, Gravity.CENTER)
         }
-        statusLabel = label
+        processingSpinner = spinner
 
-        val padH = (8 * density).toInt()
-        val padV = (8 * density).toInt()
-        val root = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER
+        val pad = (2 * density).toInt()
+        val root = FrameLayout(this).apply {
             background = bg
             elevation = 8f * density
-            minimumWidth = (48 * density).toInt()
-            minimumHeight = (48 * density).toInt()
-            setPadding(padH, padV, padH, padV)
+            setPadding(pad, pad, pad, pad)
             addView(icon)
-            addView(label)
+            addView(spinner)
         }
 
         val overlayType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -122,8 +116,8 @@ class FloatingOverlayService : Service() {
         }
 
         val params = WindowManager.LayoutParams(
-            WindowManager.LayoutParams.WRAP_CONTENT,
-            WindowManager.LayoutParams.WRAP_CONTENT,
+            overlaySize,
+            overlaySize,
             overlayType,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                 WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
@@ -210,59 +204,73 @@ class FloatingOverlayService : Service() {
         phaseJob = scope.launch {
             val density = resources.displayMetrics.density
             OverlayCoordinator.phase.collect { phase ->
-                val label = statusLabel ?: return@collect
                 val bg = pillBackground ?: return@collect
+                val root = overlayView ?: return@collect
+                val spinner = processingSpinner ?: return@collect
+
                 when (phase) {
                     is DictationPhase.Idle -> {
+                        stopPulse(root)
+                        spinner.visibility = View.GONE
                         bg.setColor(COLOR_IDLE)
                         bg.setStroke((1.5f * density).toInt(), COLOR_BORDER_IDLE)
-                        label.visibility = View.GONE
                     }
                     is DictationPhase.Recording -> {
+                        spinner.visibility = View.GONE
                         bg.setColor(COLOR_IDLE)
-                        bg.setStroke((2.5f * density).toInt(), COLOR_RECORDING_RING)
-                        val min = phase.elapsedSec / 60
-                        val sec = phase.elapsedSec % 60
-                        val timeText = String.format("%d:%02d", min, sec)
-                        label.text = if (phase.countdownSec != null) {
-                            "$timeText (-${phase.countdownSec}s)"
-                        } else {
-                            timeText
-                        }
-                        label.visibility = View.VISIBLE
+                        bg.setStroke((3f * density).toInt(), COLOR_RECORDING_RING)
+                        startPulse(root)
                     }
                     is DictationPhase.Processing -> {
+                        stopPulse(root)
+                        spinner.visibility = View.VISIBLE
                         bg.setColor(COLOR_IDLE)
                         bg.setStroke((2.5f * density).toInt(), COLOR_PROCESSING_RING)
-                        label.text = "변환 중"
-                        label.visibility = View.VISIBLE
                     }
                     is DictationPhase.Done -> {
-                        bg.setColor(COLOR_DONE)
-                        bg.setStroke(0, Color.TRANSPARENT)
-                        label.text = "✓ ${phase.summary}"
-                        label.visibility = View.VISIBLE
+                        stopPulse(root)
+                        spinner.visibility = View.GONE
+                        bg.setColor(COLOR_DONE_TINT)
+                        bg.setStroke((3f * density).toInt(), COLOR_DONE)
                     }
                     is DictationPhase.Error -> {
-                        bg.setColor(COLOR_ERROR)
-                        bg.setStroke(0, Color.TRANSPARENT)
-                        label.text = "⚠ 오류"
-                        label.visibility = View.VISIBLE
+                        stopPulse(root)
+                        spinner.visibility = View.GONE
+                        bg.setColor(COLOR_ERROR_TINT)
+                        bg.setStroke((3f * density).toInt(), COLOR_ERROR_RING)
                     }
                 }
             }
         }
     }
 
+    private fun startPulse(target: View) {
+        if (pulseAnimator?.isRunning == true) return
+        pulseAnimator = ObjectAnimator.ofFloat(target, View.ALPHA, 1f, 0.72f).apply {
+            duration = 650L
+            repeatMode = ValueAnimator.REVERSE
+            repeatCount = ValueAnimator.INFINITE
+            start()
+        }
+    }
+
+    private fun stopPulse(target: View) {
+        pulseAnimator?.cancel()
+        pulseAnimator = null
+        target.alpha = 1f
+    }
+
     private fun removeOverlay() {
         phaseJob?.cancel()
         phaseJob = null
+        pulseAnimator?.cancel()
+        pulseAnimator = null
         overlayView?.let { v ->
             runCatching { windowManager.removeView(v) }
         }
         overlayView = null
         iconView = null
-        statusLabel = null
+        processingSpinner = null
         pillBackground = null
         layoutParams = null
         stopSelf()
@@ -285,6 +293,8 @@ class FloatingOverlayService : Service() {
         private val COLOR_RECORDING_RING = Color.parseColor("#F59E0B")
         private val COLOR_PROCESSING_RING = Color.parseColor("#35D0BA")
         private val COLOR_DONE = Color.parseColor("#0E7C72")
-        private val COLOR_ERROR = Color.parseColor("#7F1D1D")
+        private val COLOR_DONE_TINT = Color.parseColor("#132A2E")
+        private val COLOR_ERROR_RING = Color.parseColor("#EF4444")
+        private val COLOR_ERROR_TINT = Color.parseColor("#2A1519")
     }
 }

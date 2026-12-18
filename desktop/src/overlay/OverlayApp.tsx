@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 
+import voscribeIcon from "../assets/voscribe-icon.svg";
 import type { OverlayStatePayload } from "../types";
 
 const INITIAL_STATE: OverlayStatePayload = {
@@ -18,6 +19,29 @@ function formatTime(secs: number): string {
   const m = Math.floor(total / 60);
   const s = total % 60;
   return `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
+}
+
+function getCompactMessage(state: OverlayStatePayload): string {
+  switch (state.phase) {
+    case "recording":
+      return "녹음 중";
+    case "transcribing":
+      return "변환 중";
+    case "polishing":
+      return "교정 중";
+    case "done":
+      return "완료";
+    case "error":
+      if (
+        state.message.includes("음성이 감지되지") ||
+        state.message.includes("음성 없음")
+      ) {
+        return "음성 없음";
+      }
+      return "오류";
+    default:
+      return "";
+  }
 }
 
 export function OverlayApp() {
@@ -60,11 +84,11 @@ export function OverlayApp() {
       role="status"
       aria-live="polite"
     >
-      <img src="/voscribe-icon.svg" alt="" className="capsule-icon" />
+      <img src={voscribeIcon} alt="" className="capsule-icon" />
       <span className={`status-dot dot-${state.phase}`} />
       <div className="capsule-body">
         <div className="capsule-top">
-          <span className="capsule-message">{state.message}</span>
+          <span className="capsule-message">{getCompactMessage(state)}</span>
           {state.phase === "recording" && (
             <span
               className={`capsule-time ${state.countdownActive ? "countdown" : ""}`}
