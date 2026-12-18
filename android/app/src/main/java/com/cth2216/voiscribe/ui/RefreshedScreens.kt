@@ -72,7 +72,7 @@ enum class SettingsCategory(val title: String, val subtitle: String) {
     DICTIONARY("개인 사전", "단어 추가·수정·삭제 및 가져오기/내보내기"),
     HISTORY("입력 기록", "기록 목록, 삭제 및 저장 여부"),
     SYNC("동기화", "Tailscale 동기화 및 기기 페어링"),
-    ABOUT("정보", "앱 버전, Voscribe 브랜드 및 라이선스"),
+    ABOUT("정보", "앱 버전, Voiscribe 브랜드 및 라이선스"),
 }
 
 @Composable
@@ -121,12 +121,12 @@ fun MainStatusScreen(
             ) {
                 Image(
                     painter = painterResource(id = R.drawable.voscribe_logo),
-                    contentDescription = "Voscribe",
+                    contentDescription = "Voiscribe",
                     modifier = Modifier.size(36.dp),
                 )
                 Column {
                     Text(
-                        text = "Voscribe",
+                        text = "Voiscribe",
                         style = MaterialTheme.typography.titleLarge,
                         fontWeight = FontWeight.Bold,
                     )
@@ -235,7 +235,7 @@ fun SettingsHubScreen(
     Scaffold(
         topBar = {
             TopAppBar(
-                title = { Text(selectedCategory?.title ?: "Voscribe 설정") },
+                title = { Text(selectedCategory?.title ?: "Voiscribe 설정") },
                 navigationIcon = {
                     IconButton(onClick = {
                         if (selectedCategory != null) {
@@ -562,11 +562,11 @@ fun SettingsHubScreen(
                             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                                 Image(
                                     painter = painterResource(id = R.drawable.voscribe_logo),
-                                    contentDescription = "Voscribe",
+                                    contentDescription = "Voiscribe",
                                     modifier = Modifier.size(40.dp),
                                 )
                                 Column {
-                                    Text("Voscribe", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                                    Text("Voiscribe", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
                                     Text("Android 음성 입력 도구", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                                 }
                             }

@@ -1295,7 +1295,7 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
 
     let mut builder = TrayIconBuilder::new()
         .menu(&menu)
-        .tooltip("Voscribe — 음성 입력")
+        .tooltip("Voiscribe — 음성 입력")
         .on_menu_event(|app, event| match event.id.as_ref() {
             "open_settings" => {
                 let _ = open_settings_window(app.clone());
@@ -1337,7 +1337,7 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
 }
 
 #[tauri::command]
-fn open_settings_window(app: AppHandle) -> Result<(), String> {
+async fn open_settings_window(app: AppHandle) -> Result<(), String> {
     if let Some(win) = app.get_webview_window("settings") {
         let _ = win.unminimize();
         let _ = win.show();
@@ -1347,9 +1347,9 @@ fn open_settings_window(app: AppHandle) -> Result<(), String> {
     tauri::WebviewWindowBuilder::new(
         &app,
         "settings",
-        tauri::WebviewUrl::App("index.html?window=settings".into()),
+        tauri::WebviewUrl::App("settings.html".into()),
     )
-    .title("Voscribe 설정")
+    .title("Voiscribe 설정")
     .inner_size(840.0, 620.0)
     .min_inner_size(680.0, 500.0)
     .resizable(true)

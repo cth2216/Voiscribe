@@ -1,4 +1,4 @@
-Voscribe brand assets
+Voiscribe brand assets
 
 Icon: V Mic
 - White microphone capsule above a Signal Mint V.
@@ -6,7 +6,7 @@ Icon: V Mic
 - Keep the symbol simple. Do not add waveform bars, speech bubbles, gradients, shadows, or extra decoration.
 
 Colors
-- Voscribe Teal #0E7C72: primary buttons, selected states, key emphasis.
+- Voiscribe Teal #0E7C72: primary buttons, selected states, key emphasis.
 - Signal Mint #35D0BA: icon V, voice waveform, dark-mode accent.
 - Ink #101828: text and icon base.
 - Warm Paper #F7F5F0: light-mode background.

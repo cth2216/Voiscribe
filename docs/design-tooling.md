@@ -1,4 +1,4 @@
-# Voscribe Design Tooling & Reference Record
+# Voiscribe Design Tooling & Reference Record
 
 ## 1. Reference Repositories
 - **`VoltAgent/awesome-design-md`** (MIT License)
@@ -10,7 +10,7 @@
 - **`nextlevelbuilder/ui-ux-pro-max-skill`** (MIT License)
   - **Scope**: Antigravity project-only (`.agent/skills/ui-ux-pro-max/`). Not installed for Kiro, Codex, or globally.
   - **Install command**: `npx --yes uipro-cli init --ai antigravity`
-  - **Usage**: Initial typography and layout density exploration only. Fixed Voscribe brand colors were never altered.
+  - **Usage**: Initial typography and layout density exploration only. Fixed Voiscribe brand colors were never altered.
 - **`pbakaus/impeccable`** (Apache-2.0 License)
   - **Scope**: Project-only for Antigravity (`.agent/`), Kiro (`.kiro/`), and Codex (`.agents/`, `.codex/`). Not installed globally.
   - **Install command**: `npx --yes impeccable install --providers=antigravity,kiro,codex --project --yes`

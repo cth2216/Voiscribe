@@ -349,8 +349,8 @@ export default function SettingsApp() {
     <div className="settings-shell">
       <aside className="settings-sidebar" aria-label="설정 메뉴">
         <div className="sidebar-brand">
-          <img src={voscribeIcon} alt="Voscribe" className="brand-icon-sm" />
-          <span className="sidebar-title">Voscribe 설정</span>
+          <img src={voscribeIcon} alt="Voiscribe" className="brand-icon-sm" />
+          <span className="sidebar-title">Voiscribe 설정</span>
         </div>
         <nav className="sidebar-nav">
           {TABS.map((tab) => (
@@ -866,11 +866,11 @@ export default function SettingsApp() {
                   <div className="about-card">
                     <img
                       src={voscribeIcon}
-                      alt="Voscribe"
+                      alt="Voiscribe"
                       className="brand-icon"
                     />
                     <div>
-                      <strong>Voscribe</strong>
+                      <strong>Voiscribe</strong>
                       <p className="muted">
                         버전 0.1.0 · Windows & Android 음성 입력 도구
                       </p>

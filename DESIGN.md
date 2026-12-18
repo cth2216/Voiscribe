@@ -1,7 +1,7 @@
-# Voscribe Design System (`DESIGN.md`)
+# Voiscribe Design System (`DESIGN.md`)
 
 ## 1. Brand Identity & Icon Usage
-- **App Name**: `Voscribe` (consistent across all user-facing surfaces).
+- **App Name**: `Voiscribe` (consistent across all user-facing surfaces).
 - **Primary Icon**: `assets/branding/voscribe-icon.svg` (Ink `#101828` background, White `#FFFFFF` microphone capsule, Signal Mint `#35D0BA` V).
 - **Strict Rules**:
   - Never redraw, distort, or add waveforms, speech bubbles, gradients, drop shadows, or decorative elements to the icon.
@@ -12,10 +12,10 @@
 ## 2. Color Palette (Fixed Tokens)
 | Token | Hex | Usage |
 |---|---|---|
-| **Voscribe Teal** | `#0E7C72` | Primary brand color, primary buttons, selected states, key accents (pairs with `#FFFFFF` text) |
+| **Voiscribe Teal** | `#0E7C72` | Primary brand color, primary buttons, selected states, key accents (pairs with `#FFFFFF` text) |
 | **Signal Mint** | `#35D0BA` | Icon V, voice waveform, dark mode accent (never use as large background fill) |
-| **Ink** | `#101828` | Light mode primary text, icon background, dark mode primary background |
-| **Warm Paper** | `#F7F5F0` | Light mode primary background |
+| **Ink** | `#0F172A` | Light mode primary text, icon background, dark mode primary background (`#1E293B` surface, `#334155` border) |
+| **Cool Paper** | `#F4F6F9` | Light mode primary background (`#FFFFFF` surface, `#CBD5E1` border) |
 | **Record Amber** | `#F59E0B` | **Recording state only** (never use for general buttons or brand accents) |
 | **White** | `#FFFFFF` | Microphone capsule, cards, inputs, elevated light surfaces |
 | **Error Red** | `#DC2626` (light) / `#F87171` (dark) | Error states only — always paired with an icon and clear text |

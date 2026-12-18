@@ -126,9 +126,9 @@ export default function App() {
     <main className="main-shell">
       <header className="main-header">
         <div className="brand-row">
-          <img src={voscribeIcon} alt="Voscribe" className="brand-icon" />
+          <img src={voscribeIcon} alt="Voiscribe" className="brand-icon" />
           <div className="brand-text">
-            <h1 className="brand-name">Voscribe</h1>
+            <h1 className="brand-name">Voiscribe</h1>
             <span className="brand-sub">음성 입력 상태</span>
           </div>
         </div>
