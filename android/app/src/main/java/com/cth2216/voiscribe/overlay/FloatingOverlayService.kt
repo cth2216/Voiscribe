@@ -3,10 +3,14 @@ package com.cth2216.voiscribe.overlay
 import android.animation.ObjectAnimator
 import android.animation.ValueAnimator
 import android.app.Service
+import android.content.Context
 import android.content.Intent
 import android.content.res.ColorStateList
+import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Paint
 import android.graphics.PixelFormat
+import android.graphics.RectF
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.IBinder
@@ -16,9 +20,9 @@ import android.view.MotionEvent
 import android.view.View
 import android.view.ViewConfiguration
 import android.view.WindowManager
+import android.view.animation.LinearInterpolator
 import android.widget.FrameLayout
 import android.widget.ImageView
-import android.widget.ProgressBar
 import com.cth2216.voiscribe.R
 import com.cth2216.voiscribe.VoiscribeAppContainer
 import kotlin.math.abs
@@ -39,7 +43,7 @@ class FloatingOverlayService : Service() {
     private lateinit var windowManager: WindowManager
     private var overlayView: View? = null
     private var iconView: ImageView? = null
-    private var processingSpinner: ProgressBar? = null
+    private var processingRingView: ProcessingRingView? = null
     private var pulseAnimator: ObjectAnimator? = null
     private var micBlinkAnimator: ValueAnimator? = null
     private var pillBackground: GradientDrawable? = null
@@ -91,22 +95,20 @@ class FloatingOverlayService : Service() {
         }
         iconView = icon
 
-        val spinnerSize = (44 * density).toInt()
-        val spinner = ProgressBar(this).apply {
-            isIndeterminate = true
-            indeterminateTintList = ColorStateList.valueOf(COLOR_PROCESSING_RING)
+        val ringView = ProcessingRingView(this, 3f * density, COLOR_PROCESSING_RING).apply {
             visibility = View.GONE
-            layoutParams = FrameLayout.LayoutParams(spinnerSize, spinnerSize, Gravity.CENTER)
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT,
+            )
         }
-        processingSpinner = spinner
+        processingRingView = ringView
 
-        val pad = (2 * density).toInt()
         val root = FrameLayout(this).apply {
             background = bg
             elevation = 8f * density
-            setPadding(pad, pad, pad, pad)
             addView(icon)
-            addView(spinner)
+            addView(ringView)
         }
 
         val overlayType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -207,20 +209,20 @@ class FloatingOverlayService : Service() {
             OverlayCoordinator.phase.collect { phase ->
                 val bg = pillBackground ?: return@collect
                 val root = overlayView ?: return@collect
-                val spinner = processingSpinner ?: return@collect
+                val ringView = processingRingView ?: return@collect
                 val icon = iconView ?: return@collect
 
                 when (phase) {
                     is DictationPhase.Idle -> {
                         stopPulse(root)
                         stopMicBlink(icon)
-                        spinner.visibility = View.GONE
+                        ringView.stop()
                         bg.setColor(COLOR_IDLE)
                         bg.setStroke((1.5f * density).toInt(), COLOR_BORDER_IDLE)
                     }
                     is DictationPhase.Recording -> {
                         stopPulse(root)
-                        spinner.visibility = View.GONE
+                        ringView.stop()
                         bg.setColor(COLOR_IDLE)
                         bg.setStroke((1.5f * density).toInt(), COLOR_BORDER_IDLE)
                         startMicBlink(icon)
@@ -228,21 +230,21 @@ class FloatingOverlayService : Service() {
                     is DictationPhase.Processing -> {
                         stopPulse(root)
                         stopMicBlink(icon)
-                        spinner.visibility = View.VISIBLE
                         bg.setColor(COLOR_IDLE)
                         bg.setStroke(0, android.graphics.Color.TRANSPARENT)
+                        ringView.start()
                     }
                     is DictationPhase.Done -> {
                         stopPulse(root)
                         stopMicBlink(icon)
-                        spinner.visibility = View.GONE
+                        ringView.stop()
                         bg.setColor(COLOR_IDLE)
                         bg.setStroke((1.5f * density).toInt(), COLOR_BORDER_IDLE)
                     }
                     is DictationPhase.Error -> {
                         stopPulse(root)
                         stopMicBlink(icon)
-                        spinner.visibility = View.GONE
+                        ringView.stop()
                         bg.setColor(COLOR_ERROR_TINT)
                         bg.setStroke((3f * density).toInt(), COLOR_ERROR_RING)
                     }
@@ -296,12 +298,13 @@ class FloatingOverlayService : Service() {
         phaseJob = null
         pulseAnimator?.cancel()
         pulseAnimator = null
+        processingRingView?.stop()
         overlayView?.let { v ->
             runCatching { windowManager.removeView(v) }
         }
         overlayView = null
         iconView = null
-        processingSpinner = null
+        processingRingView = null
         pillBackground = null
         layoutParams = null
         stopSelf()
@@ -314,6 +317,51 @@ class FloatingOverlayService : Service() {
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
+
+    private class ProcessingRingView(
+        context: Context,
+        private val strokeWidthPx: Float,
+        ringColor: Int,
+    ) : View(context) {
+
+        private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeWidth = strokeWidthPx
+            strokeCap = Paint.Cap.ROUND
+            color = ringColor
+        }
+        private val arcRect = RectF()
+        private var startAngle = 0f
+        private var animator: ValueAnimator? = null
+
+        fun start() {
+            visibility = VISIBLE
+            if (animator?.isRunning == true) return
+            animator = ValueAnimator.ofFloat(0f, 360f).apply {
+                duration = 1000L
+                interpolator = LinearInterpolator()
+                repeatCount = ValueAnimator.INFINITE
+                addUpdateListener { anim ->
+                    startAngle = anim.animatedValue as Float
+                    invalidate()
+                }
+                start()
+            }
+        }
+
+        fun stop() {
+            animator?.cancel()
+            animator = null
+            visibility = GONE
+        }
+
+        override fun onDraw(canvas: Canvas) {
+            super.onDraw(canvas)
+            val halfStroke = strokeWidthPx / 2f
+            arcRect.set(halfStroke, halfStroke, width - halfStroke, height - halfStroke)
+            canvas.drawArc(arcRect, startAngle, 100f, false, paint)
+        }
+    }
 
     companion object {
         const val ACTION_SHOW = "com.cth2216.voiscribe.overlay.SHOW"
