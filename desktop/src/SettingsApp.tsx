@@ -7,6 +7,7 @@ import {
   PhysicalSize,
 } from "@tauri-apps/api/window";
 import voscribeIcon from "./assets/voscribe-icon.svg";
+import { AppRulesPanel } from "./components/AppRulesPanel";
 import { DictionaryPanel } from "./components/DictionaryPanel";
 import { HistoryPanel } from "./components/HistoryPanel";
 import { HotkeyRecorder } from "./components/HotkeyRecorder";
@@ -281,6 +282,7 @@ export default function SettingsApp() {
       const res = await invoke<ConfigUpdateResponse>("update_config", {
         config: nextConfig,
       });
+      setSnapshot((prev) => (prev ? { ...prev, config: res.config } : prev));
       setDraft(res.config);
       setDirty(false);
       setNotice(res.hotkeyWarning ?? "설정이 저장되었습니다.");
@@ -453,11 +455,14 @@ export default function SettingsApp() {
                         ? micStatus.deviceName ?? "시스템 기본 마이크"
                         : "연결된 마이크 없음 (기본 마이크로 안전 전환)"}
                     </span>
-                    {draft.selectedMicDevice &&
+                    {snapshot.config.selectedMicDevice &&
                       micStatus.deviceName &&
-                      micStatus.deviceName !== draft.selectedMicDevice && (
+                      micStatus.deviceName !==
+                        snapshot.config.selectedMicDevice && (
                         <span className="error-text">
-                          선택한 마이크({draft.selectedMicDevice})가 분리되어 시스템 기본 마이크({micStatus.deviceName})로 폴백되었습니다.
+                          선택한 마이크({snapshot.config.selectedMicDevice})가
+                          분리되어 시스템 기본 마이크({micStatus.deviceName})로
+                          폴백되었습니다.
                         </span>
                       )}
                   </div>
@@ -628,6 +633,14 @@ export default function SettingsApp() {
                       </option>
                     </select>
                   </div>
+                  <AppRulesPanel
+                    enabled={draft.appRulesEnabled}
+                    rules={draft.appRules}
+                    onToggleEnabled={(enabled) =>
+                      updateDraft({ appRulesEnabled: enabled })
+                    }
+                    onChangeRules={(rules) => updateDraft({ appRules: rules })}
+                  />
                 </div>
               )}
 

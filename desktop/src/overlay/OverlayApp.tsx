@@ -36,7 +36,7 @@ export function OverlayApp() {
   }, []);
 
   if (state.phase === "hidden") {
-    return null;
+    return <div className="capsule phase-hidden" aria-hidden="true" />;
   }
 
   const levelPct = Math.min(100, Math.max(8, Math.round(state.rms * 280)));

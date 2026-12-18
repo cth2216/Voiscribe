@@ -65,6 +65,7 @@ desktop.ini
 
 # External AI design skills & hooks (local only)
 .agent/skills/
+.agents/skills/impeccable/
 .agents/hooks.json
 .kiro/skills/
 .codex/hooks.json

@@ -336,13 +336,17 @@ fun SettingsHubScreen(
                             StatusRow("마이크 권한", if (micGranted) "허용됨" else "거부됨")
                             OutlinedTextField(
                                 value = maxRecInput,
-                                onValueChange = { v ->
-                                    maxRecInput = v
-                                    v.toIntOrNull()?.let { vm.updateMaxRecordingSec(it.coerceIn(10, 600)) }
-                                },
-                                label = { Text("최대 녹음 시간 (초)") },
+                                onValueChange = { maxRecInput = it },
+                                label = { Text("최대 녹음 시간 (30~600초)") },
                                 modifier = Modifier.fillMaxWidth(),
                             )
+                            Button(onClick = {
+                                val clamped = (maxRecInput.toIntOrNull() ?: state.settings.maxRecordingSec).coerceIn(30, 600)
+                                maxRecInput = clamped.toString()
+                                vm.updateMaxRecordingSec(clamped)
+                            }) {
+                                Text("최대 녹음 시간 저장")
+                            }
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -359,15 +363,17 @@ fun SettingsHubScreen(
                             if (state.settings.vadAutoStopEnabled) {
                                 OutlinedTextField(
                                     value = vadSilenceInput,
-                                    onValueChange = { v ->
-                                        vadSilenceInput = v
-                                        v.toFloatOrNull()?.let {
-                                            vm.updateVadSettings(true, it.coerceIn(1f, 30f))
-                                        }
-                                    },
-                                    label = { Text("VAD 무음 대기 시간 (초)") },
+                                    onValueChange = { vadSilenceInput = it },
+                                    label = { Text("VAD 무음 대기 시간 (0.8~5.0초)") },
                                     modifier = Modifier.fillMaxWidth(),
                                 )
+                                Button(onClick = {
+                                    val clamped = (vadSilenceInput.toFloatOrNull() ?: state.settings.vadSilenceSecs).coerceIn(0.8f, 5.0f)
+                                    vadSilenceInput = clamped.toString()
+                                    vm.updateVadSettings(true, clamped)
+                                }) {
+                                    Text("VAD 대기 시간 저장")
+                                }
                             }
                         }
                     }
@@ -504,15 +510,17 @@ fun SettingsHubScreen(
                             HorizontalDivider()
                             OutlinedTextField(
                                 value = budgetInput,
-                                onValueChange = { v ->
-                                    budgetInput = v
-                                    v.toDoubleOrNull()?.let {
-                                        vm.updateMonthlyBudgetLimitUsd(it.coerceIn(1.0, 1000.0))
-                                    }
-                                },
-                                label = { Text("월 예산 한도 (USD)") },
+                                onValueChange = { budgetInput = it },
+                                label = { Text("월 예산 한도 (0.5~500.0 USD)") },
                                 modifier = Modifier.fillMaxWidth(),
                             )
+                            Button(onClick = {
+                                val clamped = (budgetInput.toDoubleOrNull() ?: state.settings.monthlyBudgetLimitUsd).coerceIn(0.5, 500.0)
+                                budgetInput = clamped.toString()
+                                vm.updateMonthlyBudgetLimitUsd(clamped)
+                            }) {
+                                Text("예산 한도 저장")
+                            }
                             if (state.storageCorruptMessage != null) {
                                 OutlinedButton(onClick = { vm.recoverCorruptUsageFiles() }) {
                                     Text("손상된 사용량 저장소 복구")

@@ -32,6 +32,11 @@ body,
   transition: opacity 180ms ease;
 }
 
+.capsule.phase-hidden {
+  opacity: 0;
+  pointer-events: none;
+}
+
 .capsule.phase-error {
   border-color: #dc2626;
 }
