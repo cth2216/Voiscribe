@@ -45,6 +45,13 @@ body,
   border-color: #35d0ba;
 }
 
+.capsule-icon {
+  width: 18px;
+  height: 18px;
+  border-radius: 5px;
+  flex-shrink: 0;
+}
+
 .status-dot {
   width: 10px;
   height: 10px;

@@ -982,3 +982,81 @@ body,
   gap: 10px;
   flex-wrap: wrap;
 }
+
+/* Apple DESIGN.md polish: consistent control heights, no-wrap labels, and utility rows */
+.btn,
+.nav-item,
+.pill-tab {
+  white-space: nowrap;
+}
+
+.input,
+.select {
+  min-height: 36px;
+}
+
+.select-sm {
+  min-height: 30px;
+  padding: 4px 10px;
+  font-size: 12px;
+  width: auto;
+}
+
+.toggle-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--ink);
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.budget-bar-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--muted);
+  margin-bottom: 6px;
+}
+
+.budget-bar-fill.warning {
+  background: #f59e0b;
+}
+
+.budget-bar-fill.exceeded {
+  background: #ef4444;
+}
+
+.history-meta-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.rules-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.masked-key {
+  font-family: 'JetBrains Mono', 'Cascadia Code', Consolas, monospace;
+  font-size: 12px;
+  color: var(--ink);
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 6px 10px;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}

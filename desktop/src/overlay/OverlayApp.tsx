@@ -60,6 +60,7 @@ export function OverlayApp() {
       role="status"
       aria-live="polite"
     >
+      <img src="/voscribe-icon.svg" alt="" className="capsule-icon" />
       <span className={`status-dot dot-${state.phase}`} />
       <div className="capsule-body">
         <div className="capsule-top">
