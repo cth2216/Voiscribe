@@ -78,6 +78,7 @@ impl OverlayController {
         }
         if let Some(win) = app.get_webview_window(OVERLAY_WINDOW_LABEL) {
             apply_non_activating_styles(&win);
+            position_top_center(&win);
             let _ = win.emit(OVERLAY_EVENT_NAME, &payload);
             show_without_focus(&win);
 
@@ -140,6 +141,19 @@ impl OverlayController {
         }
     }
 
+    pub fn on_frontend_ready<R: Runtime>(&self, app: &AppHandle<R>) -> OverlayStatePayload {
+        let state = self.current_state();
+        if state.phase != OverlayPhase::Hidden {
+            if let Some(win) = app.get_webview_window(OVERLAY_WINDOW_LABEL) {
+                apply_non_activating_styles(&win);
+                position_top_center(&win);
+                show_without_focus(&win);
+                let _ = win.emit(OVERLAY_EVENT_NAME, &state);
+            }
+        }
+        state
+    }
+
     pub fn hide<R: Runtime>(&self, app: &AppHandle<R>) {
         self.generation.fetch_add(1, Ordering::SeqCst);
         if let Ok(mut guard) = self.current_state.lock() {
@@ -155,7 +169,7 @@ fn position_top_center<R: Runtime>(win: &WebviewWindow<R>) {
     if let Ok(Some(monitor)) = win.primary_monitor() {
         let size = monitor.size();
         let pos = monitor.position();
-        let win_w = 320i32;
+        let win_w = 210i32;
         let x = pos.x + ((size.width as i32 - win_w) / 2);
         let y = pos.y + 28;
         let _ = win.set_position(PhysicalPosition::new(x, y));
@@ -165,8 +179,9 @@ fn position_top_center<R: Runtime>(win: &WebviewWindow<R>) {
 #[cfg(windows)]
 fn apply_non_activating_styles<R: Runtime>(win: &WebviewWindow<R>) {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetWindowLongPtrW, SetWindowLongPtrW, GWL_EXSTYLE, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-        WS_EX_TOPMOST,
+        GetWindowLongPtrW, SetWindowLongPtrW, SetWindowPos, GWL_EXSTYLE, SWP_FRAMECHANGED,
+        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WS_EX_NOACTIVATE,
+        WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
     };
 
     if let Ok(hwnd) = win.hwnd() {
@@ -179,6 +194,15 @@ fn apply_non_activating_styles<R: Runtime>(win: &WebviewWindow<R>) {
                 | (WS_EX_TOPMOST as isize);
             if desired != ex_style {
                 SetWindowLongPtrW(hwnd_raw, GWL_EXSTYLE, desired);
+                SetWindowPos(
+                    hwnd_raw,
+                    std::ptr::null_mut(),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                );
             }
         }
     }
@@ -190,6 +214,9 @@ fn show_without_focus<R: Runtime>(win: &WebviewWindow<R>) {
         SetWindowPos, ShowWindow, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
         SWP_SHOWWINDOW, SW_SHOWNOACTIVATE,
     };
+
+    let _ = win.show();
+    let _ = win.set_always_on_top(true);
 
     if let Ok(hwnd) = win.hwnd() {
         let hwnd_raw = hwnd.0;

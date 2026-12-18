@@ -75,7 +75,6 @@ export function OverlayApp() {
     return <div className="capsule phase-hidden" aria-hidden="true" />;
   }
 
-  const levelPct = Math.min(100, Math.max(8, Math.round(state.rms * 280)));
   const isDoneNotice =
     state.phase === "done" && state.message !== "입력 완료";
   const isTransientError =
@@ -97,36 +96,27 @@ export function OverlayApp() {
       aria-live="polite"
     >
       <img src={voscribeIcon} alt="" className="capsule-icon" />
-      <span className={`status-dot dot-${state.phase}`} />
-      <div className="capsule-body">
-        <div className="capsule-top">
-          <span className="capsule-message">{getCompactMessage(state)}</span>
-          <div className="capsule-right-slot">
-            {state.phase === "recording" && (
-              <span
-                className={`capsule-time ${state.countdownActive ? "countdown" : ""}`}
-              >
-                {state.countdownActive
-                  ? `-${state.remainingSecs}s`
-                  : formatTime(state.elapsedSecs)}
-              </span>
-            )}
-            {showCloseBtn && (
-              <button
-                type="button"
-                className="capsule-close"
-                onClick={handleClose}
-                aria-label="닫기"
-              >
-                ×
-              </button>
-            )}
-          </div>
-        </div>
-        {state.phase === "recording" && (
-          <div className="level-track">
-            <div className="level-fill" style={{ width: `${levelPct}%` }} />
-          </div>
+      <span className="capsule-message">{getCompactMessage(state)}</span>
+      <div className="capsule-right-slot">
+        {state.phase === "recording" ? (
+          <span
+            className={`capsule-time ${state.countdownActive ? "countdown" : ""}`}
+          >
+            {state.countdownActive
+              ? `-${state.remainingSecs}s`
+              : formatTime(state.elapsedSecs)}
+          </span>
+        ) : showCloseBtn ? (
+          <button
+            type="button"
+            className="capsule-close"
+            onClick={handleClose}
+            aria-label="닫기"
+          >
+            ×
+          </button>
+        ) : (
+          <span className={`status-dot dot-${state.phase}`} />
         )}
       </div>
     </div>

@@ -1359,8 +1359,8 @@ async fn open_settings_window(app: AppHandle) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn get_overlay_state(state: State<'_, AppState>) -> OverlayStatePayload {
-    state.overlay.current_state()
+fn get_overlay_state(app: AppHandle, state: State<'_, AppState>) -> OverlayStatePayload {
+    state.overlay.on_frontend_ready(&app)
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]

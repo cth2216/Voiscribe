@@ -41,6 +41,7 @@ class FloatingOverlayService : Service() {
     private var iconView: ImageView? = null
     private var processingSpinner: ProgressBar? = null
     private var pulseAnimator: ObjectAnimator? = null
+    private var micBlinkAnimator: ValueAnimator? = null
     private var pillBackground: GradientDrawable? = null
     private var layoutParams: WindowManager.LayoutParams? = null
     private var phaseJob: Job? = null
@@ -207,34 +208,40 @@ class FloatingOverlayService : Service() {
                 val bg = pillBackground ?: return@collect
                 val root = overlayView ?: return@collect
                 val spinner = processingSpinner ?: return@collect
+                val icon = iconView ?: return@collect
 
                 when (phase) {
                     is DictationPhase.Idle -> {
                         stopPulse(root)
+                        stopMicBlink(icon)
                         spinner.visibility = View.GONE
                         bg.setColor(COLOR_IDLE)
                         bg.setStroke((1.5f * density).toInt(), COLOR_BORDER_IDLE)
                     }
                     is DictationPhase.Recording -> {
+                        stopPulse(root)
                         spinner.visibility = View.GONE
                         bg.setColor(COLOR_IDLE)
-                        bg.setStroke((3f * density).toInt(), COLOR_RECORDING_RING)
-                        startPulse(root)
+                        bg.setStroke((1.5f * density).toInt(), COLOR_BORDER_IDLE)
+                        startMicBlink(icon)
                     }
                     is DictationPhase.Processing -> {
                         stopPulse(root)
+                        stopMicBlink(icon)
                         spinner.visibility = View.VISIBLE
                         bg.setColor(COLOR_IDLE)
                         bg.setStroke(0, android.graphics.Color.TRANSPARENT)
                     }
                     is DictationPhase.Done -> {
                         stopPulse(root)
+                        stopMicBlink(icon)
                         spinner.visibility = View.GONE
-                        bg.setColor(COLOR_DONE_TINT)
-                        bg.setStroke((3f * density).toInt(), COLOR_DONE)
+                        bg.setColor(COLOR_IDLE)
+                        bg.setStroke((1.5f * density).toInt(), COLOR_BORDER_IDLE)
                     }
                     is DictationPhase.Error -> {
                         stopPulse(root)
+                        stopMicBlink(icon)
                         spinner.visibility = View.GONE
                         bg.setColor(COLOR_ERROR_TINT)
                         bg.setStroke((3f * density).toInt(), COLOR_ERROR_RING)
@@ -252,6 +259,30 @@ class FloatingOverlayService : Service() {
             repeatCount = ValueAnimator.INFINITE
             start()
         }
+    }
+
+    private fun startMicBlink(icon: ImageView) {
+        if (micBlinkAnimator?.isRunning == true) return
+        micBlinkAnimator = ValueAnimator.ofObject(
+            android.animation.ArgbEvaluator(),
+            Color.WHITE,
+            COLOR_RECORDING_MIC,
+        ).apply {
+            duration = 550L
+            repeatMode = ValueAnimator.REVERSE
+            repeatCount = ValueAnimator.INFINITE
+            addUpdateListener { anim ->
+                val color = anim.animatedValue as Int
+                icon.imageTintList = ColorStateList.valueOf(color)
+            }
+            start()
+        }
+    }
+
+    private fun stopMicBlink(icon: ImageView) {
+        micBlinkAnimator?.cancel()
+        micBlinkAnimator = null
+        icon.imageTintList = null
     }
 
     private fun stopPulse(target: View) {
@@ -291,6 +322,7 @@ class FloatingOverlayService : Service() {
         private val COLOR_IDLE = Color.parseColor("#101828")
         private val COLOR_BORDER_IDLE = Color.parseColor("#1E293B")
         private val COLOR_RECORDING_RING = Color.parseColor("#F59E0B")
+        private val COLOR_RECORDING_MIC = Color.parseColor("#EF4444")
         private val COLOR_PROCESSING_RING = Color.parseColor("#35D0BA")
         private val COLOR_DONE = Color.parseColor("#0E7C72")
         private val COLOR_DONE_TINT = Color.parseColor("#132A2E")
