@@ -13,11 +13,11 @@
     "windows": [
       {
         "label": "main",
-        "title": "Voiscribe — 음성 입력 설정",
-        "width": 760,
-        "height": 780,
-        "minWidth": 640,
-        "minHeight": 640,
+        "title": "Voscribe",
+        "width": 520,
+        "height": 540,
+        "minWidth": 460,
+        "minHeight": 480,
         "resizable": true,
         "visible": true
       },

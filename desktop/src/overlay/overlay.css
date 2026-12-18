@@ -1,9 +1,14 @@
+:root {
+  font-family: 'Pretendard Variable', Pretendard, 'Segoe UI Variable', 'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif;
+}
+
 * {
   box-sizing: border-box;
 }
 
 html,
-body.overlay-body {
+body,
+#root {
   margin: 0;
   padding: 0;
   width: 100%;
@@ -11,87 +16,59 @@ body.overlay-body {
   background: transparent;
   overflow: hidden;
   user-select: none;
-  font-family: "Segoe UI", "Malgun Gothic", system-ui, sans-serif;
-}
-
-#overlay-root {
-  width: 100%;
-  height: 100%;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: 6px;
 }
 
 .capsule {
   width: 100%;
-  min-height: 52px;
-  background: rgba(15, 18, 25, 0.9);
-  border: 1px solid rgba(148, 163, 184, 0.25);
-  border-radius: 999px;
-  padding: 10px 16px;
+  height: 100%;
   display: flex;
   align-items: center;
-  gap: 11px;
-  color: #f8fafc;
-  backdrop-filter: blur(12px);
+  gap: 10px;
+  padding: 10px 14px;
+  border-radius: 9999px;
+  background: #101828;
+  color: #ffffff;
+  border: 1px solid #1f2937;
+  transition: opacity 180ms ease;
+}
+
+.capsule.phase-error {
+  border-color: #dc2626;
+}
+
+.capsule.phase-recording {
+  border-color: #35d0ba;
 }
 
 .status-dot {
   width: 10px;
   height: 10px;
-  border-radius: 50%;
+  border-radius: 9999px;
   flex-shrink: 0;
 }
 
 .dot-recording {
-  background: #ef4444;
-  box-shadow: 0 0 0 4px rgba(239, 68, 68, 0.25);
+  background: #f59e0b;
+  animation: pulse-rec 1.2s ease-in-out infinite;
 }
 
 .dot-transcribing,
 .dot-polishing {
-  background: #6366f1;
+  background: #35d0ba;
+  animation: pulse-rec 1.2s ease-in-out infinite;
 }
 
 .dot-done {
-  background: #10b981;
-}
-
-@keyframes overlayDoneFadeOut {
-  0%,
-  45% {
-    opacity: 1;
-    transform: translateY(0);
-  }
-  100% {
-    opacity: 0;
-    transform: translateY(-4px);
-  }
-}
-
-.capsule.phase-done {
-  animation: overlayDoneFadeOut 500ms ease-out forwards;
-}
-
-@keyframes overlayDoneNoticeFadeOut {
-  0%,
-  88% {
-    opacity: 1;
-    transform: translateY(0);
-  }
-  100% {
-    opacity: 0;
-    transform: translateY(-4px);
-  }
-}
-
-.capsule.phase-done.done-notice {
-  animation: overlayDoneNoticeFadeOut 3000ms ease-out forwards;
+  background: #0e7c72;
 }
 
 .dot-error {
-  background: #f59e0b;
+  background: #dc2626;
+}
+
+@keyframes pulse-rec {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.45; }
 }
 
 .capsule-body {
@@ -110,36 +87,64 @@ body.overlay-body {
 }
 
 .capsule-message {
-  font-size: 12.5px;
-  font-weight: 600;
+  font-size: 13px;
+  font-weight: 500;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
 
 .capsule-time {
-  font-size: 11.5px;
+  font-size: 12px;
   font-variant-numeric: tabular-nums;
-  color: #cbd5e1;
+  color: #35d0ba;
   flex-shrink: 0;
 }
 
 .capsule-time.countdown {
-  color: #fca5a5;
-  font-weight: 700;
+  color: #f59e0b;
+}
+
+.capsule-close {
+  background: transparent;
+  border: none;
+  color: #9ca3af;
+  font-size: 16px;
+  line-height: 1;
+  cursor: pointer;
+  padding: 2px 4px;
+  border-radius: 4px;
+  flex-shrink: 0;
+}
+
+.capsule-close:hover {
+  color: #ffffff;
+  background: rgba(255, 255, 255, 0.1);
 }
 
 .level-track {
   width: 100%;
   height: 4px;
-  background: rgba(148, 163, 184, 0.22);
-  border-radius: 999px;
+  border-radius: 9999px;
+  background: #1f2937;
   overflow: hidden;
 }
 
 .level-fill {
   height: 100%;
-  background: linear-gradient(90deg, #6366f1, #38bdf8);
-  border-radius: 999px;
-  transition: width 60ms linear;
+  border-radius: 9999px;
+  background: #35d0ba;
+  transition: width 80ms linear;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .capsule,
+  .level-fill {
+    transition: none;
+  }
+  .dot-recording,
+  .dot-transcribing,
+  .dot-polishing {
+    animation: none;
+  }
 }

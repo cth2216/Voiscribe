@@ -1341,6 +1341,28 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
+#[tauri::command]
+fn open_settings_window(app: AppHandle) -> Result<(), String> {
+    if let Some(win) = app.get_webview_window("settings") {
+        let _ = win.unminimize();
+        let _ = win.show();
+        let _ = win.set_focus();
+        return Ok(());
+    }
+    tauri::WebviewWindowBuilder::new(
+        &app,
+        "settings",
+        tauri::WebviewUrl::App("index.html?window=settings".into()),
+    )
+    .title("Voscribe 설정")
+    .inner_size(840.0, 620.0)
+    .min_inner_size(680.0, 500.0)
+    .resizable(true)
+    .build()
+    .map_err(|e| format!("설정 창을 열지 못했습니다: {e}"))?;
+    Ok(())
+}
+
 pub fn run() {
     let _ = tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
@@ -1411,7 +1433,8 @@ pub fn run() {
             regenerate_sync_token_cmd,
             copy_pairing_code,
             get_pairing_qr_svg,
-            set_window_content_protected
+            set_window_content_protected,
+            open_settings_window
         ])
         .run(tauri::generate_context!())
         .expect("error while running voiscribe desktop application");

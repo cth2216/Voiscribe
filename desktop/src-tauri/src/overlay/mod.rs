@@ -7,9 +7,9 @@ use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, Runtime, WebviewWindo
 
 pub const OVERLAY_WINDOW_LABEL: &str = "overlay";
 pub const OVERLAY_EVENT_NAME: &str = "voiscribe://overlay-state";
-pub const DONE_HIDE_DELAY_MS: u64 = 520;
+pub const DONE_HIDE_DELAY_MS: u64 = 2_000;
 pub const DONE_NOTICE_HIDE_DELAY_MS: u64 = 3_000;
-pub const ERROR_HIDE_DELAY_MS: u64 = 3_500;
+pub const ERROR_HIDE_DELAY_MS: u64 = 3_000;
 
 #[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -57,6 +57,10 @@ impl OverlayController {
             let _ = win.emit(OVERLAY_EVENT_NAME, &payload);
             show_without_focus(&win);
 
+            let is_transient_error = payload.message.contains("음성이 감지되지 않았습니다")
+                || payload.message.contains("경고")
+                || payload.message.contains("기본 마이크");
+
             let auto_hide_ms = match payload.phase {
                 OverlayPhase::Done => {
                     if payload.message == "입력 완료" {
@@ -65,7 +69,13 @@ impl OverlayController {
                         Some(DONE_NOTICE_HIDE_DELAY_MS)
                     }
                 }
-                OverlayPhase::Error => Some(ERROR_HIDE_DELAY_MS),
+                OverlayPhase::Error => {
+                    if is_transient_error {
+                        Some(ERROR_HIDE_DELAY_MS)
+                    } else {
+                        None
+                    }
+                }
                 _ => None,
             };
 
