@@ -1,0 +1,474 @@
+package com.cth2216.voiscribe.ui
+
+import android.Manifest
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.Uri
+import android.provider.Settings
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
+import androidx.compose.material3.Button
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.RadioButton
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Text
+import androidx.compose.material3.TopAppBar
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
+import com.cth2216.voiscribe.R
+import com.cth2216.voiscribe.overlay.OverlayCoordinator
+import com.cth2216.voiscribe.storage.DictionaryImportMode
+import com.cth2216.voiscribe.storage.OverlayDisplayMode
+import com.cth2216.voiscribe.storage.PolishMode
+import com.cth2216.voiscribe.storage.PolisherModel
+
+enum class SettingsCategory(val title: String, val subtitle: String) {
+    GENERAL("일반", "언어, 테마, 알림 설정"),
+    MIC_RECORDING("마이크와 녹음", "시스템 기본 마이크, 권한, VAD, 최대 녹음 시간"),
+    FLOATING_BUTTON("플로팅 버튼", "플로팅 마이크 버튼 사용 및 표시 방식"),
+    PERMISSIONS("권한", "접근성, 오버레이, 마이크 권한 상태 및 안내"),
+    TRANSCRIPTION("음성 전사", "전사 제공자 및 모델"),
+    POLISHING("문장 교정", "교정 사용 여부, 제공자 및 모델"),
+    API_CONNECTION("API 연결", "API 키 관리, 연결 상태, 월 예산 한도"),
+    DICTIONARY("개인 사전", "단어 추가·수정·삭제 및 가져오기/내보내기"),
+    HISTORY("입력 기록", "기록 목록, 삭제 및 저장 여부"),
+    SYNC("동기화", "Tailscale 동기화 및 기기 페어링"),
+    ABOUT("정보", "앱 버전, Voscribe 브랜드 및 라이선스"),
+}
+
+@Composable
+fun MainStatusScreen(
+    state: MainUiSnapshot,
+    onOpenSettings: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val context = LocalContext.current
+    val overlayVisible by OverlayCoordinator.overlayVisible.collectAsState()
+    val micGranted = ContextCompat.checkSelfPermission(
+        context,
+        Manifest.permission.RECORD_AUDIO,
+    ) == PackageManager.PERMISSION_GRANTED
+    val overlayGranted = Settings.canDrawOverlays(context)
+    val accessibilityGranted = isAccessibilityServiceEnabled(context)
+
+    val statusText = when {
+        !state.hasApiKey -> "API 키 미입력"
+        !micGranted || !overlayGranted || !accessibilityGranted -> "권한 확인 필요"
+        overlayVisible -> "플로팅 버튼 활성"
+        else -> "준비됨"
+    }
+
+    val polishSummary = if (state.settings.polishMode == PolishMode.RAW) {
+        "사용 안 함 (원문)"
+    } else {
+        "Gemini · ${state.settings.selectedModel.name}"
+    }
+
+    Column(
+        modifier = modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Image(
+                    painter = painterResource(id = R.drawable.voscribe_logo),
+                    contentDescription = "Voscribe",
+                    modifier = Modifier.size(36.dp),
+                )
+                Column {
+                    Text(
+                        text = "Voscribe",
+                        style = MaterialTheme.typography.titleLarge,
+                        fontWeight = FontWeight.Bold,
+                    )
+                    Text(
+                        text = "음성 입력 상태",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+            Button(onClick = onOpenSettings) {
+                Text("설정")
+            }
+        }
+
+        Card(
+            modifier = Modifier.fillMaxWidth(),
+            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        ) {
+            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text("현재 상태", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text(statusText, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+            }
+        }
+
+        Card(
+            modifier = Modifier.fillMaxWidth(),
+            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        ) {
+            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                StatusRow("플로팅 버튼", if (overlayVisible) "사용 중" else "대기")
+                HorizontalDivider()
+                StatusRow("접근성 서비스 권한", if (accessibilityGranted) "허용됨" else "필요")
+                StatusRow("오버레이 권한", if (overlayGranted) "허용됨" else "필요")
+                StatusRow("마이크 권한", if (micGranted) "허용됨" else "필요")
+                HorizontalDivider()
+                StatusRow("음성 전사", "Google · Gemini STT")
+                StatusRow("문장 교정", polishSummary)
+            }
+        }
+
+        Card(
+            modifier = Modifier.fillMaxWidth(),
+            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        ) {
+            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("최근 입력", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                val recent = state.historyItems.take(3)
+                if (recent.isEmpty()) {
+                    Text(
+                        text = "아직 입력 기록이 없습니다. 플로팅 버튼으로 음성을 입력해 보세요.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                } else {
+                    recent.forEach { item ->
+                        Text(
+                            text = item.polishedText.ifBlank { item.rawText },
+                            style = MaterialTheme.typography.bodySmall,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun StatusRow(label: String, value: String) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(label, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Text(
+            text = value,
+            style = MaterialTheme.typography.bodyMedium,
+            fontWeight = FontWeight.Medium,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun SettingsHubScreen(
+    state: MainUiSnapshot,
+    vm: MainViewModel,
+    onBackToMain: () -> Unit,
+    onOpenQrScanner: () -> Unit,
+    onExportDictionary: () -> Unit,
+    onImportDictionary: (DictionaryImportMode) -> Unit,
+    onReplayOnboarding: () -> Unit,
+) {
+    var selectedCategory by remember { mutableStateOf<SettingsCategory?>(null) }
+    val context = LocalContext.current
+
+    Scaffold(
+        topBar = {
+            TopAppBar(
+                title = { Text(selectedCategory?.title ?: "Voscribe 설정") },
+                navigationIcon = {
+                    IconButton(onClick = {
+                        if (selectedCategory != null) {
+                            selectedCategory = null
+                        } else {
+                            onBackToMain()
+                        }
+                    }) {
+                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "뒤로")
+                    }
+                },
+            )
+        },
+    ) { innerPadding ->
+        val cat = selectedCategory
+        if (cat == null) {
+            LazyColumn(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(innerPadding)
+                    .padding(horizontal = 16.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                items(SettingsCategory.entries) { item ->
+                    Card(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { selectedCategory = item },
+                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(14.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(item.title, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                                Text(item.subtitle, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                            Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, contentDescription = null)
+                        }
+                    }
+                }
+            }
+        } else {
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(innerPadding),
+            ) {
+                when (cat) {
+                    SettingsCategory.GENERAL -> {
+                        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                            Text("테마는 시스템 설정(라이트/다크 모드)을 자동으로 따릅니다.", style = MaterialTheme.typography.bodyMedium)
+                            OutlinedButton(onClick = onReplayOnboarding) {
+                                Text("온보딩 안내 다시 보기")
+                            }
+                        }
+                    }
+                    SettingsCategory.MIC_RECORDING -> {
+                        val micGranted = ContextCompat.checkSelfPermission(
+                            context,
+                            Manifest.permission.RECORD_AUDIO,
+                        ) == PackageManager.PERMISSION_GRANTED
+                        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                            StatusRow("현재 입력 장치", "시스템 기본 마이크 (Android OS 관리)")
+                            StatusRow("마이크 권한", if (micGranted) "허용됨" else "거부됨")
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text("음성 미감지 시 자동 종료 (VAD)")
+                                Switch(
+                                    checked = state.settings.vadAutoStopEnabled,
+                                    onCheckedChange = {
+                                        vm.updateVadSettings(it, state.settings.vadSilenceSecs)
+                                    },
+                                )
+                            }
+                        }
+                    }
+                    SettingsCategory.FLOATING_BUTTON -> {
+                        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                            Text("플로팅 버튼 표시 모드", style = MaterialTheme.typography.titleSmall)
+                            OverlayDisplayMode.entries.forEach { mode ->
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clickable { vm.updateOverlayDisplayMode(mode) },
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    RadioButton(
+                                        selected = state.settings.overlayDisplayMode == mode,
+                                        onClick = { vm.updateOverlayDisplayMode(mode) },
+                                    )
+                                    Text(mode.name)
+                                }
+                            }
+                        }
+                    }
+                    SettingsCategory.PERMISSIONS -> {
+                        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                            OutlinedButton(onClick = {
+                                context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                            }) {
+                                Text("접근성 서비스 설정 열기")
+                            }
+                            OutlinedButton(onClick = {
+                                context.startActivity(
+                                    Intent(
+                                        Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                                        Uri.parse("package:${context.packageName}"),
+                                    ),
+                                )
+                            }) {
+                                Text("다른 앱 위에 표시(오버레이) 권한 열기")
+                            }
+                        }
+                    }
+                    SettingsCategory.TRANSCRIPTION -> {
+                        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            StatusRow("전사 제공자", "Google · Gemini STT")
+                            Text("API 연결 메뉴에서 Gemini API 키를 관리할 수 있습니다.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                    }
+                    SettingsCategory.POLISHING -> {
+                        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                            Text("교정 모드", style = MaterialTheme.typography.titleSmall)
+                            PolishMode.entries.forEach { mode ->
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clickable { vm.updatePolishMode(mode) },
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    RadioButton(
+                                        selected = state.settings.polishMode == mode,
+                                        onClick = { vm.updatePolishMode(mode) },
+                                    )
+                                    Text(mode.name)
+                                }
+                            }
+                            Spacer(modifier = Modifier.height(8.dp))
+                            Text("교정 모델", style = MaterialTheme.typography.titleSmall)
+                            PolisherModel.entries.forEach { model ->
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clickable { vm.updateModel(model) },
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    RadioButton(
+                                        selected = state.settings.selectedModel == model,
+                                        onClick = { vm.updateModel(model) },
+                                    )
+                                    Text(model.name)
+                                }
+                            }
+                        }
+                    }
+                    SettingsCategory.API_CONNECTION -> {
+                        var apiKeyInput by remember { mutableStateOf("") }
+                        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                            StatusRow("API 키 상태", if (state.hasApiKey) "키 저장됨 (${state.maskedApiKey})" else "미설정")
+                            OutlinedTextField(
+                                value = apiKeyInput,
+                                onValueChange = { apiKeyInput = it },
+                                label = { Text("Gemini API 키") },
+                                visualTransformation = PasswordVisualTransformation(),
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                            Button(onClick = {
+                                if (apiKeyInput.isNotBlank()) {
+                                    vm.saveApiKey(apiKeyInput)
+                                    apiKeyInput = ""
+                                }
+                            }) {
+                                Text("저장")
+                            }
+                        }
+                    }
+                    SettingsCategory.DICTIONARY -> {
+                        DictionaryTab(
+                            state = state,
+                            onUpsert = vm::upsertDictionaryEntry,
+                            onDelete = vm::deleteDictionaryEntry,
+                            onExportJson = onExportDictionary,
+                            onImportMergeJson = { onImportDictionary(DictionaryImportMode.MERGE) },
+                            onImportOverwriteJson = { onImportDictionary(DictionaryImportMode.OVERWRITE) },
+                        )
+                    }
+                    SettingsCategory.HISTORY -> {
+                        HistoryTab(
+                            state = state,
+                            onToggleSaveHistory = vm::updateSaveHistory,
+                            onDeleteItem = vm::deleteHistoryItem,
+                            onClearAll = vm::clearAllHistory,
+                            onResetStats = vm::resetUsageStats,
+                        )
+                    }
+                    SettingsCategory.SYNC -> {
+                        SyncTab(
+                            state = state,
+                            onScanQr = onOpenQrScanner,
+                            onPairManual = vm::pairWithCode,
+                            onSyncNow = vm::syncNow,
+                            onUnpair = vm::unpair,
+                            onToggleSyncHistory = vm::updateSyncHistory,
+                        )
+                    }
+                    SettingsCategory.ABOUT -> {
+                        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                                Image(
+                                    painter = painterResource(id = R.drawable.voscribe_logo),
+                                    contentDescription = "Voscribe",
+                                    modifier = Modifier.size(40.dp),
+                                )
+                                Column {
+                                    Text("Voscribe", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                                    Text("Android 음성 입력 도구", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+private fun isAccessibilityServiceEnabled(context: android.content.Context): Boolean {
+    val enabled = Settings.Secure.getString(
+        context.contentResolver,
+        Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES,
+    ) ?: return false
+    return enabled.contains(context.packageName)
+}

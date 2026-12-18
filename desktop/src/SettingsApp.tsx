@@ -1,6 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { getCurrentWindow, LogicalPosition, LogicalSize } from "@tauri-apps/api/window";
+import { emit } from "@tauri-apps/api/event";
+import {
+  getCurrentWindow,
+  PhysicalPosition,
+  PhysicalSize,
+} from "@tauri-apps/api/window";
 import voscribeIcon from "./assets/voscribe-icon.svg";
 import { DictionaryPanel } from "./components/DictionaryPanel";
 import { HistoryPanel } from "./components/HistoryPanel";
@@ -20,6 +25,7 @@ import type {
   PolishMode,
   PolisherModel,
   SyncStatusInfo,
+  TerminalPasteMode,
   TriggerMode,
 } from "./types";
 
@@ -63,6 +69,9 @@ export default function SettingsApp() {
   const [snapshot, setSnapshot] = useState<AppSnapshot | null>(null);
   const [draft, setDraft] = useState<AppConfig | null>(null);
   const [dirty, setDirty] = useState(false);
+  const dirtyRef = useRef(false);
+  dirtyRef.current = dirty;
+
   const [saving, setSaving] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
 
@@ -83,11 +92,13 @@ export default function SettingsApp() {
   const [historyItems, setHistoryItems] = useState<HistoryItem[]>([]);
   const [syncStatus, setSyncStatus] = useState<SyncStatusInfo | null>(null);
 
-  const loadSnapshot = useCallback(async () => {
+  const loadSnapshot = useCallback(async (forceDraft = false) => {
     const snap = await invoke<AppSnapshot>("get_app_snapshot");
     setSnapshot(snap);
-    setDraft(snap.config);
-    setDirty(false);
+    if (forceDraft || !dirtyRef.current) {
+      setDraft(snap.config);
+      setDirty(false);
+    }
     const [devs, status, dict, hist, sync] = await Promise.all([
       invoke<string[]>("list_mic_devices"),
       invoke<MicStatus>("check_mic_status", {
@@ -105,7 +116,7 @@ export default function SettingsApp() {
   }, []);
 
   useEffect(() => {
-    void loadSnapshot();
+    void loadSnapshot(true);
   }, [loadSnapshot]);
 
   useEffect(() => {
@@ -115,6 +126,7 @@ export default function SettingsApp() {
   useEffect(() => {
     localStorage.setItem(THEME_STORAGE_KEY, theme);
     document.documentElement.dataset.theme = theme;
+    void emit("voiscribe://theme-changed", theme);
   }, [theme]);
 
   useEffect(() => {
@@ -129,8 +141,8 @@ export default function SettingsApp() {
           h: number;
         };
         if (b.w >= 680 && b.h >= 500) {
-          void win.setSize(new LogicalSize(b.w, b.h));
-          void win.setPosition(new LogicalPosition(b.x, b.y));
+          void win.setSize(new PhysicalSize(b.w, b.h));
+          void win.setPosition(new PhysicalPosition(b.x, b.y));
         }
       } catch {
         // ignore invalid bounds
@@ -153,7 +165,7 @@ export default function SettingsApp() {
     const unlistenResize = win.onResized(() => void saveBounds());
     const unlistenMove = win.onMoved(() => void saveBounds());
     const unlistenClose = win.onCloseRequested((e) => {
-      if (dirty) {
+      if (dirtyRef.current) {
         const ok = window.confirm(
           "저장되지 않은 변경사항이 있습니다. 저장하지 않고 닫으시겠습니까?",
         );
@@ -168,7 +180,7 @@ export default function SettingsApp() {
       void unlistenMove.then((f) => f());
       void unlistenClose.then((f) => f());
     };
-  }, [dirty]);
+  }, []);
 
   const stopMicTest = useCallback(() => {
     if (rafRef.current !== null) {
@@ -191,10 +203,42 @@ export default function SettingsApp() {
     return () => stopMicTest();
   }, [stopMicTest]);
 
+  const handleRefreshMics = useCallback(async () => {
+    const devs = await invoke<string[]>("list_mic_devices");
+    setMicList(devs);
+    const status = await invoke<MicStatus>("check_mic_status", {
+      preferredDevice: draft?.selectedMicDevice ?? null,
+    });
+    setMicStatus(status);
+  }, [draft?.selectedMicDevice]);
+
+  useEffect(() => {
+    const onFocus = () => void handleRefreshMics();
+    window.addEventListener("focus", onFocus);
+    return () => window.removeEventListener("focus", onFocus);
+  }, [handleRefreshMics]);
+
   const startMicTest = async () => {
     setMicTestError(null);
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      let audioConstraint: MediaTrackConstraints | boolean = true;
+      const selectedName = draft?.selectedMicDevice;
+      if (selectedName && navigator.mediaDevices.enumerateDevices) {
+        const devices = await navigator.mediaDevices.enumerateDevices();
+        const match = devices.find(
+          (d) =>
+            d.kind === "audioinput" &&
+            (d.label === selectedName ||
+              d.label.includes(selectedName) ||
+              selectedName.includes(d.label)),
+        );
+        if (match?.deviceId) {
+          audioConstraint = { deviceId: { exact: match.deviceId } };
+        }
+      }
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: audioConstraint,
+      });
       streamRef.current = stream;
       const ctx = new AudioContext();
       audioCtxRef.current = ctx;
@@ -235,7 +279,7 @@ export default function SettingsApp() {
     setSaving(true);
     try {
       const res = await invoke<ConfigUpdateResponse>("update_config", {
-        nextConfig,
+        config: nextConfig,
       });
       setDraft(res.config);
       setDirty(false);
@@ -247,27 +291,18 @@ export default function SettingsApp() {
     }
   };
 
-  const handleRefreshMics = async () => {
-    const devs = await invoke<string[]>("list_mic_devices");
-    setMicList(devs);
-    const status = await invoke<MicStatus>("check_mic_status", {
-      preferredDevice: draft?.selectedMicDevice ?? null,
-    });
-    setMicStatus(status);
-  };
-
   const handleSaveApiKey = async () => {
     const key = apiKeyInput.trim();
     if (!key) return;
     await invoke("save_api_key", { apiKey: key });
     setApiKeyInput("");
-    await loadSnapshot();
+    await loadSnapshot(false);
     setNotice("API 키가 저장되었습니다.");
   };
 
   const handleDeleteApiKey = async () => {
     await invoke("delete_api_key");
-    await loadSnapshot();
+    await loadSnapshot(false);
     setNotice("API 키가 삭제되었습니다.");
   };
 
@@ -327,6 +362,34 @@ export default function SettingsApp() {
                       <option value="direct_typing">직접 타이핑</option>
                       <option value="clipboard_paste">클립보드 붙여넣기</option>
                     </select>
+                  </div>
+                  <div className="field-row">
+                    <label htmlFor="terminal-paste">터미널 붙여넣기 키</label>
+                    <select
+                      id="terminal-paste"
+                      value={draft.terminalPasteMode}
+                      onChange={(e) =>
+                        updateDraft({
+                          terminalPasteMode: e.target.value as TerminalPasteMode,
+                        })
+                      }
+                    >
+                      <option value="ctrl_v">Ctrl+V</option>
+                      <option value="ctrl_shift_v">Ctrl+Shift+V</option>
+                      <option value="shift_insert">Shift+Insert</option>
+                    </select>
+                  </div>
+                  <div className="field-row checkbox-row">
+                    <label>
+                      <input
+                        type="checkbox"
+                        checked={draft.appRulesEnabled}
+                        onChange={(e) =>
+                          updateDraft({ appRulesEnabled: e.target.checked })
+                        }
+                      />
+                      앱별 자동 모드 규칙 사용
+                    </label>
                   </div>
                 </div>
               )}
@@ -393,6 +456,25 @@ export default function SettingsApp() {
                     )}
                   </div>
 
+                  <div className="field-row">
+                    <label htmlFor="max-rec-secs">최대 녹음 시간 (초)</label>
+                    <input
+                      id="max-rec-secs"
+                      type="number"
+                      min={10}
+                      max={600}
+                      value={draft.maxRecordingSecs}
+                      onChange={(e) =>
+                        updateDraft({
+                          maxRecordingSecs: Math.max(
+                            10,
+                            Number(e.target.value) || 60,
+                          ),
+                        })
+                      }
+                    />
+                  </div>
+
                   <div className="field-row checkbox-row">
                     <label>
                       <input
@@ -405,6 +487,30 @@ export default function SettingsApp() {
                       음성 미감지 시 자동 종료 (VAD)
                     </label>
                   </div>
+
+                  {draft.vadAutoStopEnabled && (
+                    <div className="field-row">
+                      <label htmlFor="vad-silence">
+                        VAD 무음 대기 시간 (초)
+                      </label>
+                      <input
+                        id="vad-silence"
+                        type="number"
+                        min={1}
+                        max={30}
+                        step={0.5}
+                        value={draft.vadSilenceSecs}
+                        onChange={(e) =>
+                          updateDraft({
+                            vadSilenceSecs: Math.max(
+                              1,
+                              Number(e.target.value) || 3,
+                            ),
+                          })
+                        }
+                      />
+                    </div>
+                  )}
                 </div>
               )}
 
@@ -504,7 +610,7 @@ export default function SettingsApp() {
                       <span
                         className={`badge ${snapshot.apiKeyConfigured ? "ok" : "warn"}`}
                       >
-                        {snapshot.apiKeyConfigured ? "연결됨" : "미설정"}
+                        {snapshot.apiKeyConfigured ? "키 저장됨" : "미설정"}
                       </span>
                     </div>
                     <div className="inline-row">
@@ -536,11 +642,30 @@ export default function SettingsApp() {
                       )}
                     </div>
                   </div>
+                  <div className="field-row">
+                    <label htmlFor="budget-limit">월 예산 한도 (USD)</label>
+                    <input
+                      id="budget-limit"
+                      type="number"
+                      min={1}
+                      max={1000}
+                      step={1}
+                      value={draft.monthlyBudgetUsd}
+                      onChange={(e) =>
+                        updateDraft({
+                          monthlyBudgetUsd: Math.max(
+                            1,
+                            Number(e.target.value) || 10,
+                          ),
+                        })
+                      }
+                    />
+                  </div>
                   <UsageDashboard
                     stats={snapshot.dashboard}
                     onResetStats={async () => {
                       await invoke("reset_usage_stats");
-                      await loadSnapshot();
+                      await loadSnapshot(false);
                     }}
                   />
                 </div>
@@ -553,14 +678,26 @@ export default function SettingsApp() {
                     entries={dictEntries}
                     onUpsert={async (input: DictionaryUpsertInput) => {
                       await invoke("upsert_dictionary_entry", { input });
-                      await loadSnapshot();
+                      await loadSnapshot(false);
                     }}
                     onDelete={async (id: string) => {
                       await invoke("delete_dictionary_entry", { id });
-                      await loadSnapshot();
+                      await loadSnapshot(false);
                     }}
                     onExportJson={async () => {
-                      await invoke<string>("export_dictionary_json");
+                      const json = await invoke<string>(
+                        "export_dictionary_json",
+                      );
+                      const blob = new Blob([json], {
+                        type: "application/json",
+                      });
+                      const url = URL.createObjectURL(blob);
+                      const a = document.createElement("a");
+                      a.href = url;
+                      a.download = "voscribe-dictionary.json";
+                      a.click();
+                      URL.revokeObjectURL(url);
+                      setNotice("개인 사전을 JSON 파일로 내보냈습니다.");
                     }}
                     onImportJson={async (
                       json: string,
@@ -568,9 +705,10 @@ export default function SettingsApp() {
                     ) => {
                       await invoke<DictionaryMergeReport>(
                         "import_dictionary_json",
-                        { json, mode },
+                        { jsonText: json, mode },
                       );
-                      await loadSnapshot();
+                      await loadSnapshot(false);
+                      setNotice("개인 사전을 가져왔습니다.");
                     }}
                   />
                 </div>
@@ -590,11 +728,11 @@ export default function SettingsApp() {
                     }}
                     onDeleteItem={async (eventId: string) => {
                       await invoke("delete_history_item", { eventId });
-                      await loadSnapshot();
+                      await loadSnapshot(false);
                     }}
                     onClearAll={async () => {
                       await invoke("clear_history");
-                      await loadSnapshot();
+                      await loadSnapshot(false);
                     }}
                   />
                 </div>
@@ -614,9 +752,8 @@ export default function SettingsApp() {
                       await persistConfig({ ...draft, ...patch });
                     }}
                     onRegenerateToken={async () => {
-                      const s = await invoke<SyncStatusInfo>(
-                        "regenerate_sync_token_cmd",
-                      );
+                      await invoke("regenerate_sync_token_cmd");
+                      const s = await invoke<SyncStatusInfo>("get_sync_status");
                       setSyncStatus(s);
                     }}
                     onCopyPairingCode={async () => {

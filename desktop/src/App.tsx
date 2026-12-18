@@ -35,20 +35,36 @@ export default function App() {
   }, []);
 
   useEffect(() => {
+    const savedTheme = localStorage.getItem("voscribe.theme") ?? "system";
+    document.documentElement.dataset.theme = savedTheme;
+    const unlistenTheme = listen<string>("voiscribe://theme-changed", (e) => {
+      document.documentElement.dataset.theme = e.payload;
+    });
+    const onStorage = (e: StorageEvent) => {
+      if (e.key === "voscribe.theme" && e.newValue) {
+        document.documentElement.dataset.theme = e.newValue;
+      }
+    };
+    window.addEventListener("storage", onStorage);
+
     void loadStatus();
     const unlistenRec = listen<boolean>("voiscribe://recording-state", (e) => {
       setPhase(e.payload ? "recording" : "ready");
+      if (e.payload) setErrorMsg(null);
     });
     const unlistenOverlay = listen<OverlayStatePayload>(
       "voiscribe://overlay-state",
       (e) => {
         if (e.payload.phase === "hidden" || e.payload.phase === "done") {
           setPhase("ready");
+          setErrorMsg(null);
           void loadStatus();
         } else {
           setPhase(e.payload.phase);
           if (e.payload.phase === "error") {
             setErrorMsg(e.payload.message);
+          } else {
+            setErrorMsg(null);
           }
         }
       },
@@ -61,6 +77,8 @@ export default function App() {
 
     return () => {
       window.removeEventListener("focus", onFocus);
+      window.removeEventListener("storage", onStorage);
+      void unlistenTheme.then((fn) => fn());
       void unlistenRec.then((fn) => fn());
       void unlistenOverlay.then((fn) => fn());
       void unlistenData.then((fn) => fn());
@@ -83,7 +101,7 @@ export default function App() {
           : phase === "error"
             ? "오류"
             : !apiKeyOk && cfg
-              ? "API 키 필요"
+              ? "API 키 미입력"
               : "준비됨";
 
   const statusTone =
@@ -91,9 +109,11 @@ export default function App() {
       ? "recording"
       : phase === "transcribing" || phase === "polishing"
         ? "processing"
-        : phase === "error" || (!apiKeyOk && cfg)
+        : phase === "error"
           ? "error"
-          : "ready";
+          : !apiKeyOk && cfg
+            ? "notice"
+            : "ready";
 
   const polishSummary =
     cfg?.polishMode === "raw"

@@ -53,6 +53,7 @@ android/.idea/
 android/*.iml
 android/captures/
 android/.cxx/
+android/.kotlin/
 
 # OS & Editors
 .DS_Store

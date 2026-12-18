@@ -155,77 +155,36 @@ private fun VoiscribeRootScreen(
         return
     }
 
-    val tabs = MainTab.entries
-    val activeTab = tabs[selectedTabIndex]
+    var showSettings by remember { mutableStateOf(false) }
+
+    if (showSettings) {
+        SettingsHubScreen(
+            state = state,
+            vm = vm,
+            onBackToMain = { showSettings = false },
+            onOpenQrScanner = {
+                qrLauncher.launch(Intent(context, QrScannerActivity::class.java))
+            },
+            onExportDictionary = { exportDictLauncher.launch("dictionary.v1.json") },
+            onImportDictionary = { mode ->
+                pendingImportMode = mode
+                importDictLauncher.launch(arrayOf("application/json", "text/plain", "*/*"))
+            },
+            onReplayOnboarding = {
+                showSettings = false
+                forceOnboarding = true
+            },
+        )
+        return
+    }
 
     Scaffold(
-        topBar = {
-            TopAppBar(title = { Text("Voiscribe · ${activeTab.label}") })
-        },
         snackbarHost = { SnackbarHost(snackbarHostState) },
-        bottomBar = {
-            NavigationBar {
-                tabs.forEachIndexed { idx, tab ->
-                    NavigationBarItem(
-                        selected = idx == selectedTabIndex,
-                        onClick = { selectedTabIndex = idx },
-                        icon = { Icon(tab.icon, contentDescription = tab.label) },
-                        label = { Text(tab.label) },
-                    )
-                }
-            }
-        },
     ) { innerPadding ->
-        Box(modifier = Modifier.padding(innerPadding)) {
-            when (activeTab) {
-                MainTab.HOME -> DashboardTab(
-                    state = state,
-                    onRecoverCorrupt = vm::recoverCorruptUsageFiles,
-                    onSyncNow = vm::syncNow,
-                )
-                MainTab.HISTORY -> HistoryTab(
-                    state = state,
-                    onToggleSaveHistory = vm::updateSaveHistory,
-                    onDeleteItem = vm::deleteHistoryItem,
-                    onClearAll = vm::clearAllHistory,
-                    onResetStats = vm::resetUsageStats,
-                )
-                MainTab.DICTIONARY -> DictionaryTab(
-                    state = state,
-                    onUpsert = vm::upsertDictionaryEntry,
-                    onDelete = vm::deleteDictionaryEntry,
-                    onExportJson = { exportDictLauncher.launch("dictionary.v1.json") },
-                    onImportMergeJson = {
-                        pendingImportMode = DictionaryImportMode.MERGE
-                        importDictLauncher.launch(arrayOf("application/json", "text/plain"))
-                    },
-                    onImportOverwriteJson = {
-                        pendingImportMode = DictionaryImportMode.OVERWRITE
-                        importDictLauncher.launch(arrayOf("application/json", "text/plain"))
-                    },
-                )
-                MainTab.SYNC -> SyncTab(
-                    state = state,
-                    onScanQr = { qrLauncher.launch(Intent(context, QrScannerActivity::class.java)) },
-                    onPairManual = vm::pairWithCode,
-                    onSyncNow = vm::syncNow,
-                    onUnpair = vm::unpair,
-                    onToggleSyncHistory = vm::updateSyncHistory,
-                )
-                MainTab.SETTINGS -> SettingsTab(
-                    state = state,
-                    onSaveApiKey = vm::saveApiKey,
-                    onSelectModel = vm::updateModel,
-                    onSelectPolishMode = vm::updatePolishMode,
-                    onSelectOverlayMode = vm::updateOverlayDisplayMode,
-                    onToggleClipboardOnly = vm::updateClipboardOnlyMode,
-                    onChangeMaxRecSec = vm::updateMaxRecordingSec,
-                    onChangeVadSettings = vm::updateVadSettings,
-                    onChangeMonthlyLimit = vm::updateMonthlyBudgetLimitUsd,
-                    onUpdateBlockedPackages = vm::updateBlockedPackages,
-                    onReopenOnboarding = { forceOnboarding = true },
-                )
-            }
-        }
+        MainStatusScreen(
+            state = state,
+            onOpenSettings = { showSettings = true },
+            modifier = Modifier.padding(innerPadding),
+        )
     }
 }

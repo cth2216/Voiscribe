@@ -61,6 +61,10 @@ impl OverlayController {
                 || payload.message.contains("경고")
                 || payload.message.contains("기본 마이크");
 
+            let is_actionable_error =
+                payload.phase == OverlayPhase::Error && !is_transient_error;
+            let _ = win.set_ignore_cursor_events(!is_actionable_error);
+
             let auto_hide_ms = match payload.phase {
                 OverlayPhase::Done => {
                     if payload.message == "입력 완료" {
