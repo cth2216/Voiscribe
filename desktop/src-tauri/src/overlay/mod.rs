@@ -1,5 +1,5 @@
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde::Serialize;
@@ -33,14 +33,35 @@ pub struct OverlayStatePayload {
     pub countdown_active: bool,
 }
 
+impl Default for OverlayStatePayload {
+    fn default() -> Self {
+        Self {
+            phase: OverlayPhase::Hidden,
+            message: String::new(),
+            rms: 0.0,
+            elapsed_secs: 0.0,
+            remaining_secs: 0,
+            countdown_active: false,
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct OverlayController {
     generation: Arc<AtomicU64>,
+    current_state: Arc<Mutex<OverlayStatePayload>>,
 }
 
 impl OverlayController {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn current_state(&self) -> OverlayStatePayload {
+        self.current_state
+            .lock()
+            .map(|guard| guard.clone())
+            .unwrap_or_default()
     }
 
     pub fn configure_window<R: Runtime>(&self, app: &AppHandle<R>) {
@@ -52,6 +73,9 @@ impl OverlayController {
 
     pub fn show_state<R: Runtime>(&self, app: &AppHandle<R>, payload: OverlayStatePayload) {
         let gen = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
+        if let Ok(mut guard) = self.current_state.lock() {
+            *guard = payload.clone();
+        }
         if let Some(win) = app.get_webview_window(OVERLAY_WINDOW_LABEL) {
             apply_non_activating_styles(&win);
             let _ = win.emit(OVERLAY_EVENT_NAME, &payload);
@@ -85,22 +109,17 @@ impl OverlayController {
 
             if let Some(delay_ms) = auto_hide_ms {
                 let gen_ref = Arc::clone(&self.generation);
+                let state_ref = Arc::clone(&self.current_state);
                 let app_handle = app.clone();
                 tauri::async_runtime::spawn(async move {
                     tokio::time::sleep(Duration::from_millis(delay_ms)).await;
                     if gen_ref.load(Ordering::SeqCst) == gen {
+                        let hidden_payload = OverlayStatePayload::default();
+                        if let Ok(mut guard) = state_ref.lock() {
+                            *guard = hidden_payload.clone();
+                        }
                         if let Some(w) = app_handle.get_webview_window(OVERLAY_WINDOW_LABEL) {
-                            let _ = w.emit(
-                                OVERLAY_EVENT_NAME,
-                                &OverlayStatePayload {
-                                    phase: OverlayPhase::Hidden,
-                                    message: String::new(),
-                                    rms: 0.0,
-                                    elapsed_secs: 0.0,
-                                    remaining_secs: 0,
-                                    countdown_active: false,
-                                },
-                            );
+                            let _ = w.emit(OVERLAY_EVENT_NAME, &hidden_payload);
                             tokio::time::sleep(Duration::from_millis(200)).await;
                             if gen_ref.load(Ordering::SeqCst) == gen {
                                 let _ = w.hide();
@@ -113,6 +132,9 @@ impl OverlayController {
     }
 
     pub fn update_level<R: Runtime>(&self, app: &AppHandle<R>, payload: OverlayStatePayload) {
+        if let Ok(mut guard) = self.current_state.lock() {
+            *guard = payload.clone();
+        }
         if let Some(win) = app.get_webview_window(OVERLAY_WINDOW_LABEL) {
             let _ = win.emit(OVERLAY_EVENT_NAME, &payload);
         }
@@ -120,6 +142,9 @@ impl OverlayController {
 
     pub fn hide<R: Runtime>(&self, app: &AppHandle<R>) {
         self.generation.fetch_add(1, Ordering::SeqCst);
+        if let Ok(mut guard) = self.current_state.lock() {
+            *guard = OverlayStatePayload::default();
+        }
         if let Some(win) = app.get_webview_window(OVERLAY_WINDOW_LABEL) {
             let _ = win.hide();
         }

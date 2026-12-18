@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 
@@ -48,13 +49,24 @@ export function OverlayApp() {
   const [state, setState] = useState<OverlayStatePayload>(INITIAL_STATE);
 
   useEffect(() => {
+    let active = true;
     const unlisten = listen<OverlayStatePayload>(
       "voiscribe://overlay-state",
       (event) => {
-        setState(event.payload);
+        if (active) {
+          setState(event.payload);
+        }
       },
     );
+    void invoke<OverlayStatePayload>("get_overlay_state")
+      .then((payload) => {
+        if (active) {
+          setState(payload);
+        }
+      })
+      .catch(() => {});
     return () => {
+      active = false;
       void unlisten.then((fn) => fn());
     };
   }, []);
@@ -89,25 +101,27 @@ export function OverlayApp() {
       <div className="capsule-body">
         <div className="capsule-top">
           <span className="capsule-message">{getCompactMessage(state)}</span>
-          {state.phase === "recording" && (
-            <span
-              className={`capsule-time ${state.countdownActive ? "countdown" : ""}`}
-            >
-              {state.countdownActive
-                ? `-${state.remainingSecs}s`
-                : formatTime(state.elapsedSecs)}
-            </span>
-          )}
-          {showCloseBtn && (
-            <button
-              type="button"
-              className="capsule-close"
-              onClick={handleClose}
-              aria-label="닫기"
-            >
-              ×
-            </button>
-          )}
+          <div className="capsule-right-slot">
+            {state.phase === "recording" && (
+              <span
+                className={`capsule-time ${state.countdownActive ? "countdown" : ""}`}
+              >
+                {state.countdownActive
+                  ? `-${state.remainingSecs}s`
+                  : formatTime(state.elapsedSecs)}
+              </span>
+            )}
+            {showCloseBtn && (
+              <button
+                type="button"
+                className="capsule-close"
+                onClick={handleClose}
+                aria-label="닫기"
+              >
+                ×
+              </button>
+            )}
+          </div>
         </div>
         {state.phase === "recording" && (
           <div className="level-track">

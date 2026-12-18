@@ -1358,6 +1358,11 @@ async fn open_settings_window(app: AppHandle) -> Result<(), String> {
     Ok(())
 }
 
+#[tauri::command]
+fn get_overlay_state(state: State<'_, AppState>) -> OverlayStatePayload {
+    state.overlay.current_state()
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let _ = tracing_subscriber::fmt()
@@ -1428,6 +1433,7 @@ pub fn run() {
             get_sync_status,
             regenerate_sync_token_cmd,
             copy_pairing_code,
+            get_overlay_state,
             get_pairing_qr_svg,
             set_window_content_protected,
             open_settings_window

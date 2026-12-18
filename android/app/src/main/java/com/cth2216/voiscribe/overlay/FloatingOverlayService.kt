@@ -225,7 +225,7 @@ class FloatingOverlayService : Service() {
                         stopPulse(root)
                         spinner.visibility = View.VISIBLE
                         bg.setColor(COLOR_IDLE)
-                        bg.setStroke((2.5f * density).toInt(), COLOR_PROCESSING_RING)
+                        bg.setStroke(0, android.graphics.Color.TRANSPARENT)
                     }
                     is DictationPhase.Done -> {
                         stopPulse(root)

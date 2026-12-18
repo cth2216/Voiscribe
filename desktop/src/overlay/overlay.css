@@ -111,6 +111,14 @@ body,
   text-overflow: ellipsis;
 }
 
+.capsule-right-slot {
+  min-width: 44px;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-shrink: 0;
+}
+
 .capsule-time {
   font-size: 12px;
   font-variant-numeric: tabular-nums;
