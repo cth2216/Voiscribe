@@ -216,7 +216,13 @@ export default function SettingsApp() {
   useEffect(() => {
     const onFocus = () => void handleRefreshMics();
     window.addEventListener("focus", onFocus);
-    return () => window.removeEventListener("focus", onFocus);
+    const media = navigator.mediaDevices;
+    const onDeviceChange = () => void handleRefreshMics();
+    media?.addEventListener?.("devicechange", onDeviceChange);
+    return () => {
+      window.removeEventListener("focus", onFocus);
+      media?.removeEventListener?.("devicechange", onDeviceChange);
+    };
   }, [handleRefreshMics]);
 
   const startMicTest = async () => {
@@ -235,6 +241,10 @@ export default function SettingsApp() {
         );
         if (match?.deviceId) {
           audioConstraint = { deviceId: { exact: match.deviceId } };
+        } else {
+          setMicTestError(
+            `선택한 마이크(${selectedName})를 브라우저 오디오 장치에서 찾지 못해 시스템 기본 마이크로 측정합니다.`,
+          );
         }
       }
       const stream = await navigator.mediaDevices.getUserMedia({
@@ -285,6 +295,10 @@ export default function SettingsApp() {
       setSnapshot((prev) => (prev ? { ...prev, config: res.config } : prev));
       setDraft(res.config);
       setDirty(false);
+      const status = await invoke<MicStatus>("check_mic_status", {
+        preferredDevice: res.config.selectedMicDevice ?? null,
+      });
+      setMicStatus(status);
       setNotice(res.hotkeyWarning ?? "설정이 저장되었습니다.");
     } catch (err) {
       setNotice(err instanceof Error ? err.message : String(err));
