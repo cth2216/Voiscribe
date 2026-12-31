@@ -226,9 +226,7 @@ class GeminiProvidersTest {
                 customVocabulary = listOf("voiscribe <app> & tool"),
             ),
         )
-        val thinkingLevel = flashPayload["generationConfig"]!!.jsonObject["thinkingConfig"]!!
-            .jsonObject["thinkingLevel"]!!.jsonPrimitive.content
-        assertEquals("LOW", thinkingLevel)
+        assertNull(flashPayload["generationConfig"])
 
         val userText = flashPayload["contents"]!!.jsonArray[0].jsonObject["parts"]!!
             .jsonArray[0].jsonObject["text"]!!.jsonPrimitive.content

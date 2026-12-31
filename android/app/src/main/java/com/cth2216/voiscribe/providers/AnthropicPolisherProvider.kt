@@ -1,5 +1,6 @@
 package com.cth2216.voiscribe.providers
 
+import com.cth2216.voiscribe.storage.ReasoningLevel
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonArray
@@ -31,6 +32,11 @@ class AnthropicPolisherProvider(
         val payload = buildJsonObject {
             put("model", modelName)
             put("max_tokens", MAX_TOKENS)
+            when (val level = request.reasoningLevel) {
+                ReasoningLevel.DEFAULT -> Unit
+                ReasoningLevel.MINIMAL -> put("thinking", buildJsonObject { put("type", "disabled") })
+                else -> put("output_config", buildJsonObject { put("effort", level.id) })
+            }
             put("system", PolisherPrompts.system(request))
             put(
                 "messages",
@@ -51,7 +57,7 @@ class AnthropicPolisherProvider(
             .post(payload.toString().toRequestBody(GeminiConstants.JSON_MEDIA_TYPE))
             .build()
 
-        val body = ApiHttp.json(client, httpRequest, "Anthropic")
+        val body = ApiHttp.json(ApiHttp.forReasoning(client, request.reasoningLevel), httpRequest, "Anthropic")
         // A truncated answer would silently drop the end of the dictation; fall back to the raw text instead.
         if (body["stop_reason"]?.jsonPrimitive?.contentOrNull == "max_tokens") {
             throw ProviderException.Invalid("교정 결과가 잘렸습니다.")

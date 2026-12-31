@@ -23,6 +23,7 @@ import com.cth2216.voiscribe.storage.HistoryItem
 import com.cth2216.voiscribe.storage.OpenAiSttModel
 import com.cth2216.voiscribe.storage.OverlayDisplayMode
 import com.cth2216.voiscribe.storage.PolishMode
+import com.cth2216.voiscribe.storage.ReasoningLevel
 import com.cth2216.voiscribe.storage.PolisherModel
 import com.cth2216.voiscribe.storage.SttBackend
 import com.cth2216.voiscribe.storage.UsageHistoryStore
@@ -307,6 +308,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun updatePolishMode(mode: PolishMode) {
         viewModelScope.launch { container.settingsRepository.updatePolishMode(mode) }
+    }
+
+    fun updatePolishReasoningLevel(level: ReasoningLevel) {
+        viewModelScope.launch { container.settingsRepository.updatePolishReasoningLevel(level) }
     }
 
     fun updateOverlayDisplayMode(mode: OverlayDisplayMode) {

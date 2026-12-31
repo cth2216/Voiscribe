@@ -2,6 +2,7 @@ package com.cth2216.voiscribe.providers
 
 import com.cth2216.voiscribe.storage.PolishMode
 import com.cth2216.voiscribe.storage.PolisherModel
+import com.cth2216.voiscribe.storage.ReasoningLevel
 
 data class TokenUsage(
     val inputTokens: Long = 0L,
@@ -36,6 +37,7 @@ data class PolishRequest(
     val model: PolisherModel,
     val customVocabulary: List<String> = emptyList(),
     val appContext: String? = null,
+    val reasoningLevel: ReasoningLevel = ReasoningLevel.DEFAULT,
 )
 
 data class PolishResult(

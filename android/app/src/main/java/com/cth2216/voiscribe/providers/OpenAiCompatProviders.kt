@@ -1,5 +1,6 @@
 package com.cth2216.voiscribe.providers
 
+import com.cth2216.voiscribe.storage.ReasoningLevel
 import com.cth2216.voiscribe.storage.SttApiProvider
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -212,6 +213,12 @@ class OpenAiCompatiblePolisherProvider(
         val payload = buildJsonObject {
             put("model", modelName)
             put("stream", false)
+            // OpenAI and compatible servers call the lowest level "none".
+            when (val level = request.reasoningLevel) {
+                ReasoningLevel.DEFAULT -> Unit
+                ReasoningLevel.MINIMAL -> put("reasoning_effort", "none")
+                else -> put("reasoning_effort", level.id)
+            }
             put(
                 "messages",
                 buildJsonArray {
@@ -226,7 +233,7 @@ class OpenAiCompatiblePolisherProvider(
             .post(payload.toString().toRequestBody(GeminiConstants.JSON_MEDIA_TYPE))
             .build()
 
-        val body = ApiHttp.json(client, httpRequest, providerName)
+        val body = ApiHttp.json(ApiHttp.forReasoning(client, request.reasoningLevel), httpRequest, providerName)
         val choice = (body["choices"] as? JsonArray)?.firstOrNull() as? JsonObject
         val text = ((choice?.get("message") as? JsonObject)?.get("content") as? JsonPrimitive)
             ?.contentOrNull?.trim()

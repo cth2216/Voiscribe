@@ -2,7 +2,7 @@ package com.cth2216.voiscribe.providers
 
 import com.cth2216.voiscribe.security.SecretRedactor
 import com.cth2216.voiscribe.storage.PolishMode
-import com.cth2216.voiscribe.storage.PolisherModel
+import com.cth2216.voiscribe.storage.ReasoningLevel
 import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.io.InterruptedIOException
@@ -103,8 +103,13 @@ internal object GeminiProtocolHelpers {
         json.decodeFromString<PolishPromptsDoc>(raw)
     }
 
-    fun loadModePrompt(mode: PolishMode): String =
-        promptsDoc.modes[mode.id]?.systemPrompt.orEmpty()
+    fun loadModePrompt(mode: PolishMode): String = modePrompt(mode) { promptsDoc.modes[it]?.systemPrompt }
+
+    /** A polishing mode the prompt file does not define yet (e.g. "auto") uses the light prompt. */
+    fun modePrompt(mode: PolishMode, lookup: (String) -> String?): String {
+        if (mode.skipPolisher) return ""
+        return lookup(mode.id)?.takeIf { it.isNotBlank() } ?: lookup(PolishMode.LIGHT.id).orEmpty()
+    }
 
     fun sanitizeCustomVocabulary(terms: List<String>): List<String> {
         val seen = linkedSetOf<String>()
@@ -479,7 +484,7 @@ class GeminiPolisherProvider(
             .build()
 
         val response = try {
-            client.newCall(httpReq).execute()
+            ApiHttp.forReasoning(client, request.reasoningLevel).newCall(httpReq).execute()
         } catch (e: IOException) {
             throw GeminiProtocolHelpers.mapIoException(e)
         }
@@ -532,15 +537,14 @@ class GeminiPolisherProvider(
                         )
                     },
                 )
-                if (request.model == PolisherModel.GEMINI_3_8_FLASH) {
-                    // Mandatory for gemini-3.8-flash: thinkingLevel = "LOW"
+                if (request.reasoningLevel != ReasoningLevel.DEFAULT) {
                     put(
                         "generationConfig",
                         buildJsonObject {
                             put(
                                 "thinkingConfig",
                                 buildJsonObject {
-                                    put("thinkingLevel", "LOW")
+                                    put("thinkingLevel", request.reasoningLevel.name)
                                 },
                             )
                         },

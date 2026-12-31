@@ -107,8 +107,8 @@ android {
         applicationId = "com.cth2216.voiscribe"
         minSdk = 26
         targetSdk = 35
-        versionCode = 3
-        versionName = "2.0.1"
+        versionCode = 4
+        versionName = "2.1.0"
         base.archivesName.set("Voiscribe-$versionName")
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"

@@ -14,6 +14,9 @@ enum class PolishMode(
     @SerialName("raw")
     RAW("raw", "원문 그대로", "2단계 교정을 생략하고 전사 원문을 즉시 입력합니다.", true),
 
+    @SerialName("auto")
+    AUTO("auto", "자동", "활성 앱과 말한 내용에 맞춰 알맞은 형식으로 정리합니다.", false),
+
     @SerialName("light")
     LIGHT("light", "가볍게 다듬기", "추임새·반복·중간 정정을 깔끔하게 정리하고 말투는 유지합니다.", false),
 
@@ -25,6 +28,19 @@ enum class PolishMode(
 
     companion object {
         fun fromId(id: String?): PolishMode = entries.firstOrNull { it.id == id } ?: LIGHT
+    }
+}
+
+/** How much the polisher model may reason. [DEFAULT] sends no reasoning option at all. */
+enum class ReasoningLevel(val id: String, val label: String) {
+    DEFAULT("default", "기본"),
+    MINIMAL("minimal", "최소"),
+    LOW("low", "낮음"),
+    MEDIUM("medium", "보통"),
+    HIGH("high", "높음");
+
+    companion object {
+        fun fromId(id: String?): ReasoningLevel = entries.firstOrNull { it.id == id } ?: DEFAULT
     }
 }
 
@@ -76,14 +92,14 @@ enum class PolisherModel(
     @SerialName("gemini-3.8-flash")
     GEMINI_3_8_FLASH(
         "gemini-3.8-flash",
-        "Gemini 3.8 Flash (기본 · LOW 추론)",
-        "정확한 한국어·개발용어 교정 (thinkingLevel: LOW 고정)",
+        "Gemini 3.8 Flash (정확도 우선)",
+        "정확한 한국어·개발용어 교정",
     ),
 
     @SerialName("gemini-3.5-flash-lite")
     GEMINI_3_5_FLASH_LITE(
         "gemini-3.5-flash-lite",
-        "Gemini 3.5 Flash-Lite (초저지연 · 저비용)",
+        "Gemini 3.5 Flash-Lite (기본 · 초저지연 · 저비용)",
         "빠른 응답과 최소 비용으로 가볍게 교정",
     ),
 
@@ -104,7 +120,7 @@ enum class PolisherModel(
 
     companion object {
         fun fromId(id: String?): PolisherModel =
-            entries.firstOrNull { it.modelId == id } ?: GEMINI_3_8_FLASH
+            entries.firstOrNull { it.modelId == id } ?: GEMINI_3_5_FLASH_LITE
     }
 }
 
@@ -242,8 +258,9 @@ data class BudgetLedger(
 
 data class AppSettings(
     val deviceId: String = "",
-    val selectedModel: PolisherModel = PolisherModel.GEMINI_3_8_FLASH,
+    val selectedModel: PolisherModel = PolisherModel.GEMINI_3_5_FLASH_LITE,
     val polishMode: PolishMode = PolishMode.RAW,
+    val polishReasoningLevel: ReasoningLevel = ReasoningLevel.DEFAULT,
     val sttBackend: SttBackend = SttBackend.Local,
     val localModelId: String = "tinyasr-ko",
     val openAiSttModel: OpenAiSttModel = OpenAiSttModel.GPT_TRANSCRIBE,

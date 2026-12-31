@@ -202,7 +202,7 @@ private fun polisherProviderLabel(provider: PolisherProviderKind): String = when
 }
 
 private fun defaultModelForProvider(provider: PolisherProviderKind): PolisherModel = when (provider) {
-    PolisherProviderKind.GEMINI -> PolisherModel.GEMINI_3_8_FLASH
+    PolisherProviderKind.GEMINI -> PolisherModel.GEMINI_3_5_FLASH_LITE
     PolisherProviderKind.OPENAI -> PolisherModel.GPT_6_LUNA
     PolisherProviderKind.ANTHROPIC -> PolisherModel.CLAUDE_HAIKU
     PolisherProviderKind.CUSTOM -> PolisherModel.CUSTOM
