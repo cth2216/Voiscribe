@@ -1,0 +1,31 @@
+name: 버그 제보 / Bug Report
+description: Voiscribe에서 발견한 문제를 알려주세요. / Report a problem with Voiscribe.
+body:
+  - type: dropdown
+    id: platform
+    attributes:
+      label: 플랫폼 / Platform
+      options:
+        - Windows
+        - Android
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: 앱 버전 / App version
+      placeholder: "예: 2.0.0 / e.g. 2.0.0"
+    validations:
+      required: true
+  - type: textarea
+    id: problem
+    attributes:
+      label: 문제 설명 / Problem description
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: 재현 방법 또는 스크린샷 / Steps to reproduce or screenshots
+    validations:
+      required: false

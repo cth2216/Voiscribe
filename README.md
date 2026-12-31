@@ -15,8 +15,25 @@
 
 [GitHub에서 최신 릴리즈 다운로드](https://github.com/cth2216/voiscribe/releases/latest)
 
-1. **Windows** — `Voiscribe_2.0.0_x64-setup.exe`를 내려받아 실행하세요. SmartScreen 경고가 뜨면 위 릴리즈에서 받은 파일인지 확인한 뒤 **추가 정보 → 실행**을 선택하세요.
-2. **Android** — `Voiscribe-2.0.0-release.apk`를 내려받아 여세요. 설치 허용 안내가 뜨면 APK를 연 앱에 설치를 허용하세요. Voiscribe를 실행하고 안내에 따라 마이크, 다른 앱 위에 표시, 접근성 권한을 켜세요. 접근성이 제한되면 **앱 정보 → ⋮ → 제한된 설정 허용**을 선택한 뒤 다시 시도하세요.
+1. **Windows** — `Voiscribe_2.0.0_x64-setup.exe`를 내려받고 아래 보안 안내에 따라 파일을 확인한 뒤 실행하세요.
+2. **Android** — `Voiscribe-2.0.0-release.apk`를 내려받고 아래 안내에 따라 파일을 확인한 뒤 설치하세요. Voiscribe를 열고 안내에 따라 마이크, 다른 앱 위에 표시, 접근성 권한을 켜세요.
+
+## 설치 시 보안 경고 및 안전한 다운로드 안내
+
+> **공식 GitHub 저장소의 Releases에서만 다운로드하세요.** 파일을 열기 전에 릴리즈 노트의 **SHA-256 체크섬**과 대조하세요. 값이 다르면 설치하지 마세요. [공식 저장소](https://github.com/cth2216/voiscribe) · [최신 릴리즈](https://github.com/cth2216/voiscribe/releases/latest)
+
+Windows에서는 다운로드 폴더에서 PowerShell을 열고 아래 명령을 실행하세요. APK를 확인할 때는 명령의 파일명을 APK 이름으로 바꾸세요.
+
+```powershell
+Get-FileHash .\Voiscribe_2.0.0_x64-setup.exe -Algorithm SHA256
+```
+
+Voiscribe는 1인 개발자가 무료로 배포합니다. Windows 설치 파일에는 유료 코드 서명 인증서를 사용하지 않으며, Android 앱은 Google Play 스토어에 등록하지 않고 GitHub에서 직접 배포하므로 설치 중 경고가 나올 수 있습니다. 전체 소스 코드는 이 저장소에 공개되어 있습니다.
+
+- **Windows** — 체크섬을 확인한 뒤 SmartScreen의 **Windows의 PC 보호** 창이 뜨면 **추가 정보 → 실행**을 선택하세요. [Microsoft SmartScreen 안내](https://learn.microsoft.com/windows/apps/package-and-deploy/smartscreen-reputation)
+- **Android APK 설치** — **출처를 알 수 없는 앱 설치** 설정에서 APK를 연 브라우저나 파일 관리자에만 **이 출처 허용**을 잠시 켜세요. 설치가 끝나면 보안을 위해 해당 허용을 반드시 다시 꺼두시길 권장합니다. [Android 앱 설치 안내](https://support.google.com/pixelphone/answer/7391672?hl=ko)
+- **Google Play 프로텍트** — 체크섬이 일치하고 미확인 개발자 경고에 해당 옵션이 표시되면 **세부정보 더보기 → 무시하고 설치**를 선택할 수 있습니다. 유해 앱으로 표시되면 설치를 중단하세요. [Google Play 프로텍트 안내](https://support.google.com/android/answer/2812853?hl=ko)
+- **Android 13 이상 접근성 권한** — 권한을 켤 수 없다면 **설정 → 애플리케이션 → Voiscribe → 오른쪽 상단 ⋮ → 제한된 설정 허용**을 선택한 뒤 접근성 설정으로 돌아가 Voiscribe를 켜세요. [제한된 설정 안내](https://support.google.com/android/answer/12623953?hl=ko)
 
 ## 바로 사용하기
 
@@ -34,6 +51,10 @@
 ## PC와 스마트폰 동기화 (선택)
 
 입력 기록과 개인 사전을 두 기기에서 함께 쓰고 싶을 때 <strong>설정 → 기기 동기화 (선택)</strong>를 켜세요. 두 기기에 Tailscale을 설치하고 같은 계정으로 로그인한 뒤 화면 안내에 따라 연결하면 됩니다. 동기화는 기본으로 꺼져 있으며, 한 기기만 쓴다면 Tailscale 설치나 설정이 필요 없습니다.
+
+## 문의 · 버그 제보 (Issues)
+
+버그 제보, 문의, 기능 제안은 [GitHub Issues](https://github.com/cth2216/voiscribe/issues)에 남겨주세요.
 
 ## 오픈소스 출처와 라이선스
 

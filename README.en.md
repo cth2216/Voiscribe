@@ -15,8 +15,25 @@ Speak and Voiscribe types into the active text field. Download the **TinyASR Kor
 
 [Download the latest release on GitHub](https://github.com/cth2216/voiscribe/releases/latest)
 
-1. **Windows** — Download and run `Voiscribe_2.0.0_x64-setup.exe`. If SmartScreen shows a warning, check that you downloaded the file from the release page above, then select **More info → Run anyway**.
-2. **Android** — Download and open `Voiscribe-2.0.0-release.apk`. If prompted, allow the app you opened the APK with to install it. Open Voiscribe and follow the prompts to allow microphone access, display over other apps, and accessibility access. If Android restricts accessibility access, choose **App info → ⋮ → Allow restricted settings** and try again.
+1. **Windows** — Download `Voiscribe_2.0.0_x64-setup.exe` and follow the guide below to verify the file before running it.
+2. **Android** — Download `Voiscribe-2.0.0-release.apk` and follow the guide below to verify the file before installing it. Open Voiscribe and follow the prompts to allow microphone access, display over other apps, and accessibility access.
+
+## Security Warning & Safe Download Guide
+
+> **Download only from Releases in the official GitHub repository.** Before opening the file, compare its **SHA-256 checksum** with the one in the release notes. If the checksums differ, stop the installation. [Official repository](https://github.com/cth2216/voiscribe) · [Latest release](https://github.com/cth2216/voiscribe/releases/latest)
+
+On Windows, open PowerShell in your downloads folder and run the command below. To check the APK, replace the filename in the command with the APK filename.
+
+```powershell
+Get-FileHash .\Voiscribe_2.0.0_x64-setup.exe -Algorithm SHA256
+```
+
+Voiscribe is maintained and distributed for free by one developer. The Windows installer uses no paid code-signing certificate, and the Android app is distributed directly through GitHub outside Google Play, so you may see security warnings during installation. The full source code is available in this repository.
+
+- **Windows** — After verifying the checksum, select **More info → Run anyway** if SmartScreen shows **Windows protected your PC**. [Microsoft SmartScreen guide](https://learn.microsoft.com/windows/apps/package-and-deploy/smartscreen-reputation)
+- **Installing the Android APK** — In **Install unknown apps**, temporarily turn on **Allow from this source** for the browser or file manager you opened the APK with. For your security, turn that permission off again as soon as installation finishes. [Android installation guide](https://support.google.com/pixelphone/answer/7391672)
+- **Google Play Protect** — If the checksum matches and the unverified developer warning offers the option, select **More details → Install anyway**. If Play Protect identifies the app as harmful, stop the installation. [Google Play Protect guide](https://support.google.com/android/answer/2812853)
+- **Accessibility on Android 13 and later** — If you cannot enable accessibility, go to **Settings → Apps → Voiscribe → ⋮ in the upper-right corner → Allow restricted settings**. Then return to Accessibility settings and turn on Voiscribe. [Restricted settings guide](https://support.google.com/android/answer/12623953)
 
 ## Get started
 
@@ -34,6 +51,10 @@ Add an API key for the service you want to use in Settings. You can choose trans
 ## Sync your PC and phone (optional)
 
 To share your dictation history and personal dictionary across devices, turn on **Settings → Device sync (optional)**. Install Tailscale on both devices, sign in to the same account, and follow the on-screen instructions to pair them. Sync is off by default. If you use Voiscribe on one device, you can skip Tailscale setup.
+
+## Questions, bugs, and feature requests
+
+Please share bug reports, questions, and feature suggestions in [GitHub Issues](https://github.com/cth2216/voiscribe/issues).
 
 ## Open-source credits and licenses
 

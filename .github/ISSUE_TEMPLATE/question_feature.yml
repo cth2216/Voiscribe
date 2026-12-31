@@ -1,0 +1,28 @@
+name: 문의 · 기능 제안 / Question & Feature Request
+description: 질문하거나 기능을 제안해 주세요. / Ask a question or suggest a feature.
+body:
+  - type: dropdown
+    id: kind
+    attributes:
+      label: 유형 / Type
+      options:
+        - 문의 / Question
+        - 제안 / Feature request
+    validations:
+      required: true
+  - type: dropdown
+    id: platform
+    attributes:
+      label: 플랫폼 / Platform
+      options:
+        - Windows
+        - Android
+        - 공통 또는 기타 / General or other
+    validations:
+      required: true
+  - type: textarea
+    id: details
+    attributes:
+      label: 내용 / Details
+    validations:
+      required: true
