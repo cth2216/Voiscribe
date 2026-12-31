@@ -13,7 +13,8 @@ data class TokenUsage(
         fun normalized(input: Long, output: Long, total: Long?): TokenUsage {
             val safeIn = input.coerceAtLeast(0L)
             val safeOut = output.coerceAtLeast(0L)
-            val safeTotal = (total ?: (safeIn + safeOut)).coerceAtLeast(safeIn + safeOut)
+            val sum = safeIn + safeOut.coerceAtMost(Long.MAX_VALUE - safeIn)
+            val safeTotal = maxOf(total ?: 0L, sum)
             return TokenUsage(safeIn, safeOut, safeTotal)
         }
     }

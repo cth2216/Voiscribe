@@ -245,7 +245,7 @@ internal object GeminiProtocolHelpers {
             ?.jsonPrimitive?.longOrNull?.coerceAtLeast(0L) ?: 0L
         val total = (meta["totalTokenCount"] ?: meta["total_tokens"])
             ?.jsonPrimitive?.longOrNull
-        return TokenUsage.normalized(input, output + thoughts, total)
+        return TokenUsage.normalized(input, output + thoughts.coerceAtMost(Long.MAX_VALUE - output), total)
     }
 
     fun mapIoException(e: IOException): ProviderException =

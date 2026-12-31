@@ -187,6 +187,7 @@ pub(super) fn extract_usage_metadata(body: &Value) -> TokenUsage {
     // Gemini reports thinking apart from the answer, but bills both as output.
     let thoughts = m
         .get("thoughtsTokenCount")
+        .or_else(|| m.get("thoughts_token_count"))
         .and_then(Value::as_u64)
         .unwrap_or(0);
     let output = m
@@ -242,6 +243,12 @@ mod tests {
         let usage = extract_usage_metadata(&json!({ "usageMetadata": {
             "promptTokenCount": 100, "candidatesTokenCount": 10,
             "thoughtsTokenCount": 400, "totalTokenCount": 510
+        }}));
+        assert_eq!(usage, TokenUsage::normalized(100, 410, Some(510)));
+
+        let usage = extract_usage_metadata(&json!({ "usage_metadata": {
+            "input_tokens": 100, "output_tokens": 10,
+            "thoughts_token_count": 400, "total_tokens": 110
         }}));
         assert_eq!(usage, TokenUsage::normalized(100, 410, Some(510)));
     }

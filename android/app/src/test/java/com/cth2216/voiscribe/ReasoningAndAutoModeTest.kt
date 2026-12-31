@@ -155,6 +155,11 @@ class ReasoningAndAutoModeTest {
         assertTrue(high.usedRawFallback)
         assertTrue(high.warningMessage!!.contains("'기본'"))
         assertEquals(1, bodies.size)
+        status = 422
+        val rejected = run(ReasoningLevel.MEDIUM)
+        assertEquals("원문", rejected.finalText)
+        assertTrue(rejected.warningMessage!!.contains("'기본'"))
+        assertEquals(2, bodies.size)
         assertEquals("교정 실패 — 원문으로 입력됨", run(ReasoningLevel.DEFAULT).warningMessage)
     }
 
@@ -197,6 +202,11 @@ class ReasoningAndAutoModeTest {
             """{"usageMetadata":{"promptTokenCount":100,"candidatesTokenCount":10,"thoughtsTokenCount":400,"totalTokenCount":510}}""",
         ).jsonObject
         assertEquals(TokenUsage(100L, 410L, 510L), GeminiProtocolHelpers.extractUsageMetadata(withTotal))
+
+        val oversized = Json.parseToJsonElement(
+            """{"usage_metadata":{"input_tokens":1,"output_tokens":10,"thoughts_token_count":9223372036854775807}}""",
+        ).jsonObject
+        assertEquals(TokenUsage(1L, Long.MAX_VALUE, Long.MAX_VALUE), GeminiProtocolHelpers.extractUsageMetadata(oversized))
 
         val withoutTotal = Json.parseToJsonElement(
             """{"usageMetadata":{"promptTokenCount":100,"candidatesTokenCount":10,"thoughtsTokenCount":400}}""",

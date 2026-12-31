@@ -15,7 +15,9 @@ pub struct TokenUsage {
 
 impl TokenUsage {
     pub fn normalized(input_tokens: u64, output_tokens: u64, total_tokens: Option<u64>) -> Self {
-        let total = total_tokens.unwrap_or(input_tokens.saturating_add(output_tokens));
+        let total = total_tokens
+            .unwrap_or(0)
+            .max(input_tokens.saturating_add(output_tokens));
         Self {
             input_tokens,
             output_tokens,

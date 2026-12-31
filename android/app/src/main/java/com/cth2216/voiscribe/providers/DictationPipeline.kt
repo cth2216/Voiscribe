@@ -155,7 +155,7 @@ class DictationPipeline(
                     usedFallback = true
                     statusStr = "polish_fallback"
                     warningMsg = if (
-                        e is ProviderException.Http && e.status == 400 &&
+                        e is ProviderException.Http && (e.status == 400 || e.status == 422) &&
                         settings.polishReasoningLevel != ReasoningLevel.DEFAULT
                     ) {
                         "교정 실패 — 원문으로 입력됨. 모델이 이 추론 수준을 지원하지 않을 수 있으니 설정에서 '기본'으로 바꿔 주세요."
