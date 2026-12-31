@@ -70,9 +70,9 @@ impl SttApiModel {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum PolisherModel {
-    #[default]
     #[serde(rename = "gemini-3.8-flash")]
     Gemini38Flash,
+    #[default]
     #[serde(rename = "gemini-3.5-flash-lite")]
     Gemini35FlashLite,
     #[serde(rename = "openai/gpt-6-luna")]
@@ -112,6 +112,7 @@ impl PolisherModel {
 #[serde(rename_all = "snake_case")]
 pub enum PolishMode {
     Raw,
+    Auto,
     #[default]
     Light,
     Coding,
@@ -122,11 +123,24 @@ impl PolishMode {
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::Raw => "raw",
+            Self::Auto => "auto",
             Self::Light => "light",
             Self::Coding => "coding",
             Self::Formal => "formal",
         }
     }
+}
+
+/// How much the polisher model may think. `Default` sends no reasoning parameter at all.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ReasoningLevel {
+    #[default]
+    Default,
+    Minimal,
+    Low,
+    Medium,
+    High,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -357,6 +371,8 @@ pub struct AppConfig {
     #[serde(default)]
     pub polisher_model: PolisherModel,
     #[serde(default)]
+    pub polish_reasoning_level: ReasoningLevel,
+    #[serde(default)]
     pub polish_mode: PolishMode,
     #[serde(default = "default_hotkey")]
     pub hotkey: String,
@@ -464,6 +480,7 @@ impl Default for AppConfig {
             calls_per_minute_limit: DEFAULT_CALLS_PER_MINUTE,
             calls_per_day_limit: DEFAULT_CALLS_PER_DAY,
             polisher_model: PolisherModel::default(),
+            polish_reasoning_level: ReasoningLevel::default(),
             polish_mode: PolishMode::Raw,
             hotkey: default_hotkey(),
             trigger_mode: TriggerMode::default(),
@@ -782,6 +799,8 @@ mod tests {
         assert_eq!(cfg.stt_backend, SttBackend::Local);
         assert_eq!(cfg.local_model_id, "tinyasr-ko");
         assert_eq!(cfg.polish_mode, PolishMode::Raw);
+        assert_eq!(cfg.polisher_model, PolisherModel::Gemini35FlashLite);
+        assert_eq!(cfg.polish_reasoning_level, ReasoningLevel::Default);
         assert!(!cfg.sync_enabled);
         assert!(!cfg.autostart_enabled);
         assert_eq!(cfg.calls_per_minute_limit, 10);
@@ -830,6 +849,51 @@ mod tests {
             })
             .expect("migrate");
         assert_eq!(cfg.polish_mode, PolishMode::Light);
+    }
+
+    #[test]
+    fn v2_0_config_keeps_its_models_and_gets_the_default_reasoning_level() {
+        let dir = tempdir().expect("tempdir");
+        let store = ConfigStore::new(dir.path().join("config.json"));
+        for (polisher, stt) in [
+            ("gemini-3.8-flash", "openai/gpt-4o-mini-transcribe"),
+            ("anthropic/claude-sonnet-5-6", "openai/whisper-1"),
+        ] {
+            fs::write(
+                store.path(),
+                format!(
+                    r#"{{"configVersion":2,"sttBackend":"api","sttApiModel":"{stt}","polisherModel":"{polisher}","polishMode":"formal"}}"#
+                ),
+            )
+            .unwrap();
+            let cfg = store.load().expect("load");
+            assert_eq!(cfg.polisher_model.as_str(), polisher);
+            assert_eq!(cfg.stt_api_model.as_str(), stt);
+            assert_eq!(cfg.polish_mode, PolishMode::Formal);
+            assert_eq!(cfg.polish_reasoning_level, ReasoningLevel::Default);
+        }
+    }
+
+    #[test]
+    fn auto_mode_and_reasoning_levels_use_their_wire_names_and_roundtrip() {
+        assert_eq!(PolishMode::Auto.as_str(), "auto");
+        for (level, name) in [
+            (ReasoningLevel::Default, "default"),
+            (ReasoningLevel::Minimal, "minimal"),
+            (ReasoningLevel::Low, "low"),
+            (ReasoningLevel::Medium, "medium"),
+            (ReasoningLevel::High, "high"),
+        ] {
+            let cfg = AppConfig {
+                polish_mode: PolishMode::Auto,
+                polish_reasoning_level: level,
+                ..Default::default()
+            };
+            let json = serde_json::to_value(&cfg).unwrap();
+            assert_eq!(json["polishMode"], "auto");
+            assert_eq!(json["polishReasoningLevel"], name);
+            assert_eq!(serde_json::from_value::<AppConfig>(json).unwrap(), cfg);
+        }
     }
 
     #[test]

@@ -19,7 +19,8 @@ use voiscribe_desktop_lib::providers::{
 use voiscribe_desktop_lib::storage::dictionary::validate_dictionary_document;
 use voiscribe_desktop_lib::storage::{
     validate_history_item, validate_usage_event, DictionaryDocument, DictionaryEntry,
-    DictionaryImportMode, DictionaryStore, PolishMode, PolisherModel, UsageHistoryStore,
+    DictionaryImportMode, DictionaryStore, PolishMode, PolisherModel,
+    ReasoningLevel, UsageHistoryStore,
 };
 use voiscribe_desktop_lib::sync::{SyncPageCursor, SyncPayload, SYNC_SCHEMA_VERSION};
 
@@ -322,6 +323,7 @@ async fn scenario_mixed_self_correction_non_expansion_and_long_form_pipeline() {
         format!("http://{addr}"),
         Duration::from_secs(5),
         1024 * 1024,
+        ReasoningLevel::Low,
     )
     .unwrap();
     let mixed_pipeline = DictationPipeline::new(
@@ -496,6 +498,7 @@ async fn scenario_http_401_429_offline_and_silence_vad_safety() {
         url_429,
         Duration::from_secs(5),
         1024 * 1024,
+        ReasoningLevel::Default,
     )
     .unwrap();
     let err_429 = polisher_429

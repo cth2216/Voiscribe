@@ -1,6 +1,6 @@
 [package]
 name = "voiscribe-desktop"
-version = "2.0.1"
+version = "2.1.0"
 description = "voiscribe Windows desktop voice dictation app"
 authors = ["cth2216"]
 edition = "2021"

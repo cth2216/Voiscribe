@@ -50,6 +50,7 @@ pub fn build_polisher(
     cfg: &AppConfig,
     api_key: Option<Zeroizing<String>>,
 ) -> Box<dyn PolisherProvider> {
+    let reasoning = cfg.polish_reasoning_level;
     let missing_key = || {
         ProviderError::Setup(format!(
             "{} API 키가 설정되지 않았습니다.",
@@ -59,14 +60,15 @@ pub fn build_polisher(
     let built: Result<Box<dyn PolisherProvider>, ProviderError> = (|| {
         Ok(match cfg.polisher_model {
             PolisherModel::Gemini38Flash | PolisherModel::Gemini35FlashLite => Box::new(
-                GeminiPolisherProvider::new(api_key.ok_or_else(missing_key)?)?,
+                GeminiPolisherProvider::new(api_key.ok_or_else(missing_key)?, reasoning)?,
             )
                 as Box<dyn PolisherProvider>,
             PolisherModel::OpenAiGpt6Luna => Box::new(OpenAiCompatiblePolisherProvider::openai(
                 api_key.ok_or_else(missing_key)?,
+                reasoning,
             )?),
             PolisherModel::ClaudeHaiku55 | PolisherModel::ClaudeSonnet56 => Box::new(
-                AnthropicPolisherProvider::new(api_key.ok_or_else(missing_key)?)?,
+                AnthropicPolisherProvider::new(api_key.ok_or_else(missing_key)?, reasoning)?,
             ),
             PolisherModel::Custom => {
                 let endpoint = cfg.selected_custom_endpoint().ok_or_else(|| {
@@ -79,6 +81,7 @@ pub fn build_polisher(
                     &endpoint.base_url,
                     &endpoint.model,
                     api_key,
+                    reasoning,
                 )?)
             }
         })

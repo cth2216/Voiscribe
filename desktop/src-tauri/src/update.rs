@@ -175,7 +175,7 @@ mod tests {
         assert_eq!(requests.len(), 1);
         let headers = &requests[0].headers;
         assert_eq!(headers["accept"], "application/vnd.github+json");
-        assert_eq!(headers["user-agent"], "Voiscribe/2.0.1");
+        assert_eq!(headers["user-agent"], "Voiscribe/2.1.0");
         assert!(!headers.contains_key("authorization"));
     }
 

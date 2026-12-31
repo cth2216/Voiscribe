@@ -1,17 +1,19 @@
 use std::collections::{HashMap, HashSet};
+use std::time::Duration;
 
 use reqwest::Response;
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::storage::PolishMode;
+use crate::storage::{PolishMode, ReasoningLevel};
 
 use super::privacy::friendly_network_error;
 use super::traits::{PolishRequest, ProviderError, TokenUsage};
 
 pub const DEFAULT_MAX_RESPONSE_BYTES: usize = 10 * 1024 * 1024; // 10 MiB
 pub const MAX_CUSTOM_VOCABULARY: usize = 1_000;
-pub(super) const POLISHER_TIMEOUT_SECS: u64 = 15;
+const POLISHER_TIMEOUT_SECS: u64 = 15;
+const DEEP_POLISHER_TIMEOUT_SECS: u64 = 30;
 pub(super) const STT_TIMEOUT_SECS: u64 = 60;
 
 const EMBEDDED_PROMPTS_JSON: &str = include_str!("../../../../shared/prompts/polish_modes.v1.json");
@@ -26,6 +28,30 @@ struct PolishPromptsDoc {
 #[serde(rename_all = "camelCase")]
 struct ModePromptDef {
     system_prompt: String,
+}
+
+pub(super) fn polisher_timeout(reasoning: ReasoningLevel) -> Duration {
+    Duration::from_secs(match reasoning {
+        ReasoningLevel::Medium | ReasoningLevel::High => DEEP_POLISHER_TIMEOUT_SECS,
+        ReasoningLevel::Default | ReasoningLevel::Minimal | ReasoningLevel::Low => {
+            POLISHER_TIMEOUT_SECS
+        }
+    })
+}
+
+/// A rejected request (400, or 422 from some compatible servers) most likely means the model
+/// does not support the chosen reasoning level, which only the user can change.
+pub(super) fn polish_http_error(
+    status: u16,
+    reasoning: ReasoningLevel,
+    message: String,
+) -> ProviderError {
+    if matches!(status, 400 | 422) && reasoning != ReasoningLevel::Default {
+        return ProviderError::Setup(format!(
+            "교정 요청이 거부되었습니다 (HTTP {status}). 모델이 선택한 추론 수준을 지원하지 않을 수 있으니 추론 수준을 '기본'으로 변경해 보세요."
+        ));
+    }
+    ProviderError::Http { status, message }
 }
 
 fn load_mode_prompt(mode: PolishMode) -> String {
@@ -158,6 +184,11 @@ pub(super) fn extract_usage_metadata(body: &Value) -> TokenUsage {
         .or_else(|| m.get("prompt_tokens"))
         .and_then(Value::as_u64)
         .unwrap_or(0);
+    // Gemini reports thinking apart from the answer, but bills both as output.
+    let thoughts = m
+        .get("thoughtsTokenCount")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
     let output = m
         .get("candidatesTokenCount")
         .or_else(|| m.get("output_tokens"))
@@ -170,7 +201,66 @@ pub(super) fn extract_usage_metadata(body: &Value) -> TokenUsage {
         .or_else(|| m.get("total_tokens"))
         .and_then(Value::as_u64);
 
-    TokenUsage::normalized(input, output, total)
+    TokenUsage::normalized(input, output.saturating_add(thoughts), total)
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn only_deeper_reasoning_gets_the_longer_timeout() {
+        for (level, secs) in [
+            (ReasoningLevel::Default, 15),
+            (ReasoningLevel::Minimal, 15),
+            (ReasoningLevel::Low, 15),
+            (ReasoningLevel::Medium, 30),
+            (ReasoningLevel::High, 30),
+        ] {
+            assert_eq!(polisher_timeout(level).as_secs(), secs);
+        }
+    }
+
+    #[test]
+    fn reasoning_hint_is_given_only_for_rejected_requests_with_a_level() {
+        let error = |status, level| polish_http_error(status, level, "기존 안내".into());
+        for status in [400, 422] {
+            assert!(matches!(
+                error(status, ReasoningLevel::High),
+                ProviderError::Setup(msg) if msg.contains("추론 수준을 '기본'으로")
+            ));
+        }
+        for (status, level) in [(400, ReasoningLevel::Default), (429, ReasoningLevel::High)] {
+            assert_eq!(error(status, level).to_string(), "기존 안내");
+        }
+    }
+
+    #[test]
+    fn gemini_thinking_tokens_count_as_output() {
+        let usage = extract_usage_metadata(&json!({ "usageMetadata": {
+            "promptTokenCount": 100, "candidatesTokenCount": 10,
+            "thoughtsTokenCount": 400, "totalTokenCount": 510
+        }}));
+        assert_eq!(usage, TokenUsage::normalized(100, 410, Some(510)));
+    }
+
+    #[test]
+    fn every_active_mode_asks_for_selective_bullets_and_keeps_the_safety_rules() {
+        for mode in [
+            PolishMode::Auto,
+            PolishMode::Light,
+            PolishMode::Coding,
+            PolishMode::Formal,
+        ] {
+            let prompt = load_mode_prompt(mode);
+            for rule in ["선택적으로 '- ' 불릿 목록", "<transcript>", "엄격한 비확장 원칙", "답변하지 마세요", "개인 사전"] {
+                assert!(prompt.contains(rule), "{mode:?}: {rule}");
+            }
+        }
+        assert!(load_mode_prompt(PolishMode::Raw).is_empty());
+    }
 }
 
 #[cfg(test)]

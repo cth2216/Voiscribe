@@ -18,7 +18,8 @@ export type CredentialSlot =
   | "groq"
   | "anthropic"
   | "custom_polisher";
-export type PolishMode = "raw" | "light" | "coding" | "formal";
+export type PolishMode = "raw" | "auto" | "light" | "coding" | "formal";
+export type ReasoningLevel = "default" | "minimal" | "low" | "medium" | "high";
 export type InputMethod = "direct_typing" | "clipboard_paste";
 export type TerminalPasteMode = "ctrl_v" | "ctrl_shift_v" | "shift_insert";
 export type TriggerMode = "toggle" | "push_to_talk" | "both";
@@ -53,6 +54,7 @@ export interface AppConfig {
   callsPerMinuteLimit: number;
   callsPerDayLimit: number;
   polisherModel: PolisherModel;
+  polishReasoningLevel: ReasoningLevel;
   polishMode: PolishMode;
   hotkey: string;
   triggerMode: TriggerMode;

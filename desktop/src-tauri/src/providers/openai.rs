@@ -7,11 +7,12 @@ use serde_json::{json, Value};
 use zeroize::Zeroizing;
 
 use crate::audio::{encode_wav_16khz_mono, split_at_silence};
-use crate::storage::{CredentialSlot, PolisherModel, SttApiModel};
+use crate::storage::{CredentialSlot, PolisherModel, ReasoningLevel, SttApiModel};
 
 use super::common::{
-    build_polish_prompts, extract_usage_metadata, map_reqwest_error, read_bounded_json,
-    sanitize_custom_vocabulary, DEFAULT_MAX_RESPONSE_BYTES, POLISHER_TIMEOUT_SECS, STT_TIMEOUT_SECS,
+    build_polish_prompts, extract_usage_metadata, map_reqwest_error, polish_http_error,
+    polisher_timeout, read_bounded_json, sanitize_custom_vocabulary, DEFAULT_MAX_RESPONSE_BYTES,
+    STT_TIMEOUT_SECS,
 };
 use super::privacy::{friendly_network_error, friendly_provider_http_error};
 use super::traits::{
@@ -268,29 +269,35 @@ pub struct OpenAiCompatiblePolisherProvider {
     api_key: Option<Zeroizing<String>>,
     model: String,
     slot: CredentialSlot,
+    reasoning: ReasoningLevel,
 }
 
 impl OpenAiCompatiblePolisherProvider {
-    pub fn openai(api_key: Zeroizing<String>) -> Result<Self, ProviderError> {
-        Self::openai_with_base_url(api_key, OPENAI_BASE_URL.to_string())
+    pub fn openai(
+        api_key: Zeroizing<String>,
+        reasoning: ReasoningLevel,
+    ) -> Result<Self, ProviderError> {
+        Self::openai_with_base_url(api_key, OPENAI_BASE_URL.to_string(), reasoning)
     }
 
     fn openai_with_base_url(
         api_key: Zeroizing<String>,
         base_url: String,
+        reasoning: ReasoningLevel,
     ) -> Result<Self, ProviderError> {
         let model = PolisherModel::OpenAiGpt6Luna.as_str();
         Ok(Self {
             client: Client::builder()
                 .retry(reqwest::retry::never())
                 .redirect(reqwest::redirect::Policy::none())
-                .timeout(Duration::from_secs(POLISHER_TIMEOUT_SECS))
+                .timeout(polisher_timeout(reasoning))
                 .build()
                 .map_err(|_| ProviderError::Network(friendly_network_error(false)))?,
             base_url,
             api_key: Some(api_key),
             model: model.rsplit('/').next().unwrap_or(model).to_string(),
             slot: CredentialSlot::OpenAi,
+            reasoning,
         })
     }
 
@@ -298,6 +305,7 @@ impl OpenAiCompatiblePolisherProvider {
         base_url: &str,
         model: &str,
         api_key: Option<Zeroizing<String>>,
+        reasoning: ReasoningLevel,
     ) -> Result<Self, ProviderError> {
         if base_url.trim().is_empty() || model.trim().is_empty() {
             return Err(ProviderError::Setup(
@@ -311,6 +319,7 @@ impl OpenAiCompatiblePolisherProvider {
             api_key,
             model: model.trim().to_string(),
             slot: CredentialSlot::CustomPolisher,
+            reasoning,
         })
     }
 }
@@ -328,9 +337,17 @@ impl PolisherProvider for OpenAiCompatiblePolisherProvider {
             ]
         });
         if self.slot == CredentialSlot::OpenAi {
-            // The default "medium" effort is slower and bills reasoning tokens for a light edit.
-            payload["reasoning_effort"] = json!("none");
             payload["store"] = json!(false);
+        }
+        let effort = match self.reasoning {
+            ReasoningLevel::Default => None,
+            ReasoningLevel::Minimal => Some("none"),
+            ReasoningLevel::Low => Some("low"),
+            ReasoningLevel::Medium => Some("medium"),
+            ReasoningLevel::High => Some("high"),
+        };
+        if let Some(effort) = effort {
+            payload["reasoning_effort"] = json!(effort);
         }
 
         let mut http = self
@@ -343,10 +360,11 @@ impl PolisherProvider for OpenAiCompatiblePolisherProvider {
         let resp = http.send().await.map_err(map_reqwest_error)?;
         let status = resp.status();
         if !status.is_success() {
-            return Err(ProviderError::Http {
-                status: status.as_u16(),
-                message: friendly_provider_http_error(self.slot.label(), status.as_u16()),
-            });
+            return Err(polish_http_error(
+                status.as_u16(),
+                self.reasoning,
+                friendly_provider_http_error(self.slot.label(), status.as_u16()),
+            ));
         }
 
         let body = read_bounded_json(resp, DEFAULT_MAX_RESPONSE_BYTES).await?;
@@ -507,8 +525,12 @@ mod tests {
         assert!(!err.to_string().contains("sk-"));
 
         let polisher =
-            OpenAiCompatiblePolisherProvider::openai_with_base_url(key("sk-Fake"), base_url)
-                .unwrap();
+            OpenAiCompatiblePolisherProvider::openai_with_base_url(
+                key("sk-Fake"),
+                base_url,
+                ReasoningLevel::Default,
+            )
+            .unwrap();
         polisher
             .polish(polish_request("원문", PolisherModel::OpenAiGpt6Luna))
             .await
@@ -517,7 +539,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn openai_polisher_uses_luna_without_reasoning_and_escapes_the_transcript() {
+    async fn openai_polisher_uses_luna_and_escapes_the_transcript() {
         let (base_url, reqs) = spawn_mock_server(|_, _| {
             MockResponse::json(
                 200,
@@ -532,6 +554,7 @@ mod tests {
         let provider = OpenAiCompatiblePolisherProvider::openai_with_base_url(
             key("sk-proj-Fake123456"),
             base_url,
+            ReasoningLevel::Default,
         )
         .unwrap();
         let out = provider
@@ -549,7 +572,7 @@ mod tests {
         assert_eq!(reqs[0].headers["authorization"], "Bearer sk-proj-Fake123456");
         let body: Value = serde_json::from_str(&reqs[0].body).unwrap();
         assert_eq!(body["model"], "gpt-6-luna");
-        assert_eq!(body["reasoning_effort"], "none");
+        assert!(body.get("reasoning_effort").is_none());
         assert_eq!(body["store"], false);
         let system = body["messages"][0]["content"].as_str().unwrap();
         assert!(system.contains("<dictionary>\n- voiscribe\n</dictionary>"));
@@ -573,6 +596,7 @@ mod tests {
             &format!("{base_url}/v1/"),
             "qwen3:8b",
             None,
+            ReasoningLevel::Default,
         )
         .unwrap();
         let out = provider
@@ -586,6 +610,40 @@ mod tests {
         let body: Value = serde_json::from_str(&reqs[0].body).unwrap();
         assert_eq!(body.as_object().unwrap().len(), 2);
         assert_eq!(body["model"], "qwen3:8b");
+    }
+
+    #[tokio::test]
+    async fn reasoning_levels_map_to_reasoning_effort_for_openai_and_custom() {
+        let (base_url, reqs) = spawn_mock_server(|_, _| {
+            MockResponse::json(
+                200,
+                json!({ "choices": [{ "message": { "content": "교정" } }] }).to_string(),
+            )
+        })
+        .await;
+        for (level, effort) in [
+            (ReasoningLevel::Default, None),
+            (ReasoningLevel::Minimal, Some("none")),
+            (ReasoningLevel::Low, Some("low")),
+            (ReasoningLevel::Medium, Some("medium")),
+            (ReasoningLevel::High, Some("high")),
+        ] {
+            let openai = OpenAiCompatiblePolisherProvider::openai_with_base_url(
+                key("sk-Fake"),
+                base_url.clone(),
+                level,
+            );
+            let custom = OpenAiCompatiblePolisherProvider::custom(&base_url, "m", None, level);
+            for provider in [openai.unwrap(), custom.unwrap()] {
+                provider
+                    .polish(polish_request("원문", PolisherModel::Custom))
+                    .await
+                    .expect("polish");
+                let req = reqs.lock().unwrap().pop().unwrap();
+                let body: Value = serde_json::from_str(&req.body).unwrap();
+                assert_eq!(body.get("reasoning_effort").and_then(Value::as_str), effort);
+            }
+        }
     }
 
     #[tokio::test]
@@ -661,7 +719,8 @@ mod tests {
             )
         })
         .await;
-        let provider = OpenAiCompatiblePolisherProvider::custom(&base_url, "m", None).unwrap();
+        let provider = OpenAiCompatiblePolisherProvider::custom(&base_url, "m", None, ReasoningLevel::Default)
+                .unwrap();
         assert!(provider
             .polish(polish_request("원문", PolisherModel::Custom))
             .await

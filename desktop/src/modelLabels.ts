@@ -143,6 +143,8 @@ export function polishModeLabel(mode: PolishMode): string {
   switch (mode) {
     case "raw":
       return "원문 그대로 (교정 OFF)";
+    case "auto":
+      return "자동 · 스마트 교정";
     case "light":
       return "가볍게 다듬기";
     case "coding":

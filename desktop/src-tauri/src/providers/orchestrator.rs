@@ -336,6 +336,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn unsupported_reasoning_level_falls_back_once_with_a_hint() {
+        use crate::providers::common::test_support::{spawn_mock_server, MockResponse};
+        use crate::providers::OpenAiCompatiblePolisherProvider;
+        use crate::storage::ReasoningLevel;
+
+        let (base_url, reqs) =
+            spawn_mock_server(|_, _| MockResponse::json(400, "{}".into())).await;
+        for (level, hinted) in [(ReasoningLevel::High, true), (ReasoningLevel::Default, false)] {
+            let out = DictationPipeline::new(
+                StubStt {
+                    text: "폴백 원문".into(),
+                },
+                OpenAiCompatiblePolisherProvider::custom(&base_url, "m", None, level).unwrap(),
+                PricingTable::load_embedded(),
+            )
+            .run(
+                SttRequest {
+                    pcm_16khz_mono: Zeroizing::new(vec![0i16; 4]),
+                    custom_vocabulary: vec![],
+                },
+                PolishMode::Auto,
+                PolisherModel::Custom,
+                None,
+                vec![],
+            )
+            .await
+            .expect("fallback run");
+            assert_eq!(out.final_text, "폴백 원문");
+            assert!(out.polisher_fallback);
+            let warning = out.warning.unwrap();
+            assert!(warning.contains("원문으로 입력됨"));
+            assert_eq!(warning.contains("추론 수준을 '기본'으로"), hinted);
+        }
+        assert_eq!(reqs.lock().unwrap().len(), 2, "one call per run, no retry");
+    }
+
+    #[tokio::test]
     async fn two_stage_success_aggregates_tokens_and_cost() {
         let pipeline = DictationPipeline::new(
             StubStt {

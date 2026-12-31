@@ -11,7 +11,7 @@ use uuid::Uuid;
 
 pub use config::{
     is_safe_endpoint_id, AppConfig, AppRule, ConfigStore, CustomEndpoint, InputMethod, PolishMode,
-    PolisherModel, SttApiModel, SttBackend, TerminalPasteMode, TriggerMode, V1Install,
+    PolisherModel, ReasoningLevel, SttApiModel, SttBackend, TerminalPasteMode, TriggerMode, V1Install,
     LEGACY_CUSTOM_ENDPOINT_ID,
 };
 pub use credentials::{

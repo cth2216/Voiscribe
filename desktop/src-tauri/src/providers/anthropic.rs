@@ -1,48 +1,54 @@
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use async_trait::async_trait;
 use reqwest::Client;
 use serde_json::json;
 use zeroize::Zeroizing;
 
-use crate::storage::PolisherModel;
+use crate::storage::{PolisherModel, ReasoningLevel};
 
 use super::common::{
-    build_polish_prompts, extract_usage_metadata, map_reqwest_error, read_bounded_json,
-    DEFAULT_MAX_RESPONSE_BYTES, POLISHER_TIMEOUT_SECS,
+    build_polish_prompts, extract_usage_metadata, map_reqwest_error, polish_http_error,
+    polisher_timeout, read_bounded_json, DEFAULT_MAX_RESPONSE_BYTES,
 };
 use super::privacy::{friendly_network_error, friendly_provider_http_error};
 use super::traits::{PolishRequest, PolishResult, PolisherProvider, ProviderError};
 
 const ANTHROPIC_BASE_URL: &str = "https://api.anthropic.com";
 const ANTHROPIC_VERSION: &str = "2023-06-01";
-/// Covers a 10-minute dictation plus Sonnet's thinking, which counts toward the limit.
+/// Covers a 10-minute dictation plus the model's thinking, which counts toward the limit.
 const MAX_TOKENS: u32 = 16_000;
 
 pub struct AnthropicPolisherProvider {
     client: Client,
     base_url: String,
     api_key: Zeroizing<String>,
+    reasoning: ReasoningLevel,
 }
 
 impl AnthropicPolisherProvider {
-    pub fn new(api_key: Zeroizing<String>) -> Result<Self, ProviderError> {
-        Self::with_base_url(api_key, ANTHROPIC_BASE_URL.to_string())
+    pub fn new(
+        api_key: Zeroizing<String>,
+        reasoning: ReasoningLevel,
+    ) -> Result<Self, ProviderError> {
+        Self::with_base_url(api_key, ANTHROPIC_BASE_URL.to_string(), reasoning)
     }
 
     pub fn with_base_url(
         api_key: Zeroizing<String>,
         base_url: String,
+        reasoning: ReasoningLevel,
     ) -> Result<Self, ProviderError> {
         Ok(Self {
             client: Client::builder()
                 .retry(reqwest::retry::never())
                 .redirect(reqwest::redirect::Policy::none())
-                .timeout(Duration::from_secs(POLISHER_TIMEOUT_SECS))
+                .timeout(polisher_timeout(reasoning))
                 .build()
                 .map_err(|_| ProviderError::Network(friendly_network_error(false)))?,
             base_url,
             api_key,
+            reasoning,
         })
     }
 }
@@ -58,12 +64,22 @@ impl PolisherProvider for AnthropicPolisherProvider {
             "model": model.rsplit('/').next().unwrap_or(model),
             "max_tokens": MAX_TOKENS,
             "system": system_prompt,
-            "messages": [{ "role": "user", "content": user_prompt }],
-            "output_config": { "effort": "low" }
+            "messages": [{ "role": "user", "content": user_prompt }]
         });
-        if request.model == PolisherModel::ClaudeHaiku55 {
-            // Sonnet 5.6 rejects this; its thinking can only be reduced through effort.
-            payload["thinking"] = json!({ "type": "disabled" });
+        let effort = match self.reasoning {
+            ReasoningLevel::Default => None,
+            // Sonnet 5.6 rejects disabled thinking; low effort is the least it accepts.
+            ReasoningLevel::Minimal if request.model == PolisherModel::ClaudeSonnet56 => Some("low"),
+            ReasoningLevel::Minimal => {
+                payload["thinking"] = json!({ "type": "disabled" });
+                None
+            }
+            ReasoningLevel::Low => Some("low"),
+            ReasoningLevel::Medium => Some("medium"),
+            ReasoningLevel::High => Some("high"),
+        };
+        if let Some(effort) = effort {
+            payload["output_config"] = json!({ "effort": effort });
         }
 
         let resp = self
@@ -77,10 +93,11 @@ impl PolisherProvider for AnthropicPolisherProvider {
             .map_err(map_reqwest_error)?;
         let status = resp.status();
         if !status.is_success() {
-            return Err(ProviderError::Http {
-                status: status.as_u16(),
-                message: friendly_provider_http_error("Anthropic", status.as_u16()),
-            });
+            return Err(polish_http_error(
+                status.as_u16(),
+                self.reasoning,
+                friendly_provider_http_error("Anthropic", status.as_u16()),
+            ));
         }
 
         let body = read_bounded_json(resp, DEFAULT_MAX_RESPONSE_BYTES).await?;
@@ -146,6 +163,7 @@ mod tests {
         let provider = AnthropicPolisherProvider::with_base_url(
             Zeroizing::new("sk-ant-Fake123456".into()),
             base_url,
+            ReasoningLevel::Default,
         )
         .unwrap();
         for model in [PolisherModel::ClaudeHaiku55, PolisherModel::ClaudeSonnet56] {
@@ -168,9 +186,46 @@ mod tests {
                 .unwrap()
                 .contains("금요일 &lt;b&gt;"));
             assert!(body.get("temperature").is_none());
+            assert!(body.get("thinking").is_none());
+            assert!(body.get("output_config").is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn reasoning_levels_map_to_thinking_and_effort() {
+        let (base_url, reqs) = spawn_mock_server(|_, _| {
+            MockResponse::json(
+                200,
+                json!({ "content": [{ "type": "text", "text": "교정" }], "stop_reason": "end_turn" })
+                    .to_string(),
+            )
+        })
+        .await;
+        let disabled = json!({ "type": "disabled" });
+        for (model, level, thinking, effort) in [
+            (PolisherModel::ClaudeHaiku55, ReasoningLevel::Default, None, None),
+            (PolisherModel::ClaudeHaiku55, ReasoningLevel::Minimal, Some(&disabled), None),
+            (PolisherModel::ClaudeHaiku55, ReasoningLevel::Low, None, Some("low")),
+            (PolisherModel::ClaudeHaiku55, ReasoningLevel::Medium, None, Some("medium")),
+            (PolisherModel::ClaudeHaiku55, ReasoningLevel::High, None, Some("high")),
+            (PolisherModel::ClaudeSonnet56, ReasoningLevel::Minimal, None, Some("low")),
+        ] {
+            AnthropicPolisherProvider::with_base_url(
+                Zeroizing::new("sk-ant-Fake123456".into()),
+                base_url.clone(),
+                level,
+            )
+            .unwrap()
+            .polish(request(model))
+            .await
+            .expect("polish");
+            let req = reqs.lock().unwrap().pop().unwrap();
+            let body: Value = serde_json::from_str(&req.body).unwrap();
+            assert_eq!(body.get("thinking"), thinking, "{model:?} {level:?}");
             assert_eq!(
-                body.get("thinking").is_some(),
-                model == PolisherModel::ClaudeHaiku55
+                body.get("output_config"),
+                effort.map(|e| json!({ "effort": e })).as_ref(),
+                "{model:?} {level:?}"
             );
         }
     }
@@ -192,6 +247,7 @@ mod tests {
             let provider = AnthropicPolisherProvider::with_base_url(
                 Zeroizing::new("sk-ant-Fake123456".into()),
                 base_url,
+                ReasoningLevel::Default,
             )
             .unwrap();
             assert!(provider
