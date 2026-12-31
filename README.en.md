@@ -1,5 +1,7 @@
 # Voiscribe
 
+<img src="desktop/src-tauri/icons/128x128.png" width="72" height="72" alt="Voiscribe" />
+
 [한국어](README.md) | [English](README.en.md)
 
 Speak and Voiscribe types into the active text field. Download the **TinyASR Korean model (about 40 MB)** once when you first open the app, then **transcribe speech offline for free without an API key or account**.
