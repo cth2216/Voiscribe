@@ -198,6 +198,21 @@ class BudgetAndDictionaryTest {
     }
 
     @Test
+    fun audioPricingAppliesUnitAndMinimum() {
+        val date = LocalDate.of(2027, 1, 1)
+        listOf(
+            Triple("groq/whisper-large-v3-turbo", 3600.0, 0.04),
+            Triple("groq/whisper-large-v3-turbo", 1.0, 0.04 * 10.0 / 3600.0),
+            Triple("openai/gpt-transcribe", 60.0, 0.0045),
+            Triple("openai/whisper-1", 30.0, 0.003),
+            Triple("local/tinyasr-ko", 600.0, 0.0),
+            Triple("gemini-transcribe-1", 600.0, 0.0),
+        ).forEach { (model, sec, usd) ->
+            assertEquals(model, usd, PricingTable.estimateAudioCostUsd(model, sec, date), 1e-9)
+        }
+    }
+
+    @Test
     fun dictionaryLwwTieFavorsDeletionAndV1JsonImportExportWorks() {
         val dir = Files.createTempDirectory("voiscribe_dict_test").toFile()
         try {

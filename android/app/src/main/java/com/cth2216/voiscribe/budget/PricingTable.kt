@@ -8,8 +8,11 @@ import kotlinx.serialization.json.Json
 data class PricingSchedule(
     val effectiveFrom: String,
     val effectiveThrough: String? = null,
-    val inputPer1mUsd: Double,
-    val outputPer1mUsd: Double,
+    val inputPer1mUsd: Double = 0.0,
+    val outputPer1mUsd: Double = 0.0,
+    /** USD per hour or minute of audio, depending on the model's `unit`. */
+    val pricePerUnitUsd: Double = 0.0,
+    val minBillableSec: Double = 0.0,
 )
 
 @Serializable
@@ -60,6 +63,21 @@ object PricingTable {
         val inCost = (inputTokens.coerceAtLeast(0L) / 1_000_000.0) * schedule.inputPer1mUsd
         val outCost = (outputTokens.coerceAtLeast(0L) / 1_000_000.0) * schedule.outputPer1mUsd
         return (inCost + outCost).coerceAtLeast(0.0)
+    }
+
+    /** Cost of duration-billed models; 0 for token-billed ones. */
+    fun estimateAudioCostUsd(
+        modelId: String,
+        audioSec: Double,
+        date: LocalDate = LocalDate.now(),
+    ): Double {
+        val schedule = resolveSchedule(modelId, date) ?: return 0.0
+        val unitSec = when (document.models[modelId]?.unit) {
+            "per_hour" -> 3600.0
+            "per_minute" -> 60.0
+            else -> return 0.0
+        }
+        return maxOf(audioSec, schedule.minBillableSec) / unitSec * schedule.pricePerUnitUsd
     }
 
     fun estimateKrw(usd: Double): Double = (usd * defaultKrwPerUsd).coerceAtLeast(0.0)

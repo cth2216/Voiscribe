@@ -44,6 +44,142 @@
           "outputPer1mUsd": 2.5
         }
       ]
+    },
+    "groq/whisper-large-v3-turbo": {
+      "role": "stt",
+      "unit": "per_hour",
+      "schedules": [
+        {
+          "effectiveFrom": "2026-01-01",
+          "effectiveThrough": null,
+          "pricePerUnitUsd": 0.04,
+          "minBillableSec": 10
+        }
+      ]
+    },
+    "openai/gpt-transcribe": {
+      "role": "stt",
+      "unit": "per_minute",
+      "schedules": [
+        {
+          "effectiveFrom": "2026-01-01",
+          "effectiveThrough": null,
+          "pricePerUnitUsd": 0.0045,
+          "minBillableSec": 0
+        }
+      ]
+    },
+    "openai/gpt-4o-mini-transcribe": {
+      "role": "stt",
+      "unit": "per_1m_tokens",
+      "shutdownDate": "2027-02-26",
+      "schedules": [
+        {
+          "effectiveFrom": "2026-01-01",
+          "effectiveThrough": null,
+          "inputPer1mUsd": 3,
+          "outputPer1mUsd": 5
+        }
+      ]
+    },
+    "openai/whisper-1": {
+      "role": "stt",
+      "unit": "per_minute",
+      "shutdownDate": "2027-02-26",
+      "schedules": [
+        {
+          "effectiveFrom": "2026-01-01",
+          "effectiveThrough": null,
+          "pricePerUnitUsd": 0.006,
+          "minBillableSec": 0
+        }
+      ]
+    },
+    "openai/gpt-5-mini": {
+      "role": "polisher",
+      "unit": "per_1m_tokens",
+      "shutdownDate": "2026-12-11",
+      "schedules": [
+        {
+          "effectiveFrom": "2026-01-01",
+          "effectiveThrough": null,
+          "inputPer1mUsd": 0.25,
+          "outputPer1mUsd": 2
+        }
+      ]
+    },
+    "openai/gpt-4o-mini": {
+      "role": "polisher",
+      "unit": "per_1m_tokens",
+      "shutdownDate": "2027-01-14",
+      "schedules": [
+        {
+          "effectiveFrom": "2026-01-01",
+          "effectiveThrough": null,
+          "inputPer1mUsd": 0.15,
+          "outputPer1mUsd": 0.6
+        }
+      ]
+    },
+    "anthropic/claude-haiku-5-5": {
+      "role": "polisher",
+      "unit": "per_1m_tokens",
+      "schedules": [
+        {
+          "effectiveFrom": "2026-01-01",
+          "effectiveThrough": null,
+          "inputPer1mUsd": 0.1,
+          "outputPer1mUsd": 0.5
+        }
+      ]
+    },
+    "anthropic/claude-sonnet-5-6": {
+      "role": "polisher",
+      "unit": "per_1m_tokens",
+      "schedules": [
+        {
+          "effectiveFrom": "2026-01-01",
+          "effectiveThrough": null,
+          "inputPer1mUsd": 2,
+          "outputPer1mUsd": 10
+        }
+      ]
+    },
+    "local/tinyasr-ko": {
+      "role": "stt",
+      "unit": "per_hour",
+      "schedules": [
+        {
+          "effectiveFrom": "2026-01-01",
+          "effectiveThrough": null,
+          "pricePerUnitUsd": 0,
+          "minBillableSec": 0
+        }
+      ]
+    },
+    "local/whisper-small-q5": {
+      "role": "stt",
+      "unit": "per_hour",
+      "schedules": [
+        {
+          "effectiveFrom": "2026-01-01",
+          "effectiveThrough": null,
+          "pricePerUnitUsd": 0,
+          "minBillableSec": 0
+        }
+      ]
+    },
+    "local/whisper-large-v3-turbo-q5": {
+      "role": "stt",
+      "unit": "per_hour",
+      "schedules": [
+        {
+          "effectiveFrom": "2026-01-01",
+          "effectiveThrough": null,
+          "pricePerUnitUsd": 0,
+          "minBillableSec": 0
+        }
+      ]
     }
   }
 }

@@ -29,8 +29,15 @@ pub struct ModelPricing {
 pub struct PriceSchedule {
     pub effective_from: NaiveDate,
     pub effective_through: Option<NaiveDate>,
+    #[serde(default)]
     pub input_per_1m_usd: f64,
+    #[serde(default)]
     pub output_per_1m_usd: f64,
+    /// USD per hour or minute of audio, depending on the model's `unit`.
+    #[serde(default)]
+    pub price_per_unit_usd: f64,
+    #[serde(default)]
+    pub min_billable_sec: f64,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -55,9 +62,30 @@ impl PricingTable {
         output_tokens: u64,
         date: NaiveDate,
     ) -> f64 {
-        let Some(model) = self.models.get(model_id) else {
+        let Some((_, s)) = self.resolve_schedule(model_id, date) else {
             return 0.0;
         };
+
+        let in_cost = (input_tokens as f64 / 1_000_000.0) * s.input_per_1m_usd;
+        let out_cost = (output_tokens as f64 / 1_000_000.0) * s.output_per_1m_usd;
+        in_cost + out_cost
+    }
+
+    /// Cost of duration-billed models; 0 for token-billed ones.
+    pub fn estimate_audio_cost_usd(&self, model_id: &str, audio_sec: f64, date: NaiveDate) -> f64 {
+        let Some((unit, s)) = self.resolve_schedule(model_id, date) else {
+            return 0.0;
+        };
+        let unit_sec = match unit {
+            "per_hour" => 3600.0,
+            "per_minute" => 60.0,
+            _ => return 0.0,
+        };
+        audio_sec.max(s.min_billable_sec) / unit_sec * s.price_per_unit_usd
+    }
+
+    fn resolve_schedule(&self, model_id: &str, date: NaiveDate) -> Option<(&str, &PriceSchedule)> {
+        let model = self.models.get(model_id)?;
         let schedule = model
             .schedules
             .iter()
@@ -67,15 +95,8 @@ impl PricingTable {
                         .map(|through| date <= through)
                         .unwrap_or(true)
             })
-            .or_else(|| model.schedules.last());
-
-        let Some(s) = schedule else {
-            return 0.0;
-        };
-
-        let in_cost = (input_tokens as f64 / 1_000_000.0) * s.input_per_1m_usd;
-        let out_cost = (output_tokens as f64 / 1_000_000.0) * s.output_per_1m_usd;
-        in_cost + out_cost
+            .or_else(|| model.schedules.last())?;
+        Some((&model.unit, schedule))
     }
 
     pub fn usd_to_krw(&self, usd: f64) -> f64 {
@@ -143,6 +164,46 @@ mod tests {
         // gemini-3.5-flash-lite: $0.30 / $2.50
         let lite_cost = table.estimate_model_cost_usd("gemini-3.5-flash-lite", 1_000_000, 1_000_000, jan_2027);
         assert!((lite_cost - 2.80).abs() < 1e-9);
+    }
+
+    #[test]
+    fn audio_pricing_applies_unit_and_minimum() {
+        let table = PricingTable::load_embedded();
+        let date = NaiveDate::from_ymd_opt(2027, 1, 1).unwrap();
+        for (model, sec, usd) in [
+            ("groq/whisper-large-v3-turbo", 3600.0, 0.04),
+            ("groq/whisper-large-v3-turbo", 1.0, 0.04 * 10.0 / 3600.0),
+            ("openai/gpt-transcribe", 60.0, 0.0045),
+            ("openai/whisper-1", 30.0, 0.003),
+            ("local/tinyasr-ko", 600.0, 0.0),
+            ("gemini-transcribe-1", 600.0, 0.0),
+        ] {
+            let cost = table.estimate_audio_cost_usd(model, sec, date);
+            assert!((cost - usd).abs() < 1e-9, "{model}: {cost}");
+        }
+    }
+
+    #[test]
+    fn local_models_have_zero_price_and_pinned_files() {
+        let manifest: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../shared/schema/local_models.v1.json"
+        ))
+        .unwrap();
+        let table = PricingTable::load_embedded();
+        let models = manifest["models"].as_array().unwrap();
+        assert_eq!(models.len(), 3);
+        for model in models {
+            let id = model["id"].as_str().unwrap();
+            let price = &table.models[&format!("local/{id}")];
+            assert_eq!(price.schedules[0].price_per_unit_usd, 0.0);
+            assert!(manifest["engines"][model["engine"].as_str().unwrap()].is_object());
+            for file in model["files"].as_array().unwrap() {
+                assert!(file["url"].as_str().unwrap().starts_with("https://"));
+                assert!(file["sizeBytes"].as_u64().unwrap() > 0);
+                assert_eq!(file["sha256"].as_str().unwrap().len(), 64);
+                assert_eq!(file["installedSha256"].as_str().unwrap().len(), 64);
+            }
+        }
     }
 
     #[test]

@@ -1,0 +1,134 @@
+{
+  "schemaVersion": 1,
+  "defaultModelId": "tinyasr-ko",
+  "engines": {
+    "tinyasr": {
+      "name": "tinyasr",
+      "sourceUrl": "https://github.com/dkaraush/tinyasr",
+      "commit": "c2e03f26442ab2e4b9e14c3919a85eede2f86d84",
+      "license": "Apache-2.0",
+      "licenseUrl": "https://github.com/dkaraush/tinyasr/blob/c2e03f26442ab2e4b9e14c3919a85eede2f86d84/LICENSE"
+    },
+    "whisper": {
+      "name": "whisper.cpp",
+      "sourceUrl": "https://github.com/ggml-org/whisper.cpp",
+      "commit": "2eeeba56e9edd762b4b38467bab96c2517163158",
+      "license": "MIT",
+      "licenseUrl": "https://github.com/ggml-org/whisper.cpp/blob/2eeeba56e9edd762b4b38467bab96c2517163158/LICENSE"
+    }
+  },
+  "models": [
+    {
+      "id": "tinyasr-ko",
+      "displayName": "TinyASR 한국어",
+      "engine": "tinyasr",
+      "languages": ["ko"],
+      "files": [
+        {
+          "role": "model",
+          "url": "https://huggingface.co/TelegramMessenger/TinyASR/resolve/0b8ad96c026b90e3d47e20fa2b3d7b0c87a68239/models/ko.tzf.gz",
+          "fileName": "ko.tzf",
+          "compression": "gzip",
+          "sizeBytes": 37771646,
+          "sha256": "90628502ceb88b0d06f7d47a0d01f2a2c5be7ff5df940050c8a58837396a24f0",
+          "installedSizeBytes": 42241406,
+          "installedSha256": "e35c44fd5da9f41daed7a7a2f18ef5cf3c00946a828de698258a28dce367dc4b"
+        },
+        {
+          "role": "vad",
+          "url": "https://huggingface.co/TelegramMessenger/TinyASR/resolve/0b8ad96c026b90e3d47e20fa2b3d7b0c87a68239/models/silero_vad.onnx.gz",
+          "fileName": "silero_vad.onnx",
+          "compression": "gzip",
+          "sizeBytes": 1936861,
+          "sha256": "4f4fd094f7d05a852d037c5c190c91fd2c0b87047f4f788da63ad7322e7fbc13",
+          "installedSizeBytes": 2204103,
+          "installedSha256": "f6f4407b41e05e277e7f5cfd9b9ae957b1dfe763c6076a934734c0b448e09b31"
+        }
+      ],
+      "attributions": [
+        {
+          "name": "TinyASR",
+          "license": "Apache-2.0",
+          "notice": "Apache License 2.0",
+          "url": "https://huggingface.co/TelegramMessenger/TinyASR"
+        },
+        {
+          "name": "YODAS v3 (training data)",
+          "license": "CC-BY-3.0",
+          "notice": "ESPnet, CC BY 3.0",
+          "url": "https://huggingface.co/datasets/espnet/yodas3"
+        },
+        {
+          "name": "Silero VAD",
+          "license": "MIT",
+          "notice": "Copyright (c) 2020-present Silero Team",
+          "url": "https://github.com/snakers4/silero-vad"
+        }
+      ]
+    },
+    {
+      "id": "whisper-small-q5",
+      "displayName": "Whisper Small (Q5)",
+      "engine": "whisper",
+      "languages": ["multilingual"],
+      "files": [
+        {
+          "role": "model",
+          "url": "https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-small-q5_1.bin",
+          "fileName": "ggml-small-q5_1.bin",
+          "compression": "none",
+          "sizeBytes": 190085487,
+          "sha256": "ae85e4a935d7a567bd102fe55afc16bb595bdb618e11b2fc7591bc08120411bb",
+          "installedSizeBytes": 190085487,
+          "installedSha256": "ae85e4a935d7a567bd102fe55afc16bb595bdb618e11b2fc7591bc08120411bb"
+        }
+      ],
+      "attributions": [
+        {
+          "name": "OpenAI Whisper",
+          "license": "MIT",
+          "notice": "Copyright (c) 2022 OpenAI",
+          "url": "https://github.com/openai/whisper"
+        },
+        {
+          "name": "whisper.cpp",
+          "license": "MIT",
+          "notice": "Copyright (c) 2023-2026 The ggml authors",
+          "url": "https://github.com/ggml-org/whisper.cpp"
+        }
+      ]
+    },
+    {
+      "id": "whisper-large-v3-turbo-q5",
+      "displayName": "Whisper Large v3 Turbo (Q5)",
+      "engine": "whisper",
+      "languages": ["multilingual"],
+      "files": [
+        {
+          "role": "model",
+          "url": "https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-large-v3-turbo-q5_0.bin",
+          "fileName": "ggml-large-v3-turbo-q5_0.bin",
+          "compression": "none",
+          "sizeBytes": 574041195,
+          "sha256": "394221709cd5ad1f40c46e6031ca61bce88931e6e088c188294c6d5a55ffa7e2",
+          "installedSizeBytes": 574041195,
+          "installedSha256": "394221709cd5ad1f40c46e6031ca61bce88931e6e088c188294c6d5a55ffa7e2"
+        }
+      ],
+      "attributions": [
+        {
+          "name": "OpenAI Whisper",
+          "license": "MIT",
+          "notice": "Copyright (c) 2022 OpenAI",
+          "url": "https://github.com/openai/whisper"
+        },
+        {
+          "name": "whisper.cpp",
+          "license": "MIT",
+          "notice": "Copyright (c) 2023-2026 The ggml authors",
+          "url": "https://github.com/ggml-org/whisper.cpp"
+        }
+      ]
+    }
+  ]
+}
