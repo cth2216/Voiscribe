@@ -15,8 +15,8 @@ Speak and Voiscribe types into the active text field. Download the **TinyASR Kor
 
 [Download the latest release on GitHub](https://github.com/cth2216/voiscribe/releases/latest)
 
-1. **Windows** — Download `Voiscribe_2.0.0_x64-setup.exe` and follow the guide below to verify the file before running it.
-2. **Android** — Download `Voiscribe-2.0.0-release.apk` and follow the guide below to verify the file before installing it. Open Voiscribe and follow the prompts to allow microphone access, display over other apps, and accessibility access.
+1. **Windows** — Download `Voiscribe_2.0.1_x64-setup.exe` and follow the guide below to verify the file before running it.
+2. **Android** — Download `Voiscribe-2.0.1-release.apk` and follow the guide below to verify the file before installing it. Open Voiscribe and follow the prompts to allow microphone access, display over other apps, and accessibility access.
 
 ## Security Warning & Safe Download Guide
 

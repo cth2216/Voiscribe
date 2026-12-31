@@ -15,8 +15,8 @@
 
 [GitHub에서 최신 릴리즈 다운로드](https://github.com/cth2216/voiscribe/releases/latest)
 
-1. **Windows** — `Voiscribe_2.0.0_x64-setup.exe`를 내려받고 아래 보안 안내에 따라 파일을 확인한 뒤 실행하세요.
-2. **Android** — `Voiscribe-2.0.0-release.apk`를 내려받고 아래 안내에 따라 파일을 확인한 뒤 설치하세요. Voiscribe를 열고 안내에 따라 마이크, 다른 앱 위에 표시, 접근성 권한을 켜세요.
+1. **Windows** — `Voiscribe_2.0.1_x64-setup.exe`를 내려받고 아래 보안 안내에 따라 파일을 확인한 뒤 실행하세요.
+2. **Android** — `Voiscribe-2.0.1-release.apk`를 내려받고 아래 안내에 따라 파일을 확인한 뒤 설치하세요. Voiscribe를 열고 안내에 따라 마이크, 다른 앱 위에 표시, 접근성 권한을 켜세요.
 
 ## 설치 시 보안 경고 및 안전한 다운로드 안내
 
