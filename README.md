@@ -15,8 +15,8 @@
 
 [GitHub에서 최신 릴리즈 다운로드](https://github.com/cth2216/voiscribe/releases/latest)
 
-1. **Windows** — `Voiscribe_2.0.1_x64-setup.exe`를 내려받고 아래 보안 안내에 따라 파일을 확인한 뒤 실행하세요.
-2. **Android** — `Voiscribe-2.0.1-release.apk`를 내려받고 아래 안내에 따라 파일을 확인한 뒤 설치하세요. Voiscribe를 열고 안내에 따라 마이크, 다른 앱 위에 표시, 접근성 권한을 켜세요.
+1. **Windows** — `Voiscribe_2.1.0_x64-setup.exe`를 내려받고 아래 보안 안내에 따라 파일을 확인한 뒤 실행하세요.
+2. **Android** — `Voiscribe-2.1.0-release.apk`를 내려받고 아래 안내에 따라 파일을 확인한 뒤 설치하세요. Voiscribe를 열고 안내에 따라 마이크, 다른 앱 위에 표시, 접근성 권한을 켜세요.
 
 ## 설치 시 보안 경고 및 안전한 다운로드 안내
 
@@ -27,6 +27,7 @@ Voiscribe는 1인 개발자가 무료로 배포합니다. Windows 설치 파일�
 - **Windows** — 체크섬을 확인한 뒤 SmartScreen의 **Windows의 PC 보호** 창이 뜨면 **추가 정보 → 실행**을 선택하세요. [Microsoft SmartScreen 안내](https://learn.microsoft.com/windows/apps/package-and-deploy/smartscreen-reputation)
 - **Android APK 설치** — **출처를 알 수 없는 앱 설치** 설정에서 APK를 연 브라우저나 파일 관리자에만 **이 출처 허용**을 잠시 켜세요. 설치가 끝나면 보안을 위해 해당 허용을 반드시 다시 꺼두시길 권장합니다. [Android 앱 설치 안내](https://support.google.com/pixelphone/answer/7391672?hl=ko)
 - **Google Play 프로텍트** — 체크섬이 일치하고 미확인 개발자 경고에 해당 옵션이 표시되면 **세부정보 더보기 → 무시하고 설치**를 선택할 수 있습니다. 유해 앱으로 표시되면 설치를 중단하세요. [Google Play 프로텍트 안내](https://support.google.com/android/answer/2812853?hl=ko)
+  - 접근성·마이크·오버레이 권한을 사용하는 Play 스토어 미등록 APK는 기기·계정별 강화된 보호 설정에 따라 `무시하고 설치` 버튼 없이 차단될 수 있습니다. 만약 `무시하고 설치` 버튼 없이 아예 차단되는 기기라면, `Play 스토어 → 우측 상단 프로필 → Play 프로텍트 → 설정(톱니바퀴)`에서 `Play 프로텍트로 앱 검사`를 일시 끈 뒤 설치하고, 완료 직후 반드시 다시 켜주세요.
 - **Android 13 이상 접근성 권한** — 권한을 켤 수 없다면 **설정 → 애플리케이션 → Voiscribe → 오른쪽 상단 ⋮ → 제한된 설정 허용**을 선택한 뒤 접근성 설정으로 돌아가 Voiscribe를 켜세요. [제한된 설정 안내](https://support.google.com/android/answer/12623953?hl=ko)
 
 ## 바로 사용하기

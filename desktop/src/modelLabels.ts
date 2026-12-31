@@ -94,7 +94,7 @@ export function defaultPolisherModelForProvider(
 ): PolisherModel {
   switch (provider) {
     case "gemini":
-      return "gemini-3.8-flash";
+      return "gemini-3.5-flash-lite";
     case "openai":
       return "openai/gpt-6-luna";
     case "anthropic":
@@ -102,6 +102,11 @@ export function defaultPolisherModelForProvider(
     case "custom":
       return "custom";
   }
+}
+
+export function stripProviderPrefix(model: string): string {
+  const idx = model.indexOf("/");
+  return idx >= 0 ? model.slice(idx + 1) : model;
 }
 
 export function polisherCredentialSlot(model: PolisherModel): CredentialSlot {
@@ -144,7 +149,7 @@ export function polishModeLabel(mode: PolishMode): string {
     case "raw":
       return "원문 그대로 (교정 OFF)";
     case "auto":
-      return "자동 · 스마트 교정";
+      return "자동 (스마트 교정)";
     case "light":
       return "가볍게 다듬기";
     case "coding":

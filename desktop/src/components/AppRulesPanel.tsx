@@ -106,10 +106,11 @@ export function AppRulesPanel({
             onChange={(e) => setPolishMode(e.target.value)}
           >
             <option value="">교정 모드: 변경 안 함</option>
+            <option value="raw">원문 그대로</option>
+            <option value="auto">자동 (스마트 교정)</option>
             <option value="light">가볍게 다듬기</option>
             <option value="coding">코딩 지시문</option>
             <option value="formal">이메일·문서체</option>
-            <option value="raw">원문 그대로</option>
           </select>
           <select
             className="select-input"
@@ -150,10 +151,11 @@ export function AppRulesPanel({
                 onChange={(e) => handleModeChange(rule.id, e.target.value)}
               >
                 <option value="">모드 유지</option>
+                <option value="raw">raw</option>
+                <option value="auto">auto</option>
                 <option value="light">light</option>
                 <option value="coding">coding</option>
                 <option value="formal">formal</option>
-                <option value="raw">raw</option>
               </select>
               <select
                 className="select-input select-sm"

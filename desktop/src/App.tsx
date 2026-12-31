@@ -197,6 +197,9 @@ export default function App() {
 
   const cfg = snapshot?.config;
   const setupIssue = snapshot?.setupIssue ?? null;
+  const fallbackWarning = snapshot?.lastResult?.output.polisherFallback
+    ? snapshot.lastResult.output.warning
+    : null;
   const tinyModel = modelsStatus?.models.find(
     (m) => m.id === DEFAULT_LOCAL_MODEL_ID,
   );
@@ -232,7 +235,9 @@ export default function App() {
             ? "오류"
             : setupIssue
               ? "설정 필요"
-              : "준비됨";
+              : fallbackWarning
+                ? "원문으로 입력됨"
+                : "준비됨";
 
   const statusTone =
     phase === "recording"
@@ -241,7 +246,7 @@ export default function App() {
         ? "processing"
         : phase === "error"
           ? "error"
-          : setupIssue
+          : setupIssue || fallbackWarning
             ? "notice"
             : "ready";
 
@@ -258,7 +263,9 @@ export default function App() {
           ? "문장을 교정하고 있습니다."
           : setupIssue
             ? setupIssue
-            : `${cfg?.hotkey ?? "Ctrl+Shift+Space"} 단축키로 음성 입력을 시작합니다.`;
+            : fallbackWarning
+              ? fallbackWarning
+              : `${cfg?.hotkey ?? "Ctrl+Shift+Space"} 단축키로 음성 입력을 시작합니다.`;
 
   const sttSummary = cfg
     ? formatSttSummary(cfg, modelsStatus?.models)
@@ -441,6 +448,14 @@ export default function App() {
                 }
               >
                 설정 열기
+              </button>
+            ) : fallbackWarning ? (
+              <button
+                type="button"
+                className="btn-secondary btn-sm status-action"
+                onClick={() => handleOpenSettings("polish")}
+              >
+                교정 설정
               </button>
             ) : null}
           </section>

@@ -78,6 +78,7 @@ import com.cth2216.voiscribe.storage.OverlayDisplayMode
 import com.cth2216.voiscribe.storage.PolishMode
 import com.cth2216.voiscribe.storage.PolisherModel
 import com.cth2216.voiscribe.storage.PolisherProviderKind
+import com.cth2216.voiscribe.storage.ReasoningLevel
 import com.cth2216.voiscribe.storage.SttApiProvider
 import com.cth2216.voiscribe.storage.SttBackend
 import com.cth2216.voiscribe.update.AppUpdateChecker
@@ -189,9 +190,9 @@ private fun formatPolishSummary(state: MainUiSnapshot): String {
 }
 
 private fun openAiSttModelLabel(model: OpenAiSttModel): String = when (model) {
-    OpenAiSttModel.GPT_TRANSCRIBE -> "gpt-transcribe (추천)"
-    OpenAiSttModel.GPT_4O_MINI_TRANSCRIBE -> "gpt-4o-mini-transcribe (2027-02-26 종료 예정)"
-    OpenAiSttModel.WHISPER_1 -> "whisper-1 (2027-02-26 종료 예정)"
+    OpenAiSttModel.GPT_TRANSCRIBE -> "gpt-transcribe (기본)"
+    OpenAiSttModel.GPT_4O_MINI_TRANSCRIBE -> "gpt-4o-mini-transcribe (기존 설정 유지 · 2027-02-26 종료 예정)"
+    OpenAiSttModel.WHISPER_1 -> "whisper-1 (기존 설정 유지 · 2027-02-26 종료 예정)"
 }
 
 private fun polisherProviderLabel(provider: PolisherProviderKind): String = when (provider) {
@@ -999,9 +1000,17 @@ private fun TranscriptionSettingsSection(
                         )
                     }
 
+                    val openAiSttDesc = if (
+                        activeProvider == SttApiProvider.OPENAI &&
+                        state.settings.openAiSttModel != OpenAiSttModel.GPT_TRANSCRIBE
+                    ) {
+                        "${state.settings.openAiSttModel.modelId} (기존 설정 유지)"
+                    } else {
+                        OpenAiSttModel.GPT_TRANSCRIBE.modelId
+                    }
                     listOf(
                         SttApiProvider.GROQ to "whisper-large-v3-turbo · $0.04/시간 (최소 10초 과금)",
-                        SttApiProvider.OPENAI to "gpt-transcribe / gpt-4o-mini-transcribe / whisper-1",
+                        SttApiProvider.OPENAI to openAiSttDesc,
                         SttApiProvider.GEMINI to "gemini-transcribe-1",
                     ).forEach { (provider, desc) ->
                         val providerHasKey = ProviderFactory.keySlot(provider) in state.maskedApiKeys
@@ -1027,10 +1036,13 @@ private fun TranscriptionSettingsSection(
                         }
                     }
 
-                    if (activeProvider == SttApiProvider.OPENAI) {
+                    if (
+                        activeProvider == SttApiProvider.OPENAI &&
+                        state.settings.openAiSttModel != OpenAiSttModel.GPT_TRANSCRIBE
+                    ) {
                         HorizontalDivider()
                         Text("OpenAI 전사 모델", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
-                        OpenAiSttModel.entries.forEach { model ->
+                        listOf(state.settings.openAiSttModel, OpenAiSttModel.GPT_TRANSCRIBE).forEach { model ->
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -1121,6 +1133,11 @@ private fun PolishingSettingsSection(
                     }
 
                     PolisherProviderKind.entries.filter { it != PolisherProviderKind.CUSTOM }.forEach { provider ->
+                        val providerModelId = if (activeProvider == provider) {
+                            state.settings.selectedModel.modelId
+                        } else {
+                            defaultModelForProvider(provider).modelId
+                        }
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -1139,7 +1156,14 @@ private fun PolishingSettingsSection(
                                     }
                                 },
                             )
-                            Text(polisherProviderLabel(provider), style = MaterialTheme.typography.bodyMedium)
+                            Column {
+                                Text(polisherProviderLabel(provider), style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+                                Text(
+                                    text = providerModelId,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
                         }
                     }
 
@@ -1188,10 +1212,18 @@ private fun PolishingSettingsSection(
                             Text("API 연결에서 커스텀 엔드포인트 관리 →")
                         }
                     } else {
-                        Text("교정 모델", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
-                        PolisherModel.entries
-                            .filter { it.provider == activeProvider }
-                            .forEach { model ->
+                        val defaultModel = defaultModelForProvider(activeProvider)
+                        val currentModel = state.settings.selectedModel
+                        if (currentModel == defaultModel) {
+                            Text(
+                                text = "기본 모델: ${defaultModel.modelId}",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        } else {
+                            Text("교정 모델", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                            listOf(currentModel, defaultModel).forEach { model ->
+                                val isLegacy = model != defaultModel
                                 Row(
                                     modifier = Modifier
                                         .fillMaxWidth()
@@ -1199,15 +1231,20 @@ private fun PolishingSettingsSection(
                                     verticalAlignment = Alignment.CenterVertically,
                                 ) {
                                     RadioButton(
-                                        selected = state.settings.selectedModel == model,
+                                        selected = currentModel == model,
                                         onClick = { vm.updateModel(model) },
                                     )
                                     Column {
-                                        Text(model.label, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+                                        Text(
+                                            text = if (isLegacy) "${model.modelId} (기존 설정 유지)" else "${model.modelId} (기본)",
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            fontWeight = FontWeight.Medium,
+                                        )
                                         Text(model.description, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                                     }
                                 }
                             }
+                        }
                         Text(
                             text = "교정 API 키가 없거나 오류가 발생해도 녹음은 중단되지 않으며 전사 원문을 자동으로 입력합니다.",
                             style = MaterialTheme.typography.bodySmall,
@@ -1215,6 +1252,49 @@ private fun PolishingSettingsSection(
                         )
                         TextButton(onClick = onGoToApiConnection) {
                             Text("API 연결에서 공용 키 관리 →")
+                        }
+                    }
+                }
+            }
+
+            Card(modifier = Modifier.fillMaxWidth()) {
+                var reasoningMenuOpen by remember { mutableStateOf(false) }
+                Column(
+                    modifier = Modifier.padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text("추론 수준", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                    Text(
+                        text = "기본은 모델 자체 설정을 사용합니다. 공급자를 바꿔도 유지됩니다.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Box {
+                        OutlinedButton(
+                            onClick = { reasoningMenuOpen = true },
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text("${state.settings.polishReasoningLevel.label} ▾")
+                        }
+                        DropdownMenu(
+                            expanded = reasoningMenuOpen,
+                            onDismissRequest = { reasoningMenuOpen = false },
+                        ) {
+                            ReasoningLevel.entries.forEach { level ->
+                                DropdownMenuItem(
+                                    text = { Text(level.label) },
+                                    leadingIcon = {
+                                        RadioButton(
+                                            selected = state.settings.polishReasoningLevel == level,
+                                            onClick = null,
+                                        )
+                                    },
+                                    onClick = {
+                                        reasoningMenuOpen = false
+                                        vm.updatePolishReasoningLevel(level)
+                                    },
+                                )
+                            }
                         }
                     }
                 }

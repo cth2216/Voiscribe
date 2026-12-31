@@ -190,4 +190,17 @@ class ReasoningAndAutoModeTest {
         assertEquals(ReasoningLevel.MEDIUM, repository.current().polishReasoningLevel)
         assertEquals(PolisherModel.GEMINI_3_5_FLASH_LITE, AppSettings().selectedModel)
     }
+
+    @Test
+    fun geminiThinkingTokensCountAsOutput() {
+        val withTotal = Json.parseToJsonElement(
+            """{"usageMetadata":{"promptTokenCount":100,"candidatesTokenCount":10,"thoughtsTokenCount":400,"totalTokenCount":510}}""",
+        ).jsonObject
+        assertEquals(TokenUsage(100L, 410L, 510L), GeminiProtocolHelpers.extractUsageMetadata(withTotal))
+
+        val withoutTotal = Json.parseToJsonElement(
+            """{"usageMetadata":{"promptTokenCount":100,"candidatesTokenCount":10,"thoughtsTokenCount":400}}""",
+        ).jsonObject
+        assertEquals(TokenUsage(100L, 410L, 510L), GeminiProtocolHelpers.extractUsageMetadata(withoutTotal))
+    }
 }

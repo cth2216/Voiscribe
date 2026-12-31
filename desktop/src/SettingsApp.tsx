@@ -24,6 +24,7 @@ import {
   polisherProviderOf,
   selectedCustomEndpoint,
   STATIC_OPEN_SOURCE_NOTICES,
+  stripProviderPrefix,
   sttApiCredentialSlot,
   sttApiProviderOf,
   type PolisherProviderId,
@@ -45,6 +46,7 @@ import type {
   ModelProgress,
   PolishMode,
   PolisherModel,
+  ReasoningLevel,
   SttApiModel,
   SttBackend,
   SyncStatusInfo,
@@ -666,6 +668,29 @@ export default function SettingsApp() {
     : keyStatusFor("gemini");
   const activeEndpoint = draft ? selectedCustomEndpoint(draft) : undefined;
 
+  const isLegacyOpenAiStt = (m: SttApiModel): boolean =>
+    m === "openai/gpt-4o-mini-transcribe" || m === "openai/whisper-1";
+  const legacyOpenAiSttModel: SttApiModel | null = draft && snapshot
+    ? isLegacyOpenAiStt(draft.sttApiModel)
+      ? draft.sttApiModel
+      : isLegacyOpenAiStt(snapshot.config.sttApiModel)
+        ? snapshot.config.sttApiModel
+        : null
+    : null;
+
+  const defaultOfficialPolisherModel: PolisherModel =
+    defaultPolisherModelForProvider(selectedPolisherProvider);
+  const legacyPolisherModel: PolisherModel | null =
+    draft && snapshot && selectedPolisherProvider !== "custom"
+      ? draft.polisherModel !== defaultOfficialPolisherModel
+        ? draft.polisherModel
+        : polisherProviderOf(snapshot.config.polisherModel) ===
+              selectedPolisherProvider &&
+            snapshot.config.polisherModel !== defaultOfficialPolisherModel
+          ? snapshot.config.polisherModel
+          : null
+      : null;
+
   const anyLocalInstalled =
     modelsStatus?.models.some((m) => m.installed) ?? false;
 
@@ -1138,7 +1163,11 @@ export default function SettingsApp() {
                               {
                                 id: "openai",
                                 label: "OpenAI",
-                                desc: "gpt-transcribe / gpt-4o-mini-transcribe / whisper-1",
+                                desc:
+                                  selectedSttProvider === "openai" &&
+                                  isLegacyOpenAiStt(draft.sttApiModel)
+                                    ? `${stripProviderPrefix(draft.sttApiModel)} (기존 설정 유지)`
+                                    : "gpt-transcribe",
                               },
                               {
                                 id: "gemini",
@@ -1171,32 +1200,31 @@ export default function SettingsApp() {
                           ))}
                         </div>
 
-                        {selectedSttProvider === "openai" && (
-                          <div className="field-row">
-                            <label htmlFor="openai-stt-model">
-                              OpenAI 전사 모델
-                            </label>
-                            <select
-                              id="openai-stt-model"
-                              value={draft.sttApiModel}
-                              onChange={(e) =>
-                                updateDraft({
-                                  sttApiModel: e.target.value as SttApiModel,
-                                })
-                              }
-                            >
-                              <option value="openai/gpt-transcribe">
-                                gpt-transcribe (추천)
-                              </option>
-                              <option value="openai/gpt-4o-mini-transcribe">
-                                gpt-4o-mini-transcribe (2027-02-26 종료 예정)
-                              </option>
-                              <option value="openai/whisper-1">
-                                whisper-1 (2027-02-26 종료 예정)
-                              </option>
-                            </select>
-                          </div>
-                        )}
+                        {selectedSttProvider === "openai" &&
+                          legacyOpenAiSttModel !== null && (
+                            <div className="field-row">
+                              <label htmlFor="openai-stt-model">
+                                OpenAI 전사 모델
+                              </label>
+                              <select
+                                id="openai-stt-model"
+                                value={draft.sttApiModel}
+                                onChange={(e) =>
+                                  updateDraft({
+                                    sttApiModel: e.target.value as SttApiModel,
+                                  })
+                                }
+                              >
+                                <option value={legacyOpenAiSttModel}>
+                                  {stripProviderPrefix(legacyOpenAiSttModel)}{" "}
+                                  (기존 설정 유지 · 2027-02-26 종료 예정)
+                                </option>
+                                <option value="openai/gpt-transcribe">
+                                  gpt-transcribe (기본)
+                                </option>
+                              </select>
+                            </div>
+                          )}
 
                         <button
                           type="button"
@@ -1226,6 +1254,7 @@ export default function SettingsApp() {
                       }
                     >
                       <option value="raw">원문 그대로 (교정 OFF · 기본)</option>
+                      <option value="auto">자동 (스마트 교정)</option>
                       <option value="light">가볍게 다듬기</option>
                       <option value="coding">코딩 지시문</option>
                       <option value="formal">이메일·문서체</option>
@@ -1233,7 +1262,9 @@ export default function SettingsApp() {
                     <span className="hint">
                       {draft.polishMode === "raw"
                         ? "기본값입니다. 2단계 교정을 건너뛰고 전사 원문을 즉시 입력합니다. (로컬 전사와 함께 사용 시 완전 무료·오프라인)"
-                        : "전사 후 선택한 LLM이 문장을 다듬습니다. 교정 키가 없거나 오류가 나면 자동으로 원문을 입력합니다."}
+                        : draft.polishMode === "auto"
+                          ? "발화 문맥을 판단해 가볍게 다듬기·코딩 지시문·이메일·문서체 중 알맞은 방식을 자동 적용합니다. 교정 키가 없거나 오류가 나면 자동으로 원문을 입력합니다."
+                          : "전사 후 선택한 LLM이 문장을 다듬습니다. 교정 키가 없거나 오류가 나면 자동으로 원문을 입력합니다."}
                     </span>
                   </div>
 
@@ -1273,9 +1304,7 @@ export default function SettingsApp() {
                           }
                         >
                           <option value="gemini">Google Gemini</option>
-                          <option value="openai">
-                            OpenAI (기본 gpt-6-luna)
-                          </option>
+                          <option value="openai">OpenAI</option>
                           <option value="anthropic">Anthropic Claude</option>
                           {selectedPolisherProvider === "custom" &&
                             !activeEndpoint && (
@@ -1300,74 +1329,39 @@ export default function SettingsApp() {
                         )}
                       </div>
 
-                      {selectedPolisherProvider === "gemini" && (
-                        <div className="field-row">
-                          <label htmlFor="polish-model-gemini">
-                            Gemini 교정 모델
-                          </label>
-                          <select
-                            id="polish-model-gemini"
-                            value={draft.polisherModel}
-                            onChange={(e) =>
-                              updateDraft({
-                                polisherModel: e.target.value as PolisherModel,
-                              })
-                            }
-                          >
-                            <option value="gemini-3.8-flash">
-                              gemini-3.8-flash (추천 · LOW 추론)
-                            </option>
-                            <option value="gemini-3.5-flash-lite">
-                              gemini-3.5-flash-lite (초저지연 · 저비용)
-                            </option>
-                          </select>
-                        </div>
-                      )}
-
-                      {selectedPolisherProvider === "openai" && (
-                        <div className="field-row">
-                          <label htmlFor="polish-model-openai">
-                            OpenAI 교정 모델
-                          </label>
-                          <select
-                            id="polish-model-openai"
-                            value={draft.polisherModel}
-                            onChange={(e) =>
-                              updateDraft({
-                                polisherModel: e.target.value as PolisherModel,
-                              })
-                            }
-                          >
-                            <option value="openai/gpt-6-luna">
-                              gpt-6-luna (기본)
-                            </option>
-                          </select>
-                        </div>
-                      )}
-
-                      {selectedPolisherProvider === "anthropic" && (
-                        <div className="field-row">
-                          <label htmlFor="polish-model-anthropic">
-                            Anthropic Claude 모델
-                          </label>
-                          <select
-                            id="polish-model-anthropic"
-                            value={draft.polisherModel}
-                            onChange={(e) =>
-                              updateDraft({
-                                polisherModel: e.target.value as PolisherModel,
-                              })
-                            }
-                          >
-                            <option value="anthropic/claude-haiku-5-5">
-                              claude-haiku-5-5 (빠름 · 저비용)
-                            </option>
-                            <option value="anthropic/claude-sonnet-5-6">
-                              claude-sonnet-5-6 (고정확도)
-                            </option>
-                          </select>
-                        </div>
-                      )}
+                      {selectedPolisherProvider !== "custom" &&
+                        (legacyPolisherModel !== null ? (
+                          <div className="field-row">
+                            <label htmlFor="polish-model">교정 모델</label>
+                            <select
+                              id="polish-model"
+                              value={draft.polisherModel}
+                              onChange={(e) =>
+                                updateDraft({
+                                  polisherModel: e.target.value as PolisherModel,
+                                })
+                              }
+                            >
+                              <option value={legacyPolisherModel}>
+                                {stripProviderPrefix(legacyPolisherModel)} (기존
+                                설정 유지)
+                              </option>
+                              <option value={defaultOfficialPolisherModel}>
+                                {stripProviderPrefix(
+                                  defaultOfficialPolisherModel,
+                                )}{" "}
+                                (기본)
+                              </option>
+                            </select>
+                          </div>
+                        ) : (
+                          <span className="hint">
+                            기본 모델:{" "}
+                            <code className="mono">
+                              {stripProviderPrefix(defaultOfficialPolisherModel)}
+                            </code>
+                          </span>
+                        ))}
 
                       {selectedPolisherProvider === "custom" &&
                         activeEndpoint && (
@@ -1376,6 +1370,33 @@ export default function SettingsApp() {
                             {activeEndpoint.model || "모델 미설정"}
                           </span>
                         )}
+
+                      <div className="field-row">
+                        <label htmlFor="polish-reasoning-level">
+                          추론 수준
+                        </label>
+                        <select
+                          id="polish-reasoning-level"
+                          value={draft.polishReasoningLevel}
+                          onChange={(e) =>
+                            updateDraft({
+                              polishReasoningLevel: e.target
+                                .value as ReasoningLevel,
+                            })
+                          }
+                        >
+                          <option value="default">기본</option>
+                          <option value="minimal">최소/없음</option>
+                          <option value="low">낮음</option>
+                          <option value="medium">보통</option>
+                          <option value="high">높음</option>
+                        </select>
+                        <span className="hint">
+                          기본은 모델 자체 설정을 사용합니다. 공급자를 바꿔도
+                          유지됩니다.
+                        </span>
+                      </div>
+
                       <button
                         type="button"
                         className="btn-link"

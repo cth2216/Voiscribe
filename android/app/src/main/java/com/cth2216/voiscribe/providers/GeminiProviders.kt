@@ -237,12 +237,15 @@ internal object GeminiProtocolHelpers {
         val meta = (body["usageMetadata"] ?: body["usage_metadata"] ?: body["usage"]) as? JsonObject
             ?: return TokenUsage()
         val input = (meta["promptTokenCount"] ?: meta["input_tokens"] ?: meta["total_input_tokens"])
-            ?.jsonPrimitive?.longOrNull ?: 0L
+            ?.jsonPrimitive?.longOrNull?.coerceAtLeast(0L) ?: 0L
+        // Gemini reports thinking apart from the answer, but bills both as output.
+        val thoughts = (meta["thoughtsTokenCount"] ?: meta["thoughts_token_count"])
+            ?.jsonPrimitive?.longOrNull?.coerceAtLeast(0L) ?: 0L
         val output = (meta["candidatesTokenCount"] ?: meta["output_tokens"] ?: meta["total_output_tokens"])
-            ?.jsonPrimitive?.longOrNull ?: 0L
+            ?.jsonPrimitive?.longOrNull?.coerceAtLeast(0L) ?: 0L
         val total = (meta["totalTokenCount"] ?: meta["total_tokens"])
             ?.jsonPrimitive?.longOrNull
-        return TokenUsage.normalized(input, output, total)
+        return TokenUsage.normalized(input, output + thoughts, total)
     }
 
     fun mapIoException(e: IOException): ProviderException =

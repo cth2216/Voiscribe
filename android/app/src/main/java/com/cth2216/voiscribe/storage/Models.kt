@@ -15,7 +15,7 @@ enum class PolishMode(
     RAW("raw", "원문 그대로", "2단계 교정을 생략하고 전사 원문을 즉시 입력합니다.", true),
 
     @SerialName("auto")
-    AUTO("auto", "자동", "활성 앱과 말한 내용에 맞춰 알맞은 형식으로 정리합니다.", false),
+    AUTO("auto", "자동 (스마트 교정)", "활성 앱과 말한 내용에 맞춰 알맞은 형식으로 자동 교정합니다.", false),
 
     @SerialName("light")
     LIGHT("light", "가볍게 다듬기", "추임새·반복·중간 정정을 깔끔하게 정리하고 말투는 유지합니다.", false),
@@ -34,7 +34,7 @@ enum class PolishMode(
 /** How much the polisher model may reason. [DEFAULT] sends no reasoning option at all. */
 enum class ReasoningLevel(val id: String, val label: String) {
     DEFAULT("default", "기본"),
-    MINIMAL("minimal", "최소"),
+    MINIMAL("minimal", "최소/없음"),
     LOW("low", "낮음"),
     MEDIUM("medium", "보통"),
     HIGH("high", "높음");

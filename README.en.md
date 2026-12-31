@@ -15,8 +15,8 @@ Speak and Voiscribe types into the active text field. Download the **TinyASR Kor
 
 [Download the latest release on GitHub](https://github.com/cth2216/voiscribe/releases/latest)
 
-1. **Windows** — Download `Voiscribe_2.0.1_x64-setup.exe` and follow the guide below to verify the file before running it.
-2. **Android** — Download `Voiscribe-2.0.1-release.apk` and follow the guide below to verify the file before installing it. Open Voiscribe and follow the prompts to allow microphone access, display over other apps, and accessibility access.
+1. **Windows** — Download `Voiscribe_2.1.0_x64-setup.exe` and follow the guide below to verify the file before running it.
+2. **Android** — Download `Voiscribe-2.1.0-release.apk` and follow the guide below to verify the file before installing it. Open Voiscribe and follow the prompts to allow microphone access, display over other apps, and accessibility access.
 
 ## Security Warning & Safe Download Guide
 
@@ -27,6 +27,7 @@ Voiscribe is maintained and distributed for free by one developer. The Windows i
 - **Windows** — After verifying the checksum, select **More info → Run anyway** if SmartScreen shows **Windows protected your PC**. [Microsoft SmartScreen guide](https://learn.microsoft.com/windows/apps/package-and-deploy/smartscreen-reputation)
 - **Installing the Android APK** — In **Install unknown apps**, temporarily turn on **Allow from this source** for the browser or file manager you opened the APK with. For your security, turn that permission off again as soon as installation finishes. [Android installation guide](https://support.google.com/pixelphone/answer/7391672)
 - **Google Play Protect** — If the checksum matches and the unverified developer warning offers the option, select **More details → Install anyway**. If Play Protect identifies the app as harmful, stop the installation. [Google Play Protect guide](https://support.google.com/android/answer/2812853)
+  - Because this APK is distributed outside the Play Store and uses Accessibility, Microphone, and Overlay permissions, enhanced protection settings on some devices or accounts may block installation without an `Install anyway` option. If your device blocks installation without showing `Install anyway`, temporarily turn off `Scan apps with Play Protect` (`Play Store → Profile → Play Protect → Settings`), install the APK, and turn Play Protect back on immediately afterward.
 - **Accessibility on Android 13 and later** — If you cannot enable accessibility, go to **Settings → Apps → Voiscribe → ⋮ in the upper-right corner → Allow restricted settings**. Then return to Accessibility settings and turn on Voiscribe. [Restricted settings guide](https://support.google.com/android/answer/12623953)
 
 ## Get started

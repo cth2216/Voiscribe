@@ -628,6 +628,10 @@ body,
   font-size: 12px;
 }
 
+.status-banner.tone-notice .status-detail {
+  white-space: normal;
+}
+
 /* Complete Component Classes for Dictionary/History/Sync/Usage/Hotkey/AppRules */
 .card {
   background: var(--surface);
