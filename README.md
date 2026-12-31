@@ -22,12 +22,6 @@
 
 > **공식 GitHub 저장소의 Releases에서만 다운로드하세요.** 파일을 열기 전에 릴리즈 노트의 **SHA-256 체크섬**과 대조하세요. 값이 다르면 설치하지 마세요. [공식 저장소](https://github.com/cth2216/voiscribe) · [최신 릴리즈](https://github.com/cth2216/voiscribe/releases/latest)
 
-Windows에서는 다운로드 폴더에서 PowerShell을 열고 아래 명령을 실행하세요. APK를 확인할 때는 명령의 파일명을 APK 이름으로 바꾸세요.
-
-```powershell
-Get-FileHash .\Voiscribe_2.0.0_x64-setup.exe -Algorithm SHA256
-```
-
 Voiscribe는 1인 개발자가 무료로 배포합니다. Windows 설치 파일에는 유료 코드 서명 인증서를 사용하지 않으며, Android 앱은 Google Play 스토어에 등록하지 않고 GitHub에서 직접 배포하므로 설치 중 경고가 나올 수 있습니다. 전체 소스 코드는 이 저장소에 공개되어 있습니다.
 
 - **Windows** — 체크섬을 확인한 뒤 SmartScreen의 **Windows의 PC 보호** 창이 뜨면 **추가 정보 → 실행**을 선택하세요. [Microsoft SmartScreen 안내](https://learn.microsoft.com/windows/apps/package-and-deploy/smartscreen-reputation)

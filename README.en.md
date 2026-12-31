@@ -22,12 +22,6 @@ Speak and Voiscribe types into the active text field. Download the **TinyASR Kor
 
 > **Download only from Releases in the official GitHub repository.** Before opening the file, compare its **SHA-256 checksum** with the one in the release notes. If the checksums differ, stop the installation. [Official repository](https://github.com/cth2216/voiscribe) · [Latest release](https://github.com/cth2216/voiscribe/releases/latest)
 
-On Windows, open PowerShell in your downloads folder and run the command below. To check the APK, replace the filename in the command with the APK filename.
-
-```powershell
-Get-FileHash .\Voiscribe_2.0.0_x64-setup.exe -Algorithm SHA256
-```
-
 Voiscribe is maintained and distributed for free by one developer. The Windows installer uses no paid code-signing certificate, and the Android app is distributed directly through GitHub outside Google Play, so you may see security warnings during installation. The full source code is available in this repository.
 
 - **Windows** — After verifying the checksum, select **More info → Run anyway** if SmartScreen shows **Windows protected your PC**. [Microsoft SmartScreen guide](https://learn.microsoft.com/windows/apps/package-and-deploy/smartscreen-reputation)
