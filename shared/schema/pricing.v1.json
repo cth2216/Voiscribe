@@ -95,6 +95,18 @@
         }
       ]
     },
+    "openai/gpt-6-luna": {
+      "role": "polisher",
+      "unit": "per_1m_tokens",
+      "schedules": [
+        {
+          "effectiveFrom": "2026-01-01",
+          "effectiveThrough": null,
+          "inputPer1mUsd": 0.1,
+          "outputPer1mUsd": 0.5
+        }
+      ]
+    },
     "openai/gpt-5-mini": {
       "role": "polisher",
       "unit": "per_1m_tokens",

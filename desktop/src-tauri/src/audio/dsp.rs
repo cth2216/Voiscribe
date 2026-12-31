@@ -207,6 +207,31 @@ pub fn trim_silence_vad(samples: &[i16], config: VadConfig) -> VadResult {
     }
 }
 
+/// Splits audio into chunks of at most `max_samples`, cutting in the quietest 200 ms found
+/// within the last 30 s of each chunk.
+pub fn split_at_silence(samples: &[i16], max_samples: usize) -> Vec<&[i16]> {
+    const WINDOW: usize = SAMPLES_PER_FRAME * 10;
+    const SEARCH: usize = TARGET_SAMPLE_RATE as usize * 30;
+
+    let mut chunks = Vec::new();
+    let mut rest = samples;
+    while rest.len() > max_samples {
+        let search_from = max_samples.saturating_sub(SEARCH).max(max_samples / 2);
+        let cut = rest[search_from..max_samples]
+            .chunks_exact(WINDOW)
+            .enumerate()
+            .min_by(|(_, a), (_, b)| frame_rms_i16(a).total_cmp(&frame_rms_i16(b)))
+            .map_or(max_samples, |(i, _)| search_from + i * WINDOW + WINDOW / 2);
+        let (chunk, tail) = rest.split_at(cut);
+        chunks.push(chunk);
+        rest = tail;
+    }
+    if !rest.is_empty() {
+        chunks.push(rest);
+    }
+    chunks
+}
+
 /// Encodes 16kHz mono 16-bit PCM into a RAM WAV buffer wrapped in `Zeroizing`.
 pub fn encode_wav_16khz_mono(samples: &[i16]) -> Zeroizing<Vec<u8>> {
     let data_bytes = (samples.len() * 2) as u32;
@@ -244,6 +269,27 @@ pub fn zeroize_f32_vec(mut buf: Vec<f32>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn split_at_silence_cuts_in_the_pause_and_loses_nothing() {
+        let sec = TARGET_SAMPLE_RATE as usize;
+        let mut audio = vec![4_000i16; sec * 10];
+        audio[sec * 7..sec * 8].fill(0);
+        let chunks = split_at_silence(&audio, sec * 9);
+        assert_eq!(chunks.len(), 2);
+        assert!((sec * 7..sec * 8).contains(&chunks[0].len()));
+        assert_eq!(chunks.concat(), audio);
+
+        // No pause and a size limit below one window still make progress.
+        for max in [1, 5_000, sec] {
+            let loud = vec![4_000i16; sec * 2 + 7];
+            let chunks = split_at_silence(&loud, max);
+            assert!(chunks.iter().all(|c| !c.is_empty() && c.len() <= max));
+            assert_eq!(chunks.concat(), loud);
+        }
+        assert_eq!(split_at_silence(&audio, audio.len()).len(), 1);
+        assert!(split_at_silence(&[], 10).is_empty());
+    }
 
     fn silence_ms(ms: usize) -> Vec<i16> {
         vec![0i16; (TARGET_SAMPLE_RATE as usize * ms) / 1000]

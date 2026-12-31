@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use super::{atomic_write, StorageError};
+use super::{atomic_write, CredentialSlot, StorageError};
 
 pub const MIN_RECORDING_SECS: u32 = 30;
 pub const MAX_RECORDING_SECS: u32 = 600;
@@ -16,6 +16,55 @@ pub const MAX_MONTHLY_BUDGET_USD: f64 = 500.0;
 pub const DEFAULT_BUDGET_WARN_PERCENT: u8 = 80;
 pub const DEFAULT_SYNC_PORT: u16 = 18420;
 pub const MIN_SYNC_PORT: u16 = 1024;
+/// Absent from v1 files, so its absence is what triggers the v1 migration.
+pub const CONFIG_VERSION: u32 = 2;
+pub const DEFAULT_LOCAL_MODEL_ID: &str = "tinyasr-ko";
+pub const DEFAULT_CALLS_PER_MINUTE: u32 = 10;
+pub const DEFAULT_CALLS_PER_DAY: u32 = 200;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SttBackend {
+    #[default]
+    Local,
+    Api,
+}
+
+/// Serialized names double as pricing table keys.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum SttApiModel {
+    #[default]
+    #[serde(rename = "gemini-transcribe-1")]
+    GeminiTranscribe1,
+    #[serde(rename = "groq/whisper-large-v3-turbo")]
+    GroqWhisperLargeV3Turbo,
+    #[serde(rename = "openai/gpt-transcribe")]
+    OpenAiGptTranscribe,
+    #[serde(rename = "openai/gpt-4o-mini-transcribe")]
+    OpenAiGpt4oMiniTranscribe,
+    #[serde(rename = "openai/whisper-1")]
+    OpenAiWhisper1,
+}
+
+impl SttApiModel {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::GeminiTranscribe1 => "gemini-transcribe-1",
+            Self::GroqWhisperLargeV3Turbo => "groq/whisper-large-v3-turbo",
+            Self::OpenAiGptTranscribe => "openai/gpt-transcribe",
+            Self::OpenAiGpt4oMiniTranscribe => "openai/gpt-4o-mini-transcribe",
+            Self::OpenAiWhisper1 => "openai/whisper-1",
+        }
+    }
+
+    pub fn credential_slot(&self) -> CredentialSlot {
+        match self {
+            Self::GeminiTranscribe1 => CredentialSlot::Gemini,
+            Self::GroqWhisperLargeV3Turbo => CredentialSlot::Groq,
+            _ => CredentialSlot::OpenAi,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum PolisherModel {
@@ -24,6 +73,15 @@ pub enum PolisherModel {
     Gemini38Flash,
     #[serde(rename = "gemini-3.5-flash-lite")]
     Gemini35FlashLite,
+    #[serde(rename = "openai/gpt-6-luna")]
+    OpenAiGpt6Luna,
+    #[serde(rename = "anthropic/claude-haiku-5-5")]
+    ClaudeHaiku55,
+    #[serde(rename = "anthropic/claude-sonnet-5-6")]
+    ClaudeSonnet56,
+    /// OpenAI-compatible server described by the `custom_polisher_*` settings.
+    #[serde(rename = "custom")]
+    Custom,
 }
 
 impl PolisherModel {
@@ -31,6 +89,19 @@ impl PolisherModel {
         match self {
             Self::Gemini38Flash => "gemini-3.8-flash",
             Self::Gemini35FlashLite => "gemini-3.5-flash-lite",
+            Self::OpenAiGpt6Luna => "openai/gpt-6-luna",
+            Self::ClaudeHaiku55 => "anthropic/claude-haiku-5-5",
+            Self::ClaudeSonnet56 => "anthropic/claude-sonnet-5-6",
+            Self::Custom => "custom",
+        }
+    }
+
+    pub fn credential_slot(&self) -> CredentialSlot {
+        match self {
+            Self::Gemini38Flash | Self::Gemini35FlashLite => CredentialSlot::Gemini,
+            Self::OpenAiGpt6Luna => CredentialSlot::OpenAi,
+            Self::ClaudeHaiku55 | Self::ClaudeSonnet56 => CredentialSlot::Anthropic,
+            Self::Custom => CredentialSlot::CustomPolisher,
         }
     }
 }
@@ -224,6 +295,27 @@ pub fn default_app_rules() -> Vec<AppRule> {
 #[serde(rename_all = "camelCase")]
 pub struct AppConfig {
     #[serde(default)]
+    pub config_version: u32,
+    #[serde(default)]
+    pub stt_backend: SttBackend,
+    #[serde(default)]
+    pub stt_api_model: SttApiModel,
+    /// Changed only by installing a model, never through `update_config`.
+    #[serde(default = "default_local_model_id")]
+    pub local_model_id: String,
+    #[serde(default)]
+    pub custom_polisher_base_url: String,
+    #[serde(default)]
+    pub custom_polisher_model: String,
+    #[serde(default)]
+    pub sync_enabled: bool,
+    #[serde(default)]
+    pub autostart_enabled: bool,
+    #[serde(default = "default_calls_per_minute")]
+    pub calls_per_minute_limit: u32,
+    #[serde(default = "default_calls_per_day")]
+    pub calls_per_day_limit: u32,
+    #[serde(default)]
     pub polisher_model: PolisherModel,
     #[serde(default)]
     pub polish_mode: PolishMode,
@@ -261,6 +353,18 @@ pub struct AppConfig {
     pub vad_silence_secs: f32,
     #[serde(default)]
     pub selected_mic_device: Option<String>,
+}
+
+fn default_local_model_id() -> String {
+    DEFAULT_LOCAL_MODEL_ID.to_string()
+}
+
+fn default_calls_per_minute() -> u32 {
+    DEFAULT_CALLS_PER_MINUTE
+}
+
+fn default_calls_per_day() -> u32 {
+    DEFAULT_CALLS_PER_DAY
 }
 
 fn default_hotkey() -> String {
@@ -306,8 +410,18 @@ fn default_vad_silence_secs() -> f32 {
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
+            config_version: CONFIG_VERSION,
+            stt_backend: SttBackend::default(),
+            stt_api_model: SttApiModel::default(),
+            local_model_id: default_local_model_id(),
+            custom_polisher_base_url: String::new(),
+            custom_polisher_model: String::new(),
+            sync_enabled: false,
+            autostart_enabled: false,
+            calls_per_minute_limit: DEFAULT_CALLS_PER_MINUTE,
+            calls_per_day_limit: DEFAULT_CALLS_PER_DAY,
             polisher_model: PolisherModel::default(),
-            polish_mode: PolishMode::default(),
+            polish_mode: PolishMode::Raw,
             hotkey: default_hotkey(),
             trigger_mode: TriggerMode::default(),
             max_recording_secs: default_max_recording_secs(),
@@ -331,6 +445,18 @@ impl Default for AppConfig {
 
 impl AppConfig {
     pub fn sanitized(mut self) -> Self {
+        self.config_version = CONFIG_VERSION;
+        if self.local_model_id.trim().is_empty() {
+            self.local_model_id = default_local_model_id();
+        }
+        self.custom_polisher_base_url = self
+            .custom_polisher_base_url
+            .trim()
+            .trim_end_matches('/')
+            .to_string();
+        self.custom_polisher_model = self.custom_polisher_model.trim().to_string();
+        self.calls_per_minute_limit = self.calls_per_minute_limit.clamp(1, 60);
+        self.calls_per_day_limit = self.calls_per_day_limit.clamp(1, 5_000);
         self.max_recording_secs = self
             .max_recording_secs
             .clamp(MIN_RECORDING_SECS, MAX_RECORDING_SECS);
@@ -447,6 +573,13 @@ impl AppConfig {
     }
 }
 
+/// What an existing v1 install was using, needed only while migrating its config.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct V1Install {
+    pub has_gemini_key: bool,
+    pub was_paired: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct ConfigStore {
     path: PathBuf,
@@ -472,13 +605,33 @@ impl ConfigStore {
     }
 
     pub fn load(&self) -> Result<AppConfig, StorageError> {
+        self.load_or_migrate(V1Install::default)
+    }
+
+    /// `v1_install` runs only when the file predates `configVersion`.
+    pub fn load_or_migrate(
+        &self,
+        v1_install: impl FnOnce() -> V1Install,
+    ) -> Result<AppConfig, StorageError> {
         if !self.path.exists() {
             let cfg = AppConfig::default();
             let _ = self.save(&cfg);
             return Ok(cfg);
         }
         let raw = fs::read_to_string(&self.path)?;
-        let parsed: AppConfig = serde_json::from_str(&raw)?;
+        let mut parsed: AppConfig = serde_json::from_str(&raw)?;
+        if parsed.config_version == 0 {
+            let v1 = v1_install();
+            if v1.has_gemini_key {
+                parsed.stt_backend = SttBackend::Api;
+                parsed.stt_api_model = SttApiModel::GeminiTranscribe1;
+            } else {
+                // Never worked without a key, so it starts on the free v2 defaults.
+                parsed.polish_mode = PolishMode::Raw;
+            }
+            parsed.sync_enabled = v1.was_paired;
+            return self.save(&parsed);
+        }
         Ok(parsed.sanitized())
     }
 
@@ -534,6 +687,89 @@ mod tests {
         let raw = fs::read_to_string(store.path()).expect("read raw");
         assert!(!raw.contains("apiKey"));
         assert!(!raw.contains("api_key"));
+    }
+
+    #[test]
+    fn new_install_defaults_are_free_and_offline() {
+        let dir = tempdir().expect("tempdir");
+        let store = ConfigStore::new(dir.path().join("config.json"));
+        let cfg = store
+            .load_or_migrate(|| panic!("a new install must not migrate"))
+            .expect("load");
+        assert_eq!(cfg.stt_backend, SttBackend::Local);
+        assert_eq!(cfg.local_model_id, "tinyasr-ko");
+        assert_eq!(cfg.polish_mode, PolishMode::Raw);
+        assert!(!cfg.sync_enabled);
+        assert!(!cfg.autostart_enabled);
+        assert_eq!(cfg.calls_per_minute_limit, 10);
+        assert_eq!(cfg.calls_per_day_limit, 200);
+    }
+
+    #[test]
+    fn v1_config_migrates_once_and_keeps_existing_behaviour() {
+        let v1_json = r#"{"polisherModel":"gemini-3.5-flash-lite","polishMode":"coding","hotkey":"F9"}"#;
+        let cases = [
+            (true, true, SttBackend::Api, PolishMode::Coding),
+            (true, false, SttBackend::Api, PolishMode::Coding),
+            (false, false, SttBackend::Local, PolishMode::Raw),
+        ];
+        for (has_gemini_key, was_paired, backend, mode) in cases {
+            let dir = tempdir().expect("tempdir");
+            let store = ConfigStore::new(dir.path().join("config.json"));
+            fs::write(store.path(), v1_json).unwrap();
+            let cfg = store
+                .load_or_migrate(|| V1Install {
+                    has_gemini_key,
+                    was_paired,
+                })
+                .expect("migrate");
+            assert_eq!(cfg.stt_backend, backend);
+            assert_eq!(cfg.stt_api_model, SttApiModel::GeminiTranscribe1);
+            assert_eq!(cfg.polish_mode, mode);
+            assert_eq!(cfg.sync_enabled, was_paired);
+            assert_eq!(cfg.hotkey, "F9");
+            assert_eq!(cfg.polisher_model, PolisherModel::Gemini35FlashLite);
+
+            let again = store
+                .load_or_migrate(|| panic!("must migrate only once"))
+                .expect("reload");
+            assert_eq!(again, cfg);
+        }
+
+        // v1 defaulted a missing polishMode to light, so an upgrade keeps that.
+        let dir = tempdir().expect("tempdir");
+        let store = ConfigStore::new(dir.path().join("config.json"));
+        fs::write(store.path(), "{}").unwrap();
+        let cfg = store
+            .load_or_migrate(|| V1Install {
+                has_gemini_key: true,
+                was_paired: false,
+            })
+            .expect("migrate");
+        assert_eq!(cfg.polish_mode, PolishMode::Light);
+    }
+
+    #[test]
+    fn serialized_model_ids_match_as_str() {
+        for m in [
+            SttApiModel::GeminiTranscribe1,
+            SttApiModel::GroqWhisperLargeV3Turbo,
+            SttApiModel::OpenAiGptTranscribe,
+            SttApiModel::OpenAiGpt4oMiniTranscribe,
+            SttApiModel::OpenAiWhisper1,
+        ] {
+            assert_eq!(serde_json::to_value(m).unwrap(), m.as_str());
+        }
+        for m in [
+            PolisherModel::Gemini38Flash,
+            PolisherModel::Gemini35FlashLite,
+            PolisherModel::OpenAiGpt6Luna,
+            PolisherModel::ClaudeHaiku55,
+            PolisherModel::ClaudeSonnet56,
+            PolisherModel::Custom,
+        ] {
+            assert_eq!(serde_json::to_value(m).unwrap(), m.as_str());
+        }
     }
 
     #[test]

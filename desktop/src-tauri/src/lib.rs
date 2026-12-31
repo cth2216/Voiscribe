@@ -8,6 +8,7 @@ pub mod storage;
 pub mod sync;
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use chrono::Local;
@@ -15,13 +16,15 @@ use serde::Serialize;
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow, WindowEvent};
+use tauri_plugin_autostart::ManagerExt;
 use uuid::Uuid;
+use zeroize::Zeroizing;
 
 use crate::audio::{
-    encode_wav_16khz_mono, trim_silence_vad, AudioRecorder, MicStatus, VadConfig, VadResult,
+    trim_silence_vad, AudioRecorder, MicStatus, VadConfig, VadResult,
 };
 use crate::budget::{
-    aggregate_usage_dashboard, check_budget_spent_usd, BudgetLevel, BudgetStatus,
+    aggregate_usage_dashboard, check_budget_spent_usd, BudgetLevel, BudgetStatus, CallLimiter,
     UsageDashboardStats,
 };
 use crate::hotkey::{check_korean_hotkey_warning, HotkeyManager};
@@ -30,15 +33,20 @@ use crate::injector::{
     inject_text_with_override, ForegroundTarget, InjectionOutcome, PairingClipboardToken,
 };
 use crate::overlay::{OverlayController, OverlayPhase, OverlayStatePayload};
+use crate::providers::local::{
+    LocalModelInfo, LocalModelManager, LocalRuntime, LocalSttProvider, MODEL_PROGRESS_EVENT_NAME,
+};
 use crate::providers::{
-    delete_remote_file_with_retry, redact_secrets, DictationOutput, DictationPipeline,
-    GeminiPolisherProvider, GeminiSttProvider, PricingTable, RemoteFileRegistry, SttRequest,
+    build_api_stt, build_polisher, delete_remote_file_with_retry, polish_is_billable,
+    redact_secrets, validate_custom_base_url, DictationOutput, DictationPipeline, PolisherProvider,
+    PricingTable, ProviderError, RemoteFileRegistry, SttProvider, SttRequest, UnavailablePolisher,
     DEFAULT_GEMINI_BASE_URL, SHUTDOWN_DRAIN_TIMEOUT_SECS,
 };
 use crate::storage::{
-    current_date_prefix, current_month_key, mask_api_key, AppConfig, ConfigStore, DictionaryEntry,
-    DictionaryImportMode, DictionaryMergeReport, DictionaryStore, DictionaryUpsertInput,
-    HistoryItem, SecretStore, UsageEvent, UsageHistoryStore, WindowsCredentialStore,
+    current_date_prefix, current_month_key, mask_api_key, AppConfig, ConfigStore, CredentialSlot,
+    DictionaryEntry, DictionaryImportMode, DictionaryMergeReport, DictionaryStore,
+    DictionaryUpsertInput, HistoryItem, PolishMode, PolisherModel, SecretStore, SttBackend,
+    UsageEvent, UsageHistoryStore, V1Install, WindowsCredentialStore,
 };
 use crate::sync::{
     build_pairing_uri, detect_tailscale_status, ensure_sync_token, regenerate_sync_token,
@@ -66,11 +74,31 @@ pub struct AppSnapshot {
     pub dashboard_error: Option<String>,
     pub api_key_configured: bool,
     pub api_key_masked: Option<String>,
+    pub api_keys: Vec<ApiKeyStatus>,
+    /// Why recording cannot start yet (missing model or key), or `None` when it can.
+    pub setup_issue: Option<String>,
     pub mic_status: MicStatus,
     pub is_recording: bool,
     pub hotkey_warning: Option<String>,
     pub last_result: Option<LastDictationSummary>,
     pub dashboard: UsageDashboardStats,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApiKeyStatus {
+    pub slot: CredentialSlot,
+    pub configured: bool,
+    pub masked: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalModelsStatus {
+    pub models: Vec<LocalModelInfo>,
+    pub active_model_id: String,
+    pub installing_model_id: Option<String>,
+    pub storage_dir: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -83,6 +111,7 @@ pub struct ConfigUpdateResponse {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SyncStatusInfo {
+    pub enabled: bool,
     pub server_running: bool,
     pub port: u16,
     pub last_error: Option<String>,
@@ -97,7 +126,7 @@ pub struct AppState {
     pub config: Arc<Mutex<AppConfig>>,
     pub config_load_error: Mutex<Option<String>>,
     pub budget_write_failed: Mutex<Option<String>>,
-    pub secret_store: Arc<dyn SecretStore>,
+    pub secret_stores: HashMap<CredentialSlot, Arc<dyn SecretStore>>,
     pub sync_token_store: Arc<dyn SecretStore>,
     pub dictionary_store: DictionaryStore,
     pub usage_history_store: UsageHistoryStore,
@@ -110,6 +139,11 @@ pub struct AppState {
     pub hotkeys: Arc<HotkeyManager>,
     pub overlay: Arc<OverlayController>,
     pub pricing: PricingTable,
+    pub call_limiter: CallLimiter,
+    pub local_models: Arc<LocalModelManager>,
+    pub local_runtime: Arc<LocalRuntime>,
+    /// Cancel flag of the current on-device transcription; replaced for every recording.
+    pub local_cancel: Mutex<Arc<AtomicBool>>,
     pub remote_files: RemoteFileRegistry,
     pub active_target: Mutex<ForegroundTarget>,
     pub recording_session_id: AtomicU64,
@@ -122,8 +156,11 @@ pub struct AppState {
 
 /// Loads config fail-closed: if `config.json` fails to read or parse, forces `sync_history = false`
 /// so existing history is never inadvertently transmitted, and returns the load error message for UI display.
-fn load_config_fail_closed(config_store: &ConfigStore) -> (AppConfig, Option<String>) {
-    match config_store.load() {
+fn load_config_fail_closed(
+    config_store: &ConfigStore,
+    v1_install: impl FnOnce() -> V1Install,
+) -> (AppConfig, Option<String>) {
+    match config_store.load_or_migrate(v1_install) {
         Ok(cfg) => (cfg, None),
         Err(err) => {
             let safe_default = AppConfig {
@@ -140,12 +177,40 @@ fn load_config_fail_closed(config_store: &ConfigStore) -> (AppConfig, Option<Str
     }
 }
 
+/// v1 created a sync token on every install, so a token proves nothing. Records that came from
+/// another device do.
+fn has_synced_records(store: &UsageHistoryStore) -> bool {
+    store
+        .list_usage_events()
+        .is_ok_and(|events| events.iter().any(|e| e.platform != "windows"))
+        || store
+            .list_history_items()
+            .is_ok_and(|items| items.iter().any(|i| i.platform != "windows"))
+}
+
 impl AppState {
     pub fn initialize() -> Self {
         let config_store = ConfigStore::default_location().unwrap_or_else(|_| {
             ConfigStore::new(std::env::temp_dir().join("voiscribe").join("config.json"))
         });
-        let (config, config_load_error) = load_config_fail_closed(&config_store);
+        let secret_stores: HashMap<CredentialSlot, Arc<dyn SecretStore>> = CredentialSlot::ALL
+            .into_iter()
+            .map(|slot| {
+                let store: Arc<dyn SecretStore> = Arc::new(WindowsCredentialStore::for_slot(slot));
+                (slot, store)
+            })
+            .collect();
+        let usage_history_store = UsageHistoryStore::default_location()
+            .unwrap_or_else(|_| UsageHistoryStore::new(std::env::temp_dir().join("voiscribe")));
+        let (config, config_load_error) = load_config_fail_closed(&config_store, || V1Install {
+            // The migration is permanent, so an unreadable key must not count as "no key".
+            has_gemini_key: !matches!(
+                secret_stores[&CredentialSlot::Gemini].get_api_key(),
+                Ok(None)
+            ),
+            was_paired: has_synced_records(&usage_history_store),
+        });
+        let call_limiter = CallLimiter::new(config_store.path().with_file_name("api_calls.json"));
         let dictionary_store = DictionaryStore::default_location().unwrap_or_else(|_| {
             DictionaryStore::new(
                 std::env::temp_dir()
@@ -153,12 +218,8 @@ impl AppState {
                     .join("dictionary.json"),
             )
         });
-        let usage_history_store = UsageHistoryStore::default_location()
-            .unwrap_or_else(|_| UsageHistoryStore::new(std::env::temp_dir().join("voiscribe")));
-
         let sync_token_store: Arc<dyn SecretStore> =
             Arc::new(WindowsCredentialStore::for_sync_token());
-        let _ = ensure_sync_token(sync_token_store.as_ref());
 
         let (shutdown_tx, _rx) = tokio::sync::watch::channel(false);
 
@@ -167,7 +228,7 @@ impl AppState {
             config: Arc::new(Mutex::new(config)),
             config_load_error: Mutex::new(config_load_error),
             budget_write_failed: Mutex::new(None),
-            secret_store: Arc::new(WindowsCredentialStore::new()),
+            secret_stores,
             sync_token_store,
             dictionary_store,
             usage_history_store,
@@ -180,6 +241,10 @@ impl AppState {
             hotkeys: Arc::new(HotkeyManager::new()),
             overlay: Arc::new(OverlayController::new()),
             pricing: PricingTable::load_embedded(),
+            call_limiter,
+            local_models: Arc::new(LocalModelManager::default_location()),
+            local_runtime: Arc::new(LocalRuntime::new()),
+            local_cancel: Mutex::new(Arc::new(AtomicBool::new(false))),
             remote_files: RemoteFileRegistry::new(),
             active_target: Mutex::new(ForegroundTarget::default()),
             recording_session_id: AtomicU64::new(0),
@@ -189,6 +254,159 @@ impl AppState {
             last_result: Mutex::new(None),
             active_pairing_clipboard: Mutex::new(None),
         }
+    }
+
+    fn api_key(&self, slot: CredentialSlot) -> Result<Option<Zeroizing<String>>, String> {
+        self.secret_stores[&slot]
+            .get_api_key()
+            .map_err(|e| e.to_string())
+    }
+
+    fn required_api_key(&self, slot: CredentialSlot) -> Result<Zeroizing<String>, String> {
+        self.api_key(slot)?.ok_or_else(|| {
+            format!(
+                "{} API 키가 설정되지 않았습니다. 설정에서 입력해 주세요.",
+                slot.label()
+            )
+        })
+    }
+
+    /// Error to show when transcription is not set up: the local model or the API key is missing.
+    fn check_stt_ready(&self, cfg: &AppConfig) -> Result<(), String> {
+        match cfg.stt_backend {
+            SttBackend::Local => self.local_models.ensure_installed(&cfg.local_model_id),
+            SttBackend::Api => self
+                .required_api_key(cfg.stt_api_model.credential_slot())
+                .map(|_| ()),
+        }
+    }
+
+    /// Everything that must hold before recording starts. On-device transcription is free, so it
+    /// skips the budget and call limits; billable polishing is checked again before it is sent.
+    fn check_can_record(&self, cfg: &AppConfig, month_key: &str) -> Result<(), String> {
+        if cfg.stt_backend == SttBackend::Api {
+            self.check_budget_fail_closed(cfg, month_key)?;
+            self.call_limiter.check(
+                cfg.calls_per_minute_limit,
+                cfg.calls_per_day_limit,
+                Local::now(),
+            )?;
+        }
+        self.check_stt_ready(cfg)
+    }
+
+    fn acquire_api_call(&self, cfg: &AppConfig) -> Result<(), String> {
+        self.call_limiter.acquire(
+            cfg.calls_per_minute_limit,
+            cfg.calls_per_day_limit,
+            Local::now(),
+        )
+    }
+
+    /// Records the transcription cost, then decides whether polishing may be sent.
+    fn authorize_polish(
+        &self,
+        cfg: &AppConfig,
+        mode: PolishMode,
+        ledger_key: &str,
+        month_key: &str,
+        stt_cost_usd: f64,
+    ) -> Result<(), String> {
+        {
+            let _lock = self.sync_merge_lock.lock().map_err(|_| {
+                "예산 잠금 오류 — 2단계 교정을 생략하고 원문을 입력했습니다.".to_string()
+            })?;
+            let recorded = self
+                .usage_history_store
+                .upsert_ledger_cost(ledger_key, month_key, stt_cost_usd);
+            if !polish_is_billable(cfg, mode) {
+                return Ok(());
+            }
+            recorded
+                .map_err(|e| format!("예산 원장 저장 실패({e}) — 2단계 교정을 생략했습니다."))?;
+        }
+        self.check_budget_fail_closed(cfg, month_key)
+            .map_err(|e| format!("2단계 교정을 생략하고 원문을 입력했습니다: {e}"))?;
+        self.acquire_api_call(cfg)
+            .map_err(|e| format!("2단계 교정을 생략하고 원문을 입력했습니다: {e}"))
+    }
+
+    fn cancel_local_inference(&self) {
+        if let Ok(flag) = self.local_cancel.lock() {
+            flag.store(true, Ordering::SeqCst);
+        }
+    }
+
+    fn api_key_statuses(&self) -> Result<Vec<ApiKeyStatus>, String> {
+        CredentialSlot::ALL
+            .into_iter()
+            .map(|slot| {
+                let key = self.api_key(slot)?;
+                Ok(ApiKeyStatus {
+                    slot,
+                    configured: key.is_some(),
+                    masked: key.map(|k| mask_api_key(&k)),
+                })
+            })
+            .collect()
+    }
+
+    fn sync_status(&self) -> Result<SyncStatusInfo, String> {
+        let cfg = self.current_config();
+        // While sync is off, neither the Tailscale CLI nor the token store is touched.
+        let (token_masked, tailscale) = if cfg.sync_enabled {
+            let token = self
+                .sync_token_store
+                .get_api_key()
+                .map_err(|e| e.to_string())?;
+            (token.map(|t| mask_api_key(&t)), detect_tailscale_status())
+        } else {
+            let off = TailscaleStatus {
+                connected: false,
+                tailscale_ip: None,
+                host_name: None,
+                dns_name: None,
+                detail: "동기화가 꺼져 있습니다.".to_string(),
+            };
+            (None, off)
+        };
+        let running_port = self.sync_server.running_port();
+        Ok(SyncStatusInfo {
+            enabled: cfg.sync_enabled,
+            server_running: running_port.is_some(),
+            port: running_port.unwrap_or(cfg.sync_port),
+            last_error: self.sync_server.last_error(),
+            token_masked,
+            tailscale,
+            device_id: cfg.device_id,
+            last_synced_at: self.last_synced_at.lock().ok().and_then(|g| g.clone()),
+        })
+    }
+
+    fn require_sync_enabled(&self) -> Result<AppConfig, String> {
+        let cfg = self.current_config();
+        if cfg.sync_enabled {
+            Ok(cfg)
+        } else {
+            Err("동기화가 꺼져 있습니다. 먼저 설정에서 동기화를 켜 주세요.".to_string())
+        }
+    }
+
+    /// Makes the sync server match the config: running with a token, or stopped with neither.
+    async fn apply_sync_setting(
+        &self,
+        cfg: &AppConfig,
+        service: impl FnOnce() -> SyncServiceState,
+    ) -> Result<(), String> {
+        if !cfg.sync_enabled {
+            self.sync_server.stop();
+            return Ok(());
+        }
+        ensure_sync_token(self.sync_token_store.as_ref())?;
+        self.sync_server
+            .start_or_restart(cfg.sync_port, service())
+            .await
+            .map(|_| ())
     }
 
     fn current_config(&self) -> AppConfig {
@@ -355,29 +573,10 @@ fn start_recording(app: &AppHandle) {
 
     let cfg = state.current_config();
 
-    // Fail-closed budget hard cap guard before recording starts (serialized with sync_merge_lock)
-    if let Err(budget_msg) = state.check_budget_fail_closed(&cfg, &current_month_key()) {
+    if let Err(msg) = state.check_can_record(&cfg, &current_month_key()) {
         state.hotkeys.notify_recording_stopped();
-        show_error_overlay(&state, app, budget_msg);
+        show_error_overlay(&state, app, msg);
         return;
-    }
-
-    match state.secret_store.get_api_key() {
-        Ok(Some(_)) => {}
-        Ok(None) => {
-            state.hotkeys.notify_recording_stopped();
-            show_error_overlay(
-                &state,
-                app,
-                "Gemini API 키가 설정되지 않았습니다. 설정에서 입력해 주세요.".to_string(),
-            );
-            return;
-        }
-        Err(e) => {
-            state.hotkeys.notify_recording_stopped();
-            show_error_overlay(&state, app, e.to_string());
-            return;
-        }
     }
 
     let target = capture_foreground_target();
@@ -479,11 +678,24 @@ fn start_recording(app: &AppHandle) {
 pub fn handle_cancel_recording(app: &AppHandle) {
     let state = app.state::<AppState>();
     state.recording_session_id.fetch_add(1, Ordering::SeqCst);
+    state.cancel_local_inference();
     state.hotkeys.unregister_cancel_esc(app);
     state.hotkeys.notify_recording_stopped();
     if state.recorder.cancel() {
         emit_recording_state(app, false);
         state.overlay.hide(app);
+    }
+}
+
+/// Keeps Esc bound to "cancel" until dropped.
+struct EscCancelGuard(AppHandle);
+
+impl Drop for EscCancelGuard {
+    fn drop(&mut self) {
+        self.0
+            .state::<AppState>()
+            .hotkeys
+            .unregister_cancel_esc(&self.0);
     }
 }
 
@@ -515,11 +727,20 @@ fn finish_recording_for_session(app: &AppHandle, expected_session_id: u64) {
         }
     };
 
-    state.hotkeys.unregister_cancel_esc(app);
+    let cfg = state.current_config();
+    // On-device inference can be slow, so Esc keeps working until it ends.
+    let is_local = cfg.stt_backend == SttBackend::Local;
+    let local_cancel = Arc::new(AtomicBool::new(false));
+    if let Ok(mut current) = state.local_cancel.lock() {
+        *current = Arc::clone(&local_cancel);
+    }
+    let esc_guard = is_local.then(|| EscCancelGuard(app.clone()));
+    if !is_local {
+        state.hotkeys.unregister_cancel_esc(app);
+    }
     state.hotkeys.notify_recording_stopped();
     emit_recording_state(app, false);
 
-    let cfg = state.current_config();
     let target = state
         .active_target
         .lock()
@@ -542,44 +763,36 @@ fn finish_recording_for_session(app: &AppHandle, expected_session_id: u64) {
                 }
             };
 
-        let wav_bytes = encode_wav_16khz_mono(trimmed.as_slice());
-        drop(trimmed);
         drop(recorded);
 
-        // Fail-closed budget hard-cap guard immediately before STT API call (0 network requests if exceeded/corrupt)
+        let effective_mode = cfg.resolve_polish_mode(
+            target.process_name.as_deref(),
+            target.window_title.as_deref(),
+        );
         let month_key_for_call = current_month_key();
-        let pre_budget = match st.check_budget_fail_closed(&cfg, &month_key_for_call) {
-            Ok(b) => b,
-            Err(budget_msg) => {
+        let stt = match prepare_stt(&st, &cfg, &month_key_for_call, local_cancel) {
+            Ok(p) => p,
+            Err(msg) => {
                 st.processing.store(false, Ordering::SeqCst);
-                show_error_overlay(&st, &app_handle, budget_msg);
+                show_error_overlay(&st, &app_handle, redact_secrets(&msg, None));
                 return;
             }
         };
-
-        let api_key = match st.secret_store.get_api_key() {
-            Ok(Some(k)) => k,
-            Ok(None) => {
-                st.processing.store(false, Ordering::SeqCst);
-                show_error_overlay(
-                    &st,
-                    &app_handle,
-                    "Gemini API 키가 설정되지 않았습니다.".to_string(),
-                );
-                return;
-            }
-            Err(e) => {
-                st.processing.store(false, Ordering::SeqCst);
-                show_error_overlay(&st, &app_handle, e.to_string());
-                return;
-            }
-        };
+        let polisher = prepare_polisher(&st, &cfg, effective_mode);
+        // Only shown as a warning; the paths that can cost money check the budget themselves.
+        let pre_budget = (!is_local || polish_is_billable(&cfg, effective_mode))
+            .then(|| st.check_budget_fail_closed(&cfg, &month_key_for_call).ok())
+            .flatten();
 
         st.overlay.show_state(
             &app_handle,
             OverlayStatePayload {
                 phase: OverlayPhase::Transcribing,
-                message: "음성 인식 중...".to_string(),
+                message: if is_local {
+                    "로컬 인식 중 · Esc 취소".to_string()
+                } else {
+                    "음성 인식 중...".to_string()
+                },
                 rms: 0.0,
                 elapsed_secs: 0.0,
                 remaining_secs: 0,
@@ -587,39 +800,6 @@ fn finish_recording_for_session(app: &AppHandle, expected_session_id: u64) {
             },
         );
 
-        let stt = match GeminiSttProvider::with_registry_and_shutdown(
-            api_key.clone(),
-            st.remote_files.clone(),
-            st.shutdown_tx.subscribe(),
-        ) {
-            Ok(p) => p,
-            Err(e) => {
-                st.processing.store(false, Ordering::SeqCst);
-                show_error_overlay(
-                    &st,
-                    &app_handle,
-                    redact_secrets(&e.to_string(), Some(&api_key)),
-                );
-                return;
-            }
-        };
-        let polisher = match GeminiPolisherProvider::new(api_key.clone()) {
-            Ok(p) => p,
-            Err(e) => {
-                st.processing.store(false, Ordering::SeqCst);
-                show_error_overlay(
-                    &st,
-                    &app_handle,
-                    redact_secrets(&e.to_string(), Some(&api_key)),
-                );
-                return;
-            }
-        };
-
-        let effective_mode = cfg.resolve_polish_mode(
-            target.process_name.as_deref(),
-            target.window_title.as_deref(),
-        );
         let stt_vocab = st.dictionary_store.stt_custom_vocabulary();
         let polisher_vocab = st.dictionary_store.polisher_vocabulary();
 
@@ -636,8 +816,7 @@ fn finish_recording_for_session(app: &AppHandle, expected_session_id: u64) {
         let pipeline_res = pipeline
             .run_with_guards(
                 SttRequest {
-                    audio_wav: wav_bytes,
-                    mime_type: "audio/wav".to_string(),
+                    pcm_16khz_mono: trimmed,
                     custom_vocabulary: stt_vocab,
                 },
                 effective_mode,
@@ -646,30 +825,16 @@ fn finish_recording_for_session(app: &AppHandle, expected_session_id: u64) {
                 polisher_vocab,
                 move |stt_cost_usd| {
                     // Record STT cost into persistent budget ledger and re-check monthly cap BEFORE Polisher call
-                    let guard_state = app_for_guard.state::<AppState>();
-                    let _lock = guard_state.sync_merge_lock.lock().map_err(|_| {
-                        "예산 잠금 오류 — 2단계 교정을 생략하고 원문을 입력했습니다.".to_string()
-                    })?;
-                    let updated_spent = guard_state
-                        .usage_history_store
-                        .upsert_ledger_cost(&prov_key_guard, &month_key_guard, stt_cost_usd)
-                        .map_err(|e| format!("예산 원장 저장 실패({e}) — 2단계 교정을 생략했습니다."))?;
-                    check_budget_spent_usd(
-                        updated_spent,
+                    app_for_guard.state::<AppState>().authorize_polish(
+                        &cfg_guard,
+                        effective_mode,
+                        &prov_key_guard,
                         &month_key_guard,
-                        cfg_guard.monthly_budget_usd,
-                        cfg_guard.budget_warn_percent,
-                        guard_state.pricing.default_krw_per_usd,
+                        stt_cost_usd,
                     )
-                    .map(|_| ())
-                    .map_err(|_| {
-                        format!(
-                            "이번 달 예산 한도(${:.2})에 도달하여 2단계 교정을 생략하고 원문을 입력했습니다.",
-                            cfg_guard.monthly_budget_usd
-                        )
-                    })
                 },
                 move || {
+                    drop(esc_guard);
                     let stage_state = app_for_stage.state::<AppState>();
                     stage_state.overlay.show_state(
                         &app_for_stage,
@@ -688,9 +853,14 @@ fn finish_recording_for_session(app: &AppHandle, expected_session_id: u64) {
 
         let output = match pipeline_res {
             Ok(out) => out,
+            Err(ProviderError::Cancelled) if is_local => {
+                st.processing.store(false, Ordering::SeqCst);
+                st.overlay.hide(&app_handle);
+                return;
+            }
             Err(err) => {
                 st.processing.store(false, Ordering::SeqCst);
-                let safe_msg = redact_secrets(&err.to_string(), Some(&api_key));
+                let safe_msg = redact_secrets(&err.to_string(), None);
                 show_error_overlay(&st, &app_handle, safe_msg);
                 return;
             }
@@ -706,6 +876,13 @@ fn finish_recording_for_session(app: &AppHandle, expected_session_id: u64) {
             "ok".to_string()
         };
 
+        // Raw dictations never reach the polisher, so they are attributed to the STT model.
+        let model = if output.mode == PolishMode::Raw {
+            output.stt_model.clone()
+        } else {
+            output.polisher_model.as_str().to_string()
+        };
+
         let usage_event = UsageEvent {
             event_id: event_id.clone(),
             device_id: cfg.device_id.clone(),
@@ -714,7 +891,7 @@ fn finish_recording_for_session(app: &AppHandle, expected_session_id: u64) {
             platform: "windows".to_string(),
             target_app: target.process_name.clone(),
             mode: output.mode.as_str().to_string(),
-            model: output.polisher_model.as_str().to_string(),
+            model: model.clone(),
             word_count: output.word_count,
             char_count: output.char_count,
             audio_duration_sec,
@@ -735,7 +912,7 @@ fn finish_recording_for_session(app: &AppHandle, expected_session_id: u64) {
             platform: "windows".to_string(),
             target_app: target.process_name.clone(),
             mode: output.mode.as_str().to_string(),
-            model: output.polisher_model.as_str().to_string(),
+            model,
             raw_text: output.raw_text.clone(),
             polished_text: output.final_text.clone(),
             word_count: output.word_count,
@@ -768,8 +945,12 @@ fn finish_recording_for_session(app: &AppHandle, expected_session_id: u64) {
                 ) {
                     err_acc = Some(format!("사용량/기록 저장 실패: {err}"));
                 }
-                if let Ok(mut latch) = st.budget_write_failed.lock() {
-                    *latch = err_acc.clone();
+                // Never cleared here: a free local dictation can succeed while an earlier paid
+                // one is still missing from the ledger. Only `recover_usage_storage` clears it.
+                if err_acc.is_some() {
+                    if let Ok(mut latch) = st.budget_write_failed.lock() {
+                        *latch = err_acc.clone();
+                    }
                 }
                 err_acc
             }
@@ -814,11 +995,9 @@ fn finish_recording_for_session(app: &AppHandle, expected_session_id: u64) {
             OverlayPhase::Done
         };
 
-        let budget_warn_msg = if pre_budget.level == BudgetLevel::Warning {
-            pre_budget.message.clone()
-        } else {
-            None
-        };
+        let budget_warn_msg = pre_budget
+            .filter(|b| b.level == BudgetLevel::Warning)
+            .and_then(|b| b.message);
 
         let overlay_msg = if let Some(perr) = &storage_persist_err {
             perr.clone()
@@ -859,6 +1038,50 @@ fn finish_recording_for_session(app: &AppHandle, expected_session_id: u64) {
     });
 }
 
+fn prepare_stt(
+    state: &AppState,
+    cfg: &AppConfig,
+    month_key: &str,
+    local_cancel: Arc<AtomicBool>,
+) -> Result<Box<dyn SttProvider>, String> {
+    if cfg.stt_backend == SttBackend::Local {
+        let local = LocalSttProvider::new(
+            Arc::clone(&state.local_runtime),
+            Arc::clone(&state.local_models),
+            &cfg.local_model_id,
+            local_cancel,
+        )
+        .map_err(|e| e.to_string())?;
+        return Ok(Box::new(local));
+    }
+    // Checked again here because sync or another dictation may have spent since recording started.
+    state.check_budget_fail_closed(cfg, month_key)?;
+    let api_key = state.required_api_key(cfg.stt_api_model.credential_slot())?;
+    let stt = build_api_stt(
+        cfg.stt_api_model,
+        api_key,
+        state.remote_files.clone(),
+        state.shutdown_tx.subscribe(),
+    )
+    .map_err(|e| e.to_string())?;
+    state.acquire_api_call(cfg)?;
+    Ok(stt)
+}
+
+fn prepare_polisher(
+    state: &AppState,
+    cfg: &AppConfig,
+    mode: PolishMode,
+) -> Box<dyn PolisherProvider> {
+    if mode == PolishMode::Raw {
+        return Box::new(UnavailablePolisher("교정이 꺼져 있습니다.".to_string()));
+    }
+    match state.api_key(cfg.polisher_model.credential_slot()) {
+        Ok(key) => build_polisher(cfg, key),
+        Err(msg) => Box::new(UnavailablePolisher(msg)),
+    }
+}
+
 async fn graceful_shutdown_and_flush(app: &AppHandle) {
     let state = app.state::<AppState>();
     // 1. Signal shutdown with send_replace(true) so the state persists even with 0 active receivers
@@ -867,6 +1090,8 @@ async fn graceful_shutdown_and_flush(app: &AppHandle) {
     state.hotkeys.shutdown(app);
     state.sync_server.stop();
     let _ = state.recorder.cancel();
+    state.cancel_local_inference();
+    state.local_models.cancel_install();
 
     // Immediately scrub any active pairing code from the Windows clipboard if sequence + marker match
     if let Some(pairing_token) = state
@@ -891,7 +1116,7 @@ async fn graceful_shutdown_and_flush(app: &AppHandle) {
     if pending.is_empty() {
         return;
     }
-    let Ok(Some(api_key)) = state.secret_store.get_api_key() else {
+    let Ok(Some(api_key)) = state.api_key(CredentialSlot::Gemini) else {
         return;
     };
     let Ok(client) = reqwest::Client::builder()
@@ -920,12 +1145,13 @@ fn get_app_snapshot(state: State<'_, AppState>) -> Result<AppSnapshot, String> {
         .lock()
         .ok()
         .and_then(|g| g.clone());
-    let api_key = state
-        .secret_store
-        .get_api_key()
-        .map_err(|e| e.to_string())?;
-    let api_key_configured = api_key.is_some();
-    let api_key_masked = api_key.as_ref().map(|k| mask_api_key(k.as_str()));
+    let api_keys = state.api_key_statuses()?;
+    let api_key_masked = api_keys
+        .iter()
+        .find(|k| k.slot == CredentialSlot::Gemini)
+        .and_then(|k| k.masked.clone());
+    let api_key_configured = api_key_masked.is_some();
+    let setup_issue = state.check_stt_ready(&config).err();
     let hotkey_warning = check_korean_hotkey_warning(&config.hotkey);
     let last_result = state.last_result.lock().ok().and_then(|g| g.clone());
 
@@ -965,6 +1191,8 @@ fn get_app_snapshot(state: State<'_, AppState>) -> Result<AppSnapshot, String> {
         dashboard_error,
         api_key_configured,
         api_key_masked,
+        api_keys,
+        setup_issue,
         mic_status: AudioRecorder::check_microphone_status(
             state.current_config().selected_mic_device.as_deref(),
         ),
@@ -977,8 +1205,17 @@ fn get_app_snapshot(state: State<'_, AppState>) -> Result<AppSnapshot, String> {
 
 #[tauri::command]
 fn save_api_key(state: State<'_, AppState>, api_key: String) -> Result<String, String> {
-    state
-        .secret_store
+    save_provider_api_key(state, CredentialSlot::Gemini, api_key)
+}
+
+#[tauri::command]
+fn save_provider_api_key(
+    state: State<'_, AppState>,
+    slot: CredentialSlot,
+    api_key: String,
+) -> Result<String, String> {
+    let api_key = Zeroizing::new(api_key);
+    state.secret_stores[&slot]
         .save_api_key(&api_key)
         .map_err(|e| e.to_string())?;
     Ok(mask_api_key(&api_key))
@@ -986,10 +1223,140 @@ fn save_api_key(state: State<'_, AppState>, api_key: String) -> Result<String, S
 
 #[tauri::command]
 fn delete_api_key(state: State<'_, AppState>) -> Result<(), String> {
-    state
-        .secret_store
+    delete_provider_api_key(state, CredentialSlot::Gemini)
+}
+
+#[tauri::command]
+fn delete_provider_api_key(
+    state: State<'_, AppState>,
+    slot: CredentialSlot,
+) -> Result<(), String> {
+    state.secret_stores[&slot]
         .delete_api_key()
         .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn get_api_key_statuses(state: State<'_, AppState>) -> Result<Vec<ApiKeyStatus>, String> {
+    state.api_key_statuses()
+}
+
+// --- Local Model Commands ---
+
+#[tauri::command]
+fn list_local_models(state: State<'_, AppState>) -> LocalModelsStatus {
+    LocalModelsStatus {
+        models: state.local_models.list(),
+        active_model_id: state.current_config().local_model_id,
+        installing_model_id: state.local_models.installing_model_id(),
+        storage_dir: state.local_models.root().display().to_string(),
+    }
+}
+
+/// Resolves once the model is installed, active, and the previous one is deleted.
+#[tauri::command]
+async fn install_local_model(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    model_id: String,
+) -> Result<AppConfig, String> {
+    let app_for_progress = app.clone();
+    state
+        .local_models
+        .install(&model_id, move |progress| {
+            let _ = app_for_progress.emit(MODEL_PROGRESS_EVENT_NAME, &progress);
+        })
+        .await?;
+
+    let saved = {
+        let mut current = state
+            .config
+            .lock()
+            .map_err(|_| "설정 잠금 오류".to_string())?;
+        let next = AppConfig {
+            local_model_id: model_id,
+            ..current.clone()
+        };
+        let saved = state.config_store.save(&next).map_err(|e| e.to_string())?;
+        *current = saved.clone();
+        saved
+    };
+    let runtime = Arc::clone(&state.local_runtime);
+    let models = Arc::clone(&state.local_models);
+    let keep = saved.local_model_id.clone();
+    // Unloading waits for a dictation that is still using the previous model.
+    let cleanup = tokio::task::spawn_blocking(move || {
+        runtime.unload();
+        models.remove_others(&keep)
+    })
+    .await;
+    if !matches!(cleanup, Ok(Ok(()))) {
+        // The new model already works; a leftover folder can be deleted from the list.
+        tracing::warn!("previous local model was not fully removed: {cleanup:?}");
+    }
+    let _ = app.emit(DATA_UPDATED_EVENT_NAME, true);
+    Ok(saved)
+}
+
+#[tauri::command]
+fn cancel_local_model_install(state: State<'_, AppState>) -> bool {
+    state.local_models.cancel_install()
+}
+
+#[tauri::command]
+async fn delete_local_model(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    model_id: String,
+) -> Result<(), String> {
+    if state.processing.load(Ordering::SeqCst) {
+        return Err("음성을 처리하는 중에는 모델을 삭제할 수 없습니다.".to_string());
+    }
+    let runtime = Arc::clone(&state.local_runtime);
+    let models = Arc::clone(&state.local_models);
+    tokio::task::spawn_blocking(move || {
+        runtime.unload();
+        models.remove(&model_id)
+    })
+    .await
+    .map_err(|_| "모델을 삭제하지 못했습니다.".to_string())??;
+    let _ = app.emit(DATA_UPDATED_EVENT_NAME, true);
+    Ok(())
+}
+
+// --- Autostart Commands ---
+
+fn apply_autostart(app: &AppHandle, enabled: bool) -> Result<(), String> {
+    let autolaunch = app.autolaunch();
+    // Disabling an entry that does not exist is an error on Windows.
+    if autolaunch.is_enabled().unwrap_or(!enabled) == enabled {
+        return Ok(());
+    }
+    let result = if enabled {
+        autolaunch.enable()
+    } else {
+        autolaunch.disable()
+    };
+    result.map_err(|e| format!("Windows 시작 시 자동 실행 설정을 바꾸지 못했습니다: {e}"))
+}
+
+/// What Windows will actually do, which can differ from the saved setting.
+#[tauri::command]
+fn get_autostart_enabled(app: AppHandle) -> Result<bool, String> {
+    app.autolaunch().is_enabled().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn set_autostart_enabled(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    enabled: bool,
+) -> Result<ConfigUpdateResponse, String> {
+    let config = AppConfig {
+        autostart_enabled: enabled,
+        ..state.current_config()
+    };
+    update_config(app, state, config).await
 }
 
 #[tauri::command]
@@ -999,10 +1366,23 @@ async fn update_config(
     config: AppConfig,
 ) -> Result<ConfigUpdateResponse, String> {
     let prev = state.current_config();
-    let sanitized = config.sanitized();
+    // A settings page opened before an install would otherwise point back at a deleted model.
+    let sanitized = AppConfig {
+        local_model_id: prev.local_model_id.clone(),
+        ..config.sanitized()
+    };
+    if !sanitized.custom_polisher_base_url.is_empty()
+        || sanitized.polisher_model == PolisherModel::Custom && sanitized.polish_mode != PolishMode::Raw
+    {
+        validate_custom_base_url(&sanitized.custom_polisher_base_url)?;
+    }
     let hotkey_changed =
         sanitized.hotkey != prev.hotkey || sanitized.trigger_mode != prev.trigger_mode;
-    let sync_port_changed = sanitized.sync_port != prev.sync_port;
+    let sync_changed = sanitized.sync_enabled != prev.sync_enabled
+        || sanitized.sync_enabled && sanitized.sync_port != prev.sync_port;
+    if sanitized.autostart_enabled != prev.autostart_enabled {
+        apply_autostart(&app, sanitized.autostart_enabled)?;
+    }
 
     if hotkey_changed {
         register_configured_hotkey(&app, &sanitized)?;
@@ -1030,12 +1410,14 @@ async fn update_config(
         *err_guard = None;
     }
 
-    if sync_port_changed {
-        let sync_state = state.sync_service_state(&app);
-        let _ = state
-            .sync_server
-            .start_or_restart(saved.sync_port, sync_state)
-            .await;
+    if sync_changed {
+        // The settings are saved either way; the sync page shows why the server is not running.
+        if let Err(err) = state
+            .apply_sync_setting(&saved, || state.sync_service_state(&app))
+            .await
+        {
+            tracing::warn!("sync server did not start: {err}");
+        }
     }
 
     let hotkey_warning = check_korean_hotkey_warning(&saved.hotkey);
@@ -1216,35 +1598,19 @@ fn copy_text_to_clipboard(text: String) -> Result<(), String> {
 
 #[tauri::command]
 fn get_sync_status(state: State<'_, AppState>) -> Result<SyncStatusInfo, String> {
-    let cfg = state.current_config();
-    let token_masked = state
-        .sync_token_store
-        .get_api_key()
-        .map_err(|e| e.to_string())?
-        .map(|t| mask_api_key(t.as_str()));
-    let tailscale = detect_tailscale_status();
-    let running_port = state.sync_server.running_port();
-    let last_synced_at = state.last_synced_at.lock().ok().and_then(|g| g.clone());
-    Ok(SyncStatusInfo {
-        server_running: running_port.is_some(),
-        port: running_port.unwrap_or(cfg.sync_port),
-        last_error: state.sync_server.last_error(),
-        token_masked,
-        tailscale,
-        device_id: cfg.device_id,
-        last_synced_at,
-    })
+    state.sync_status()
 }
 
 #[tauri::command]
 fn regenerate_sync_token_cmd(state: State<'_, AppState>) -> Result<String, String> {
+    state.require_sync_enabled()?;
     let fresh = regenerate_sync_token(state.sync_token_store.as_ref())?;
     Ok(mask_api_key(fresh.as_str()))
 }
 
 #[tauri::command]
 fn copy_pairing_code(state: State<'_, AppState>) -> Result<String, String> {
-    let cfg = state.current_config();
+    let cfg = state.require_sync_enabled()?;
     let token = ensure_sync_token(state.sync_token_store.as_ref())?;
     let ts = detect_tailscale_status();
     let host = ts
@@ -1264,7 +1630,7 @@ fn copy_pairing_code(state: State<'_, AppState>) -> Result<String, String> {
 
 #[tauri::command]
 fn get_pairing_qr_svg(state: State<'_, AppState>) -> Result<String, String> {
-    let cfg = state.current_config();
+    let cfg = state.require_sync_enabled()?;
     if !cfg.allow_remote_qr {
         return Err("QR 코드 표시가 비활성화되어 있습니다. 먼저 QR 표시 토글을 켜주세요.".to_string());
     }
@@ -1373,6 +1739,7 @@ pub fn run() {
 
     tauri::Builder::default()
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
+        .plugin(tauri_plugin_autostart::Builder::new().build())
         .manage(app_state)
         .setup(|app| {
             let handle = app.handle();
@@ -1385,12 +1752,13 @@ pub fn run() {
                 tracing::warn!("initial global hotkey registration failed: {err}");
             }
 
-            // Start Tailscale local sync host
-            let sync_port = cfg.sync_port;
-            let sync_state = state.sync_service_state(handle);
-            let sync_manager = Arc::clone(&state.sync_server);
+            let sync_app = handle.clone();
             tauri::async_runtime::spawn(async move {
-                if let Err(err) = sync_manager.start_or_restart(sync_port, sync_state).await {
+                let state = sync_app.state::<AppState>();
+                if let Err(err) = state
+                    .apply_sync_setting(&cfg, || state.sync_service_state(&sync_app))
+                    .await
+                {
                     tracing::warn!("initial sync server startup failed: {err}");
                 }
             });
@@ -1413,6 +1781,15 @@ pub fn run() {
             get_app_snapshot,
             save_api_key,
             delete_api_key,
+            save_provider_api_key,
+            delete_provider_api_key,
+            get_api_key_statuses,
+            list_local_models,
+            install_local_model,
+            cancel_local_model_install,
+            delete_local_model,
+            get_autostart_enabled,
+            set_autostart_enabled,
             update_config,
             check_mic_status,
             list_mic_devices,
@@ -1454,25 +1831,30 @@ mod tests {
         std::fs::write(&cfg_path, "{invalid json").unwrap();
 
         let store = ConfigStore::new(cfg_path);
-        let (cfg, err) = load_config_fail_closed(&store);
+        let (cfg, err) = load_config_fail_closed(&store, V1Install::default);
         assert!(!cfg.sync_history);
+        assert!(!cfg.sync_enabled);
         assert!(err.is_some());
     }
 
-    #[test]
-    fn budget_write_failed_latch_blocks_subsequent_calls_until_cleared() {
-        let dir = tempdir().expect("tempdir");
-        let cfg = AppConfig::default();
+    fn test_state(dir: &std::path::Path, cfg: &AppConfig) -> AppState {
         let (shutdown_tx, _rx) = tokio::sync::watch::channel(false);
-        let state = AppState {
-            config_store: ConfigStore::new(dir.path().join("config.json")),
+        AppState {
+            config_store: ConfigStore::new(dir.join("config.json")),
             config: Arc::new(Mutex::new(cfg.clone())),
             config_load_error: Mutex::new(None),
-            budget_write_failed: Mutex::new(Some("disk full".into())),
-            secret_store: Arc::new(crate::storage::MemorySecretStore::new()),
+            budget_write_failed: Mutex::new(None),
+            secret_stores: CredentialSlot::ALL
+                .into_iter()
+                .map(|slot| {
+                    let store: Arc<dyn SecretStore> =
+                        Arc::new(crate::storage::MemorySecretStore::new());
+                    (slot, store)
+                })
+                .collect(),
             sync_token_store: Arc::new(crate::storage::MemorySecretStore::new()),
-            dictionary_store: DictionaryStore::new(dir.path().join("dictionary.json")),
-            usage_history_store: UsageHistoryStore::new(dir.path().to_path_buf()),
+            dictionary_store: DictionaryStore::new(dir.join("dictionary.json")),
+            usage_history_store: UsageHistoryStore::new(dir.to_path_buf()),
             sync_server: Arc::new(SyncServerManager::new()),
             sync_merge_lock: Arc::new(Mutex::new(())),
             last_synced_at: Arc::new(Mutex::new(None)),
@@ -1482,6 +1864,10 @@ mod tests {
             hotkeys: Arc::new(HotkeyManager::new()),
             overlay: Arc::new(OverlayController::new()),
             pricing: PricingTable::load_embedded(),
+            call_limiter: CallLimiter::new(dir.join("api_calls.json")),
+            local_models: Arc::new(LocalModelManager::new(dir.join("models"))),
+            local_runtime: Arc::new(LocalRuntime::new()),
+            local_cancel: Mutex::new(Arc::new(AtomicBool::new(false))),
             remote_files: RemoteFileRegistry::new(),
             active_target: Mutex::new(ForegroundTarget::default()),
             recording_session_id: AtomicU64::new(0),
@@ -1490,7 +1876,194 @@ mod tests {
             shutdown_tx,
             last_result: Mutex::new(None),
             active_pairing_clipboard: Mutex::new(None),
+        }
+    }
+
+    /// Placeholder files with the right sizes, which is all the installed check looks at.
+    fn fake_install(state: &AppState, model_id: &str) {
+        let dir = state.local_models.model_dir(model_id);
+        std::fs::create_dir_all(&dir).unwrap();
+        for (name, size) in [("ko.tzf", 42_241_406), ("silero_vad.onnx", 2_204_103)] {
+            let file = std::fs::File::create(dir.join(name)).unwrap();
+            file.set_len(size).unwrap();
+        }
+    }
+
+    fn spend(state: &AppState, usd: f64) {
+        state
+            .usage_history_store
+            .upsert_ledger_cost("spent", "2026-12", usd)
+            .unwrap();
+    }
+
+    #[test]
+    fn local_recording_needs_only_an_installed_model() {
+        let dir = tempdir().expect("tempdir");
+        let cfg = AppConfig::default();
+        let state = test_state(dir.path(), &cfg);
+        assert!(state
+            .check_can_record(&cfg, "2026-12")
+            .unwrap_err()
+            .contains("모델을 설치"));
+
+        fake_install(&state, "tinyasr-ko");
+        assert!(state.check_can_record(&cfg, "2026-12").is_ok());
+        assert!(prepare_stt(&state, &cfg, "2026-12", Arc::default()).is_ok());
+
+        // No key, no budget left, a failed ledger write and an exhausted call limit change nothing.
+        spend(&state, 999.0);
+        *state.budget_write_failed.lock().unwrap() = Some("disk full".into());
+        let cfg = AppConfig {
+            calls_per_day_limit: 0,
+            ..cfg
         };
+        assert!(state.check_can_record(&cfg, "2026-12").is_ok());
+        assert!(prepare_stt(&state, &cfg, "2026-12", Arc::default()).is_ok());
+        assert!(!dir.path().join("api_calls.json").exists());
+    }
+
+    #[test]
+    fn api_recording_needs_its_own_providers_key_budget_and_call_quota() {
+        let dir = tempdir().expect("tempdir");
+        let cfg = AppConfig {
+            stt_backend: SttBackend::Api,
+            stt_api_model: crate::storage::SttApiModel::GroqWhisperLargeV3Turbo,
+            calls_per_day_limit: 1,
+            ..AppConfig::default()
+        };
+        let state = test_state(dir.path(), &cfg);
+        state.secret_stores[&CredentialSlot::Gemini]
+            .save_api_key("AIzaFakeKey1234567890")
+            .unwrap();
+        assert!(state
+            .check_can_record(&cfg, "2026-12")
+            .unwrap_err()
+            .contains("Groq API 키"));
+
+        state.secret_stores[&CredentialSlot::Groq]
+            .save_api_key("gsk_FakeKey1234567890")
+            .unwrap();
+        assert!(state.check_can_record(&cfg, "2026-12").is_ok());
+        assert!(prepare_stt(&state, &cfg, "2026-12", Arc::default()).is_ok());
+        assert!(state
+            .check_can_record(&cfg, "2026-12")
+            .unwrap_err()
+            .contains("1회 한도"));
+
+        let cfg = AppConfig {
+            calls_per_day_limit: 200,
+            ..cfg
+        };
+        assert!(state.check_can_record(&cfg, "2026-12").is_ok());
+        spend(&state, 10.0);
+        assert!(state.check_can_record(&cfg, "2026-12").is_err());
+        assert!(prepare_stt(&state, &cfg, "2026-12", Arc::default()).is_err());
+    }
+
+    #[test]
+    fn polishing_is_blocked_by_budget_and_call_limit_only_when_billable() {
+        let dir = tempdir().expect("tempdir");
+        let paid = AppConfig {
+            polisher_model: PolisherModel::OpenAiGpt6Luna,
+            calls_per_minute_limit: 1,
+            ..AppConfig::default()
+        };
+        let state = test_state(dir.path(), &paid);
+        let ask = |cfg: &AppConfig, mode, cost| {
+            state.authorize_polish(cfg, mode, "event:stt", "2026-12", cost)
+        };
+        assert!(ask(&paid, PolishMode::Light, 0.25).is_ok());
+        let spent = state
+            .usage_history_store
+            .monthly_budget_spent_usd("2026-12")
+            .unwrap();
+        assert!((spent - 0.25).abs() < 1e-9);
+        assert!(ask(&paid, PolishMode::Light, 0.25)
+            .unwrap_err()
+            .contains("분당 1회"));
+
+        let custom = |url: &str| AppConfig {
+            polisher_model: PolisherModel::Custom,
+            custom_polisher_base_url: url.into(),
+            calls_per_minute_limit: 60,
+            ..AppConfig::default()
+        };
+        spend(&state, 10.0);
+        assert!(ask(&custom("https://llm.example.com/v1"), PolishMode::Light, 0.0)
+            .unwrap_err()
+            .contains("예산"));
+        *state.budget_write_failed.lock().unwrap() = Some("disk full".into());
+        assert!(ask(&custom("http://localhost:11434/v1"), PolishMode::Light, 0.0).is_ok());
+        assert!(ask(&paid, PolishMode::Raw, 0.0).is_ok());
+    }
+
+    #[tokio::test]
+    async fn missing_polisher_key_still_types_the_raw_text() {
+        let dir = tempdir().expect("tempdir");
+        let cfg = AppConfig {
+            polisher_model: PolisherModel::ClaudeHaiku55,
+            ..AppConfig::default()
+        };
+        let state = test_state(dir.path(), &cfg);
+        let err = prepare_polisher(&state, &cfg, PolishMode::Light)
+            .polish(crate::providers::PolishRequest {
+                raw_text: "원문".into(),
+                mode: PolishMode::Light,
+                model: cfg.polisher_model,
+                app_context: None,
+                custom_vocabulary: vec![],
+            })
+            .await
+            .expect_err("no key");
+        assert!(matches!(err, ProviderError::Setup(msg) if msg.contains("Anthropic")));
+    }
+
+    #[tokio::test]
+    async fn sync_off_starts_no_server_and_creates_no_token() {
+        let dir = tempdir().expect("tempdir");
+        let cfg = AppConfig::default();
+        let state = test_state(dir.path(), &cfg);
+        state
+            .apply_sync_setting(&cfg, || panic!("must not build the sync service"))
+            .await
+            .unwrap();
+        assert!(state.sync_server.running_port().is_none());
+        assert!(state.sync_token_store.get_api_key().unwrap().is_none());
+        assert!(state.require_sync_enabled().is_err());
+
+        let status = state.sync_status().unwrap();
+        assert!(!status.enabled && !status.server_running && !status.tailscale.connected);
+        // The CLI probe always reports something else, so this text shows it was skipped.
+        assert_eq!(status.tailscale.detail, "동기화가 꺼져 있습니다.");
+        assert!(status.token_masked.is_none());
+    }
+
+    #[test]
+    fn only_records_from_another_device_count_as_paired() {
+        let dir = tempdir().expect("tempdir");
+        let store = UsageHistoryStore::new(dir.path().to_path_buf());
+        assert!(!has_synced_records(&store));
+        let sample: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../shared/fixtures/sync_payload_sample.v1.json"
+        ))
+        .unwrap();
+        let events: Vec<UsageEvent> =
+            serde_json::from_value(sample["usageEvents"].clone()).unwrap();
+        let (own, synced): (Vec<_>, Vec<_>) =
+            events.into_iter().partition(|e| e.platform == "windows");
+        store.merge_usage_events(&own).unwrap();
+        assert!(!has_synced_records(&store));
+        assert!(!synced.is_empty());
+        store.merge_usage_events(&synced).unwrap();
+        assert!(has_synced_records(&store));
+    }
+
+    #[test]
+    fn budget_write_failed_latch_blocks_subsequent_calls_until_cleared() {
+        let dir = tempdir().expect("tempdir");
+        let cfg = AppConfig::default();
+        let state = test_state(dir.path(), &cfg);
+        *state.budget_write_failed.lock().unwrap() = Some("disk full".into());
 
         let blocked = state.check_budget_fail_closed(&cfg, "2026-12");
         assert!(blocked.is_err());

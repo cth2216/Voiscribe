@@ -1,4 +1,23 @@
-export type PolisherModel = "gemini-3.8-flash" | "gemini-3.5-flash-lite";
+export type PolisherModel =
+  | "gemini-3.8-flash"
+  | "gemini-3.5-flash-lite"
+  | "openai/gpt-6-luna"
+  | "anthropic/claude-haiku-5-5"
+  | "anthropic/claude-sonnet-5-6"
+  | "custom";
+export type SttBackend = "local" | "api";
+export type SttApiModel =
+  | "gemini-transcribe-1"
+  | "groq/whisper-large-v3-turbo"
+  | "openai/gpt-transcribe"
+  | "openai/gpt-4o-mini-transcribe"
+  | "openai/whisper-1";
+export type CredentialSlot =
+  | "gemini"
+  | "openai"
+  | "groq"
+  | "anthropic"
+  | "custom_polisher";
 export type PolishMode = "raw" | "light" | "coding" | "formal";
 export type InputMethod = "direct_typing" | "clipboard_paste";
 export type TerminalPasteMode = "ctrl_v" | "ctrl_shift_v" | "shift_insert";
@@ -15,6 +34,16 @@ export interface AppRule {
 }
 
 export interface AppConfig {
+  configVersion: number;
+  sttBackend: SttBackend;
+  sttApiModel: SttApiModel;
+  localModelId: string;
+  customPolisherBaseUrl: string;
+  customPolisherModel: string;
+  syncEnabled: boolean;
+  autostartEnabled: boolean;
+  callsPerMinuteLimit: number;
+  callsPerDayLimit: number;
   polisherModel: PolisherModel;
   polishMode: PolishMode;
   hotkey: string;
@@ -59,6 +88,7 @@ export interface DictationOutput {
   rawText: string;
   mode: PolishMode;
   polisherModel: PolisherModel;
+  sttModel: string;
   polisherFallback: boolean;
   warning: string | null;
   wordCount: number;
@@ -123,12 +153,52 @@ export interface UsageDashboardStats {
   budget: BudgetStatus;
 }
 
+export interface ApiKeyStatus {
+  slot: CredentialSlot;
+  configured: boolean;
+  masked: string | null;
+}
+
+export interface LocalModelInfo {
+  id: string;
+  displayName: string;
+  engine: "tinyasr" | "whisper";
+  languages: string[];
+  downloadBytes: number;
+  installedBytes: number;
+  installed: boolean;
+  partialBytes: number;
+  attributions: {
+    name: string;
+    license: string;
+    notice: string;
+    url: string;
+  }[];
+}
+
+export interface LocalModelsStatus {
+  models: LocalModelInfo[];
+  activeModelId: string;
+  installingModelId: string | null;
+  storageDir: string;
+}
+
+export interface ModelProgress {
+  modelId: string;
+  phase: "downloading" | "verifying" | "completed" | "cancelled" | "failed";
+  downloadedBytes: number;
+  totalBytes: number;
+  message: string | null;
+}
+
 export interface AppSnapshot {
   config: AppConfig;
   configError: string | null;
   dashboardError: string | null;
   apiKeyConfigured: boolean;
   apiKeyMasked: string | null;
+  apiKeys: ApiKeyStatus[];
+  setupIssue: string | null;
   micStatus: MicStatus;
   isRecording: boolean;
   hotkeyWarning: string | null;
@@ -197,6 +267,7 @@ export interface TailscaleStatus {
 }
 
 export interface SyncStatusInfo {
+  enabled: boolean;
   serverRunning: boolean;
   port: number;
   lastError: string | null;

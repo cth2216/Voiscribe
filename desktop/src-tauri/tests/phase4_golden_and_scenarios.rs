@@ -225,6 +225,10 @@ struct ScenarioStt {
 
 #[async_trait]
 impl SttProvider for ScenarioStt {
+    fn model_id(&self) -> &str {
+        "gemini-transcribe-1"
+    }
+
     async fn transcribe(&self, _request: SttRequest) -> Result<SttResult, ProviderError> {
         Ok(SttResult {
             raw_text: self.raw_text.clone(),
@@ -332,8 +336,7 @@ async fn scenario_mixed_self_correction_non_expansion_and_long_form_pipeline() {
     let out_mixed = mixed_pipeline
         .run(
             SttRequest {
-                audio_wav: Zeroizing::new(vec![1u8; 32]),
-                mime_type: "audio/wav".into(),
+                pcm_16khz_mono: Zeroizing::new(vec![1i16; 32]),
                 custom_vocabulary: vec!["voiscribe".into(), "Tailscale".into(), "김태훈".into()],
             },
             PolishMode::Coding,
@@ -388,8 +391,7 @@ async fn scenario_mixed_self_correction_non_expansion_and_long_form_pipeline() {
     let out_q = question_pipeline
         .run(
             SttRequest {
-                audio_wav: Zeroizing::new(vec![1u8; 32]),
-                mime_type: "audio/wav".into(),
+                pcm_16khz_mono: Zeroizing::new(vec![1i16; 32]),
                 custom_vocabulary: vec![],
             },
             PolishMode::Light,
@@ -420,8 +422,7 @@ async fn scenario_mixed_self_correction_non_expansion_and_long_form_pipeline() {
     let out_long = long_pipeline
         .run(
             SttRequest {
-                audio_wav: Zeroizing::new(vec![1u8; 64]),
-                mime_type: "audio/wav".into(),
+                pcm_16khz_mono: Zeroizing::new(vec![1i16; 64]),
                 custom_vocabulary: vec![],
             },
             PolishMode::Formal,
@@ -475,8 +476,7 @@ async fn scenario_http_401_429_offline_and_silence_vad_safety() {
     .unwrap();
     let err_401 = stt_401
         .transcribe(SttRequest {
-            audio_wav: Zeroizing::new(vec![1u8; 16]),
-            mime_type: "audio/wav".into(),
+            pcm_16khz_mono: Zeroizing::new(vec![1i16; 16]),
             custom_vocabulary: vec![],
         })
         .await
@@ -532,8 +532,7 @@ async fn scenario_http_401_429_offline_and_silence_vad_safety() {
     .unwrap();
     let err_offline = stt_offline
         .transcribe(SttRequest {
-            audio_wav: Zeroizing::new(vec![1u8; 16]),
-            mime_type: "audio/wav".into(),
+            pcm_16khz_mono: Zeroizing::new(vec![1i16; 16]),
             custom_vocabulary: vec![],
         })
         .await

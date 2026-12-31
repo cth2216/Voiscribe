@@ -107,6 +107,7 @@ impl PricingTable {
         &self,
         stt_model: &str,
         stt_usage: &TokenUsage,
+        audio_sec: f64,
         polish: Option<(&str, &TokenUsage)>,
         date: NaiveDate,
     ) -> CostBreakdown {
@@ -115,7 +116,7 @@ impl PricingTable {
             stt_usage.input_tokens,
             stt_usage.output_tokens,
             date,
-        );
+        ) + self.estimate_audio_cost_usd(stt_model, audio_sec, date);
         let polish_usd = polish
             .map(|(m, u)| self.estimate_model_cost_usd(m, u.input_tokens, u.output_tokens, date))
             .unwrap_or(0.0);
@@ -177,10 +178,34 @@ mod tests {
             ("openai/whisper-1", 30.0, 0.003),
             ("local/tinyasr-ko", 600.0, 0.0),
             ("gemini-transcribe-1", 600.0, 0.0),
+            ("openai/gpt-4o-mini-transcribe", 600.0, 0.0),
         ] {
             let cost = table.estimate_audio_cost_usd(model, sec, date);
             assert!((cost - usd).abs() < 1e-9, "{model}: {cost}");
         }
+    }
+
+    #[test]
+    fn every_selectable_model_is_priced() {
+        use crate::storage::{PolisherModel, SttApiModel};
+        let table = PricingTable::load_embedded();
+        for id in [
+            SttApiModel::GeminiTranscribe1.as_str(),
+            SttApiModel::GroqWhisperLargeV3Turbo.as_str(),
+            SttApiModel::OpenAiGptTranscribe.as_str(),
+            SttApiModel::OpenAiGpt4oMiniTranscribe.as_str(),
+            SttApiModel::OpenAiWhisper1.as_str(),
+            PolisherModel::Gemini38Flash.as_str(),
+            PolisherModel::Gemini35FlashLite.as_str(),
+            PolisherModel::OpenAiGpt6Luna.as_str(),
+            PolisherModel::ClaudeHaiku55.as_str(),
+            PolisherModel::ClaudeSonnet56.as_str(),
+        ] {
+            assert!(table.models.contains_key(id), "{id} would be recorded as free");
+        }
+        let date = NaiveDate::from_ymd_opt(2027, 1, 1).unwrap();
+        let luna = table.estimate_model_cost_usd("openai/gpt-6-luna", 1_000_000, 1_000_000, date);
+        assert!((luna - 0.60).abs() < 1e-9);
     }
 
     #[test]

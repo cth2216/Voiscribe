@@ -1,9 +1,9 @@
 use chrono::Local;
 use serde::Serialize;
 
+use crate::audio::TARGET_SAMPLE_RATE;
 use crate::storage::{PolishMode, PolisherModel};
 
-use super::gemini::STT_MODEL_ID;
 use super::pricing::{count_words_and_chars, CostBreakdown, PricingTable};
 use super::traits::{
     PolishRequest, PolisherProvider, ProviderError, SttProvider, SttRequest, TokenUsage,
@@ -16,6 +16,7 @@ pub struct DictationOutput {
     pub raw_text: String,
     pub mode: PolishMode,
     pub polisher_model: PolisherModel,
+    pub stt_model: String,
     pub polisher_fallback: bool,
     pub warning: Option<String>,
     pub word_count: u32,
@@ -106,11 +107,14 @@ impl<S: SttProvider, P: PolisherProvider> DictationPipeline<S, P> {
         G: FnOnce(f64) -> Result<(), String>,
         F: FnOnce(),
     {
+        let audio_sec = stt_request.pcm_16khz_mono.len() as f64 / TARGET_SAMPLE_RATE as f64;
+        let stt_model = self.stt.model_id().to_string();
         let stt_result = self.stt.transcribe(stt_request).await?;
         let today = Local::now().date_naive();
         let stt_only_cost = self.pricing.calculate_breakdown(
-            STT_MODEL_ID,
+            &stt_model,
             &stt_result.usage,
+            audio_sec,
             None,
             today,
         );
@@ -123,6 +127,7 @@ impl<S: SttProvider, P: PolisherProvider> DictationPipeline<S, P> {
                 raw_text: stt_result.raw_text,
                 mode,
                 polisher_model: model,
+                stt_model,
                 polisher_fallback: false,
                 warning: None,
                 word_count,
@@ -144,6 +149,7 @@ impl<S: SttProvider, P: PolisherProvider> DictationPipeline<S, P> {
                 raw_text: stt_result.raw_text,
                 mode,
                 polisher_model: model,
+                stt_model,
                 polisher_fallback: true,
                 warning: Some(block_reason),
                 word_count,
@@ -174,12 +180,15 @@ impl<S: SttProvider, P: PolisherProvider> DictationPipeline<S, P> {
         let (final_text, polish_usage, polish_latency_ms, polisher_fallback, warning) =
             match polish_res {
                 Ok(p) => (p.polished_text, p.usage, p.latency_ms, false, None),
-                Err(_) => (
+                Err(err) => (
                     stt_result.raw_text.clone(),
                     TokenUsage::default(),
                     0,
                     true,
-                    Some("교정 실패 — 원문으로 입력됨".to_string()),
+                    Some(match err {
+                        ProviderError::Setup(msg) => format!("원문으로 입력됨 — {msg}"),
+                        _ => "교정 실패 — 원문으로 입력됨".to_string(),
+                    }),
                 ),
             };
 
@@ -190,8 +199,9 @@ impl<S: SttProvider, P: PolisherProvider> DictationPipeline<S, P> {
             Some((model.as_str(), &polish_usage))
         };
         let cost = self.pricing.calculate_breakdown(
-            STT_MODEL_ID,
+            &stt_model,
             &stt_result.usage,
+            audio_sec,
             polish_cost_input,
             today,
         );
@@ -206,6 +216,7 @@ impl<S: SttProvider, P: PolisherProvider> DictationPipeline<S, P> {
             raw_text: stt_result.raw_text,
             mode,
             polisher_model: model,
+            stt_model,
             polisher_fallback,
             warning,
             word_count,
@@ -235,6 +246,10 @@ mod tests {
 
     #[async_trait]
     impl SttProvider for StubStt {
+        fn model_id(&self) -> &str {
+            "gemini-transcribe-1"
+        }
+
         async fn transcribe(&self, _request: SttRequest) -> Result<SttResult, ProviderError> {
             Ok(SttResult {
                 raw_text: self.text.clone(),
@@ -274,8 +289,7 @@ mod tests {
         let out = pipeline
             .run(
                 SttRequest {
-                    audio_wav: Zeroizing::new(vec![0u8; 4]),
-                    mime_type: "audio/wav".into(),
+                    pcm_16khz_mono: Zeroizing::new(vec![0i16; 4]),
                     custom_vocabulary: vec![],
                 },
                 PolishMode::Raw,
@@ -305,8 +319,7 @@ mod tests {
         let out = pipeline
             .run(
                 SttRequest {
-                    audio_wav: Zeroizing::new(vec![0u8; 4]),
-                    mime_type: "audio/wav".into(),
+                    pcm_16khz_mono: Zeroizing::new(vec![0i16; 4]),
                     custom_vocabulary: vec![],
                 },
                 PolishMode::Light,
@@ -334,8 +347,7 @@ mod tests {
         let out = pipeline
             .run(
                 SttRequest {
-                    audio_wav: Zeroizing::new(vec![0u8; 4]),
-                    mime_type: "audio/wav".into(),
+                    pcm_16khz_mono: Zeroizing::new(vec![0i16; 4]),
                     custom_vocabulary: vec![],
                 },
                 PolishMode::Light,
@@ -366,8 +378,7 @@ mod tests {
         let out = pipeline
             .run_with_guards(
                 SttRequest {
-                    audio_wav: Zeroizing::new(vec![0u8; 4]),
-                    mime_type: "audio/wav".into(),
+                    pcm_16khz_mono: Zeroizing::new(vec![0i16; 4]),
                     custom_vocabulary: vec![],
                 },
                 PolishMode::Light,
@@ -387,5 +398,53 @@ mod tests {
             out.warning.as_deref(),
             Some("월 예산 한도 도달 — 교정 생략")
         );
+    }
+
+    struct GroqStub;
+
+    #[async_trait]
+    impl SttProvider for GroqStub {
+        fn model_id(&self) -> &str {
+            "groq/whisper-large-v3-turbo"
+        }
+
+        async fn transcribe(&self, _request: SttRequest) -> Result<SttResult, ProviderError> {
+            Ok(SttResult {
+                raw_text: "시간 과금 전사".into(),
+                usage: TokenUsage::default(),
+                latency_ms: 1,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn duration_billed_stt_reaches_the_guard_and_the_total() {
+        let pipeline =
+            DictationPipeline::new(GroqStub, StubPolisher { fail: true }, PricingTable::load_embedded());
+        for mode in [PolishMode::Raw, PolishMode::Light] {
+            let guarded = std::cell::Cell::new(0.0);
+            let out = pipeline
+                .run_with_guards(
+                    SttRequest {
+                        pcm_16khz_mono: Zeroizing::new(vec![0i16; 16_000 * 36]),
+                        custom_vocabulary: vec![],
+                    },
+                    mode,
+                    PolisherModel::Gemini38Flash,
+                    None,
+                    vec![],
+                    |stt_cost| {
+                        guarded.set(stt_cost);
+                        Ok(())
+                    },
+                    || {},
+                )
+                .await
+                .expect("run");
+            // 36 s at $0.04 per hour
+            assert!((guarded.get() - 0.0004).abs() < 1e-12);
+            assert!((out.cost.total_usd - 0.0004).abs() < 1e-12);
+            assert_eq!(out.stt_model, "groq/whisper-large-v3-turbo");
+        }
     }
 }

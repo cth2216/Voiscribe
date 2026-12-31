@@ -1,12 +1,55 @@
 use std::sync::RwLock;
 
+use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
 use super::StorageError;
 
 pub const CREDENTIAL_SERVICE: &str = "com.cth2216.voiscribe";
-const CREDENTIAL_TARGET: &str = "com.cth2216.voiscribe/gemini_api_key";
 pub const SYNC_TOKEN_CREDENTIAL_TARGET: &str = "com.cth2216.voiscribe/sync_bearer_token";
+
+/// One stored API key per provider, shared by its transcription and polishing models.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CredentialSlot {
+    Gemini,
+    #[serde(rename = "openai")]
+    OpenAi,
+    Groq,
+    Anthropic,
+    CustomPolisher,
+}
+
+impl CredentialSlot {
+    pub const ALL: [Self; 5] = [
+        Self::Gemini,
+        Self::OpenAi,
+        Self::Groq,
+        Self::Anthropic,
+        Self::CustomPolisher,
+    ];
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Gemini => "Gemini",
+            Self::OpenAi => "OpenAI",
+            Self::Groq => "Groq",
+            Self::Anthropic => "Anthropic",
+            Self::CustomPolisher => "커스텀 교정 서버",
+        }
+    }
+
+    /// The Gemini name is the one v1 wrote, so existing keys keep working.
+    fn key_name(&self) -> &'static str {
+        match self {
+            Self::Gemini => "gemini_api_key",
+            Self::OpenAi => "openai_api_key",
+            Self::Groq => "groq_api_key",
+            Self::Anthropic => "anthropic_api_key",
+            Self::CustomPolisher => "custom_polisher_api_key",
+        }
+    }
+}
 
 pub trait SecretStore: Send + Sync {
     fn save_api_key(&self, api_key: &str) -> Result<(), StorageError>;
@@ -74,9 +117,9 @@ pub struct WindowsCredentialStore {
 }
 
 impl WindowsCredentialStore {
-    pub fn new() -> Self {
+    pub fn for_slot(slot: CredentialSlot) -> Self {
         Self {
-            target_name: CREDENTIAL_TARGET.to_string(),
+            target_name: format!("{CREDENTIAL_SERVICE}/{}", slot.key_name()),
         }
     }
 
@@ -246,6 +289,19 @@ mod tests {
 
         store.delete_api_key().expect("delete");
         assert!(store.get_api_key().expect("after delete").is_none());
+    }
+
+    #[test]
+    fn slots_have_distinct_targets_and_gemini_keeps_the_v1_name() {
+        assert_eq!(
+            WindowsCredentialStore::for_slot(CredentialSlot::Gemini).target_name(),
+            "com.cth2216.voiscribe/gemini_api_key"
+        );
+        let targets: std::collections::HashSet<String> = CredentialSlot::ALL
+            .iter()
+            .map(|s| WindowsCredentialStore::for_slot(*s).target_name().to_string())
+            .collect();
+        assert_eq!(targets.len(), CredentialSlot::ALL.len());
     }
 
     #[test]

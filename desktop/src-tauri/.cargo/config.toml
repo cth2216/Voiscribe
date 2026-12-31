@@ -1,0 +1,7 @@
+[env]
+# Ship an AVX2 baseline instead of tuning whisper.cpp for the build machine.
+GGML_NATIVE = "OFF"
+# With MSVC the `cmake` crate replaces these in release builds and drops /O2,
+# which would ship an unoptimized Whisper.
+CMAKE_C_FLAGS_RELEASE = "/MD /O2 /Ob2 /DNDEBUG"
+CMAKE_CXX_FLAGS_RELEASE = "/MD /O2 /Ob2 /DNDEBUG"

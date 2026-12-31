@@ -10,11 +10,11 @@ use std::path::Path;
 use uuid::Uuid;
 
 pub use config::{
-    AppConfig, AppRule, ConfigStore, InputMethod, PolishMode, PolisherModel, TerminalPasteMode,
-    TriggerMode,
+    AppConfig, AppRule, ConfigStore, InputMethod, PolishMode, PolisherModel, SttApiModel,
+    SttBackend, TerminalPasteMode, TriggerMode, V1Install,
 };
 pub use credentials::{
-    mask_api_key, MemorySecretStore, SecretStore, WindowsCredentialStore,
+    mask_api_key, CredentialSlot, MemorySecretStore, SecretStore, WindowsCredentialStore,
     SYNC_TOKEN_CREDENTIAL_TARGET,
 };
 pub use dictionary::{
