@@ -62,7 +62,7 @@ class TinyAsrBridge(asrPath: String, vadPath: String) : LocalSttEngine {
                 .flatMap { Json.parseToJsonElement(it).jsonArray }
                 .map { it.jsonObject }
                 .forEach { word ->
-                    val text = word["text"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                    val text = word["text"]?.jsonPrimitive?.contentOrNull.orEmpty().trim()
                     if (text.isEmpty()) return@forEach
                     if (isNotEmpty() && word["join"]?.jsonPrimitive?.booleanOrNull != true) append(' ')
                     append(text)

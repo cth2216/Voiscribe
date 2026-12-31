@@ -183,7 +183,7 @@ fn is_local_host(url: &Url) -> bool {
 
 /// Accepts `https://` anywhere, and `http://` only for this PC or a Tailscale IPv4 address.
 pub fn validate_custom_base_url(raw: &str) -> Result<Url, String> {
-    let url = Url::parse(raw.trim())
+    let mut url = Url::parse(raw.trim())
         .map_err(|_| "커스텀 교정 서버 주소가 올바른 URL이 아닙니다.".to_string())?;
     if !url.username().is_empty()
         || url.password().is_some()
@@ -193,6 +193,10 @@ pub fn validate_custom_base_url(raw: &str) -> Result<Url, String> {
         return Err(
             "커스텀 교정 서버 주소에는 계정 정보나 ?, # 뒤의 값을 넣을 수 없습니다.".to_string(),
         );
+    }
+    // Bare hosts use the OpenAI-compatible root on both platforms.
+    if url.path().trim_end_matches('/').is_empty() {
+        url.set_path("/v1");
     }
     match url.scheme() {
         "https" if url.host_str().is_some() => Ok(url),
@@ -231,8 +235,8 @@ pub async fn list_custom_models(
     let url = validate_custom_base_url(base_url).map_err(ProviderError::Setup)?;
     let mut http = custom_client(&url, MODEL_LIST_TIMEOUT_SECS)?
         .get(format!("{}/models", url.as_str().trim_end_matches('/')));
-    if let Some(key) = &api_key {
-        http = http.bearer_auth(key.as_str());
+    if let Some(key) = api_key.as_ref().filter(|key| !key.trim().is_empty()) {
+        http = http.bearer_auth(key.trim());
     }
     let resp = http.send().await.map_err(map_reqwest_error)?;
     let status = resp.status().as_u16();
@@ -333,8 +337,8 @@ impl PolisherProvider for OpenAiCompatiblePolisherProvider {
             .client
             .post(format!("{}/chat/completions", self.base_url))
             .json(&payload);
-        if let Some(key) = &self.api_key {
-            http = http.bearer_auth(key.as_str());
+        if let Some(key) = self.api_key.as_ref().filter(|key| !key.trim().is_empty()) {
+            http = http.bearer_auth(key.trim());
         }
         let resp = http.send().await.map_err(map_reqwest_error)?;
         let status = resp.status();
@@ -595,7 +599,7 @@ mod tests {
         })
         .await;
         let url = format!("{base_url}/v1/");
-        assert_eq!(list_custom_models(&url, None).await.unwrap(), ["gemma3", "qwen3:8b"]);
+        assert_eq!(list_custom_models(&base_url, Some(key("  "))).await.unwrap(), ["gemma3", "qwen3:8b"]);
         list_custom_models(&url, Some(key("sk-test"))).await.unwrap();
         let reqs = reqs.lock().unwrap();
         assert_eq!((reqs[0].method.as_str(), reqs[0].path.as_str()), ("GET", "/v1/models"));
@@ -693,6 +697,9 @@ mod tests {
             "",
         ] {
             assert!(validate_custom_base_url(bad).is_err(), "{bad}");
+        }
+        for (input, path) in [("https://localhost", "/v1"), ("https://localhost/api", "/api")] {
+            assert_eq!(validate_custom_base_url(input).unwrap().path(), path);
         }
         assert!(is_local_base_url("https://localhost/v1"));
         assert!(!is_local_base_url("https://llm.example.com/v1"));

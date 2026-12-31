@@ -1193,7 +1193,7 @@ private fun CustomEndpointFields(state: MainUiSnapshot, vm: MainViewModel) {
 
     Text("커스텀 (OpenAI 호환)", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
     Text(
-        text = "문장 교정 · Ollama, LM Studio 등. 외부 서버는 https://만 허용되며, 로컬(localhost/127.0.0.1) 및 Tailscale 서버는 HTTP를 허용합니다.",
+        text = "문장 교정 · Ollama, LM Studio 등. 경로를 생략하면 /v1을 사용합니다. 외부 서버는 https://만 허용되며, 로컬(localhost/127.0.0.1) 및 Tailscale 서버는 HTTP를 허용합니다.",
         style = MaterialTheme.typography.bodySmall,
         color = MaterialTheme.colorScheme.onSurfaceVariant,
     )
@@ -1285,10 +1285,11 @@ private fun CustomEndpointFields(state: MainUiSnapshot, vm: MainViewModel) {
             singleLine = true,
         )
         Button(
-            onClick = { vm.selectCustomModel(manualModel) },
-            enabled = manualModel.isNotBlank() && manualModel.trim() != savedModel,
+            onClick = { vm.saveCustomConnection(baseUrl, keyInput, loadModels = false, manualModel = manualModel) },
+            enabled = !connection.busy && baseUrl.isNotBlank() && manualModel.isNotBlank() &&
+                (manualModel.trim() != savedModel || baseUrl.trim() != savedUrl || keyInput.isNotBlank()),
         ) {
-            Text("모델명 저장")
+            Text("서버 설정과 모델명 저장")
         }
     }
 }

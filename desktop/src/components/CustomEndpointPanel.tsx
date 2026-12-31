@@ -51,8 +51,9 @@ export function CustomEndpointPanel({
 
   const normalizedUrl = baseUrl.trim().replace(/\/+$/, "");
 
-  const saveModel = (next: string) =>
+  const saveModel = (next: string, manual = false) =>
     run(async () => {
+      if (manual || keyInput.trim()) await onSaveConnection(normalizedUrl);
       await onSaveModel(next);
       setManualModel(next);
       return `교정 모델을 저장했습니다: ${next}`;
@@ -98,7 +99,7 @@ export function CustomEndpointPanel({
         <span className="hint">
           외부 서버는 <code>https://</code>만 허용되며, 로컬(
           <code>localhost</code>, <code>127.0.0.1</code>) 및 Tailscale 서버는
-          HTTP를 허용합니다.
+          HTTP를 허용합니다. 경로를 생략하면 /v1을 사용합니다.
         </span>
       </div>
       <div className="field-row">
@@ -142,7 +143,7 @@ export function CustomEndpointPanel({
         <button
           type="button"
           className="btn-secondary"
-          disabled={busy}
+          disabled={busy || (!normalizedUrl && !!keyInput.trim())}
           onClick={() =>
             void run(async () => {
               await onSaveConnection(normalizedUrl);
@@ -200,10 +201,10 @@ export function CustomEndpointPanel({
             <button
               type="button"
               className="btn-secondary"
-              disabled={busy || !manualModel.trim()}
-              onClick={() => void saveModel(manualModel.trim())}
+              disabled={busy || !normalizedUrl || !manualModel.trim()}
+              onClick={() => void saveModel(manualModel.trim(), true)}
             >
-              모델명 저장
+              서버 설정과 모델명 저장
             </button>
           </div>
         )}

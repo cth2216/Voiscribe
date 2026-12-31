@@ -204,7 +204,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
      * With [loadModels] it then asks the server for its models and picks the first one if none was chosen.
      * A URL that breaks the policy saves nothing.
      */
-    fun saveCustomConnection(baseUrl: String, apiKeyInput: String, loadModels: Boolean) {
+    fun saveCustomConnection(baseUrl: String, apiKeyInput: String, loadModels: Boolean, manualModel: String? = null) {
         if (_customConnection.value.busy) return
         val url = baseUrl.trim()
         _customConnection.value = CustomConnectionState(busy = true, baseUrl = url)
@@ -212,7 +212,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _customConnection.value = runCatching {
                 if (loadModels || url.isNotEmpty()) CustomEndpoint.parse(url)
                 val repository = container.settingsRepository
-                val savedModel = repository.settingsFlow.first().customPolisherModel
+                val saved = repository.settingsFlow.first()
+                val previousUrl = saved.customPolisherBaseUrl
+                if (url.isEmpty() && apiKeyInput.isNotBlank()) {
+                    throw ProviderException.Invalid("API 키를 저장하려면 서버 주소를 입력해 주세요.")
+                }
+                if (previousUrl != url && !container.secretVault.getApiKey(ApiKeySlot.CUSTOM_POLISHER).isNullOrBlank() &&
+                    (url.isEmpty() || previousUrl.isBlank() || CustomEndpoint.apiRoot(previousUrl) != CustomEndpoint.apiRoot(url))
+                ) {
+                    throw ProviderException.Invalid("서버 주소를 변경하려면 먼저 기존 커스텀 API 키를 삭제해 주세요.")
+                }
+                val savedModel = manualModel?.trim() ?: saved.customPolisherModel
                 repository.updateCustomPolisher(url, savedModel)
                 if (apiKeyInput.isNotBlank()) {
                     container.secretVault.saveApiKey(ApiKeySlot.CUSTOM_POLISHER, apiKeyInput)

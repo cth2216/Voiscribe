@@ -1250,6 +1250,9 @@ async fn list_custom_models(
     base_url: String,
 ) -> Result<Vec<String>, String> {
     let api_key = state.api_key(CredentialSlot::CustomPolisher)?;
+    if base_url != state.current_config().custom_polisher_base_url {
+        return Err("서버 주소가 변경되었습니다. 설정을 저장하고 다시 시도해 주세요.".into());
+    }
     providers::list_custom_models(&base_url, api_key)
         .await
         .map_err(|e| e.to_string())
@@ -1389,6 +1392,13 @@ async fn update_config(
         || sanitized.polisher_model == PolisherModel::Custom && sanitized.polish_mode != PolishMode::Raw
     {
         validate_custom_base_url(&sanitized.custom_polisher_base_url)?;
+    }
+    if sanitized.custom_polisher_base_url != prev.custom_polisher_base_url
+        && state.api_key(CredentialSlot::CustomPolisher)?.is_some()
+        && validate_custom_base_url(&prev.custom_polisher_base_url).ok()
+            != validate_custom_base_url(&sanitized.custom_polisher_base_url).ok()
+    {
+        return Err("서버 주소를 변경하려면 먼저 기존 커스텀 API 키를 삭제해 주세요.".into());
     }
     let hotkey_changed =
         sanitized.hotkey != prev.hotkey || sanitized.trigger_mode != prev.trigger_mode;

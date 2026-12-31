@@ -215,6 +215,14 @@ class LocalSttTest {
         val lines = pieces.chunked(5).joinToString("\n") { it.joinToString(",", "[", "]") }
         assertEquals(expected, TinyAsrBridge.parseSegments(lines))
 
+        assertEquals(
+            "AI2입니다, 3.5점!",
+            TinyAsrBridge.parseSegments(
+                """[{"text":" AI "},{"text":"2","join":true},{"text":"입니다","join":true},{"text":",","join":true},
+                {"text":" "},{"text":"3","join":false},{"text":".","join":true},{"text":"5","join":true},
+                {"text":"점","join":true},{"text":"!","join":true}]""".replace("\n", ""),
+            ),
+        )
         assertEquals("가 나", TinyAsrBridge.parseSegments("""[{"text":"가","join":true},{"text":"나","join":false}]"""))
         assertEquals("", TinyAsrBridge.parseSegments("\n[]\n"))
     }

@@ -156,7 +156,7 @@ object CustomEndpoint {
     fun apiRoot(baseUrl: String): String {
         val url = parse(baseUrl)
         val root = url.toString().trimEnd('/')
-        return if (url.encodedPath == "/") "$root/v1" else root
+        return if (url.encodedPath.all { it == '/' }) "$root/v1" else root
     }
 }
 
@@ -186,7 +186,7 @@ suspend fun fetchCustomModels(
     }
     val data = body["data"] as? JsonArray ?: throw ProviderException.ParseError()
     return data
-        .mapNotNull { ((it as? JsonObject)?.get("id") as? JsonPrimitive)?.contentOrNull?.trim() }
+        .mapNotNull { ((it as? JsonObject)?.get("id") as? JsonPrimitive)?.takeIf { id -> id.isString }?.contentOrNull?.trim() }
         .filter { it.isNotEmpty() }
         .distinct()
         .sorted()

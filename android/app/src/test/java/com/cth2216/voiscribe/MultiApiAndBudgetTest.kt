@@ -147,7 +147,7 @@ class MultiApiAndBudgetTest {
 
     @Test
     fun customModelsAreSortedDistinctAndKeyIsOptional() = runBlocking {
-        reply = """{"data":[{"id":"qwen3:8b"},{"id":"gemma3"},{"id":"qwen3:8b"},{"id":" "},{}]}"""
+        reply = """{"data":[{"id":"qwen3:8b"},{"id":"gemma3"},{"id":"qwen3:8b"},{"id":" "},{"id":42},{"id":true},{}]}"""
         assertEquals(listOf("gemma3", "qwen3:8b"), fetchCustomModels(base, ""))
         fetchCustomModels("$base/v1/", "sk-test")
         assertEquals(listOf("/v1/models", "/v1/models"), captured.map { it.path })
