@@ -6,6 +6,7 @@ package com.cth2216.voiscribe.security
  */
 object SecretRedactor {
     private val AIZA_REGEX = Regex("""AIza[A-Za-z0-9_\-]{8,}""")
+    private val PREFIXED_KEY_REGEX = Regex("""\b(?:sk-(?:proj-|ant-)?|gsk_)[A-Za-z0-9_\-]{8,}""")
     private val BEARER_REGEX = Regex("""(?i)(Bearer\s+)[A-Za-z0-9._\-+/=]{8,}""")
     private val QUERY_KEY_REGEX = Regex("""([?&](?:key|token|api_key)=)[^&\s"'<>]+""", RegexOption.IGNORE_CASE)
     private val HEX_64_TOKEN_REGEX = Regex("""\b[0-9a-fA-F]{64}\b""")
@@ -19,6 +20,7 @@ object SecretRedactor {
             }
         }
         out = AIZA_REGEX.replace(out, "[REDACTED_KEY]")
+        out = PREFIXED_KEY_REGEX.replace(out, "[REDACTED_KEY]")
         out = BEARER_REGEX.replace(out, "$1[REDACTED_TOKEN]")
         out = QUERY_KEY_REGEX.replace(out, "$1[REDACTED]")
         out = HEX_64_TOKEN_REGEX.replace(out, "[REDACTED_TOKEN]")
@@ -32,10 +34,10 @@ object SecretRedactor {
         return "${trimmed.take(4)}••••••${trimmed.takeLast(4)}"
     }
 
-    fun friendlyHttpError(status: Int): String = when (status) {
-        401, 403 -> "API 키가 올바르지 않거나 권한이 없습니다. 설정에서 Gemini API 키를 확인해 주세요."
-        429 -> "요청 한도를 초과했습니다. 잠시 후 다시 시도하거나 Google AI Studio 할당량을 확인해 주세요."
-        in 500..599 -> "Gemini 서버가 일시적으로 불안정합니다. 잠시 후 다시 시도해 주세요."
+    fun friendlyHttpError(status: Int, provider: String = "Gemini"): String = when (status) {
+        401, 403 -> "API 키가 올바르지 않거나 권한이 없습니다. 설정에서 $provider API 키를 확인해 주세요."
+        429 -> "요청 한도를 초과했습니다. 잠시 후 다시 시도하거나 $provider 할당량을 확인해 주세요."
+        in 500..599 -> "$provider 서버가 일시적으로 불안정합니다. 잠시 후 다시 시도해 주세요."
         else -> "요청 처리 중 오류가 발생했습니다 (HTTP $status)."
     }
 

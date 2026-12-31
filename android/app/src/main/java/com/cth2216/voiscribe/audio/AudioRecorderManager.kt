@@ -1,6 +1,9 @@
 package com.cth2216.voiscribe.audio
 
+import android.annotation.SuppressLint
 import android.content.Context
+import android.media.AudioFormat
+import android.media.AudioRecord
 import android.media.MediaRecorder
 import android.os.Build
 import java.io.File
@@ -120,6 +123,7 @@ class AudioRecorderManager(private val context: Context) {
     private var startedAtMs: Long = 0L
     private var peakAmplitude: Int = 0
     private var monitorJob: Job? = null
+    private var pcm: PcmCapture? = null
 
     @Volatile
     var isRecording: Boolean = false
@@ -133,6 +137,8 @@ class AudioRecorderManager(private val context: Context) {
         vadSilenceSecs: Float = 1.8f,
         onTick: (elapsedSec: Int, countdownSec: Int?) -> Unit,
         onMaxDurationReached: (Long) -> Unit,
+        /** On-device STT: capture raw PCM in RAM, never touching disk. */
+        rawPcm: Boolean = false,
     ): Result<Unit> {
         if (isRecording) return Result.failure(IllegalStateException("이미 녹음 중입니다."))
         val safeMaxSec = maxRecordingSec.coerceIn(30, 600)
@@ -140,6 +146,50 @@ class AudioRecorderManager(private val context: Context) {
             context.cacheDir,
             "${AudioSafetyRules.CACHE_FILE_PREFIX}${UUID.randomUUID()}${AudioSafetyRules.CACHE_FILE_SUFFIX}",
         )
+
+        fun startMonitor() {
+            startedAtMs = System.currentTimeMillis()
+            peakAmplitude = 0
+            isRecording = true
+
+            monitorJob?.cancel()
+            monitorJob = scope.launch(Dispatchers.Default) {
+                val vadTracker = if (vadAutoStopEnabled) VadSilenceTracker(vadSilenceSecs) else null
+                var lastTickMs = System.currentTimeMillis()
+
+                while (isActive && isRecording) {
+                    val amp = runCatching {
+                        pcm?.takeAmplitude() ?: recorder?.maxAmplitude ?: 0
+                    }.getOrDefault(0)
+                    peakAmplitude = max(peakAmplitude, amp)
+                    val now = System.currentTimeMillis()
+                    val dtMs = (now - lastTickMs).coerceAtLeast(0L)
+                    lastTickMs = now
+                    val elapsedSec = ((now - startedAtMs) / 1000L).toInt()
+                    val countdown = AudioSafetyRules.computeCountdownRemaining(elapsedSec, safeMaxSec)
+                    onTick(elapsedSec, countdown)
+                    if (vadTracker != null && vadTracker.update(amp, dtMs)) {
+                        onMaxDurationReached(sessionId)
+                        break
+                    }
+                    if (elapsedSec >= safeMaxSec) {
+                        onMaxDurationReached(sessionId)
+                        break
+                    }
+                    delay(120L)
+                }
+            }
+        }
+
+        if (rawPcm) {
+            return runCatching {
+                // A few seconds past the limit absorbs a late stop without unbounded growth.
+                pcm = PcmCapture.start((safeMaxSec + 5) * PcmCapture.BYTES_PER_SEC)
+                startMonitor()
+            }.onFailure {
+                cleanupRecorderAndFile()
+            }
+        }
 
         return runCatching {
             val mr = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
@@ -162,35 +212,7 @@ class AudioRecorderManager(private val context: Context) {
             mr.prepare()
             mr.start()
 
-            startedAtMs = System.currentTimeMillis()
-            peakAmplitude = 0
-            isRecording = true
-
-            monitorJob?.cancel()
-            monitorJob = scope.launch(Dispatchers.Default) {
-                val vadTracker = if (vadAutoStopEnabled) VadSilenceTracker(vadSilenceSecs) else null
-                var lastTickMs = System.currentTimeMillis()
-
-                while (isActive && isRecording) {
-                    val amp = runCatching { recorder?.maxAmplitude ?: 0 }.getOrDefault(0)
-                    peakAmplitude = max(peakAmplitude, amp)
-                    val now = System.currentTimeMillis()
-                    val dtMs = (now - lastTickMs).coerceAtLeast(0L)
-                    lastTickMs = now
-                    val elapsedSec = ((now - startedAtMs) / 1000L).toInt()
-                    val countdown = AudioSafetyRules.computeCountdownRemaining(elapsedSec, safeMaxSec)
-                    onTick(elapsedSec, countdown)
-                    if (vadTracker != null && vadTracker.update(amp, dtMs)) {
-                        onMaxDurationReached(sessionId)
-                        break
-                    }
-                    if (elapsedSec >= safeMaxSec) {
-                        onMaxDurationReached(sessionId)
-                        break
-                    }
-                    delay(120L)
-                }
-            }
+            startMonitor()
         }.onFailure {
             cleanupRecorderAndFile()
         }
@@ -204,6 +226,19 @@ class AudioRecorderManager(private val context: Context) {
         val durationSec = ((System.currentTimeMillis() - startedAtMs).coerceAtLeast(0L)) / 1000.0
         val file = outputFile
         val maxAmp = peakAmplitude
+
+        pcm?.let { capture ->
+            pcm = null
+            isRecording = false
+            val tailAmp = capture.takeAmplitude()
+            val bytes = capture.stop()
+            return if (AudioSafetyRules.shouldSkipAsSilent(durationSec, max(maxAmp, tailAmp)) || bytes.isEmpty()) {
+                bytes.fill(0)
+                RecordingOutcome.SkippedSilent()
+            } else {
+                RecordingOutcome.Recorded(audioBytes = bytes, durationSec = durationSec, mimeType = PcmCapture.MIME_TYPE)
+            }
+        }
 
         val stopErr = runCatching {
             recorder?.stop()
@@ -254,6 +289,8 @@ class AudioRecorderManager(private val context: Context) {
         monitorJob = null
         val wasRecording = isRecording
         isRecording = false
+        pcm?.let { it.stop().fill(0) }
+        pcm = null
         if (wasRecording) {
             try {
                 recorder?.stop()
@@ -269,5 +306,92 @@ class AudioRecorderManager(private val context: Context) {
         recorder = null
         AudioSafetyRules.secureDeleteFile(outputFile)
         outputFile = null
+    }
+}
+
+/** 16 kHz mono PCM16 (little-endian) capture held only in memory. */
+class PcmCapture private constructor(private val record: AudioRecord, private val maxBytes: Int) {
+    private val chunks = mutableListOf<ByteArray>()
+    private var size = 0
+    private var amplitude = 0
+
+    @Volatile
+    private var running = true
+
+    private val reader = Thread {
+        val buffer = ByteArray(3200)
+        while (running) {
+            val read = record.read(buffer, 0, buffer.size)
+            if (read <= 0) break
+            var peak = 0
+            var i = 0
+            while (i + 1 < read) {
+                val sample = (buffer[i].toInt() and 0xFF) or (buffer[i + 1].toInt() shl 8)
+                peak = max(peak, kotlin.math.abs(sample))
+                i += 2
+            }
+            synchronized(chunks) {
+                amplitude = max(amplitude, peak)
+                if (size + read <= maxBytes) {
+                    chunks.add(buffer.copyOf(read))
+                    size += read
+                }
+            }
+        }
+        buffer.fill(0)
+    }
+
+    /** Peak since the previous call, like MediaRecorder.getMaxAmplitude(). */
+    fun takeAmplitude(): Int = synchronized(chunks) { amplitude.also { amplitude = 0 } }
+
+    fun stop(): ByteArray {
+        running = false
+        runCatching { record.stop() }
+        runCatching { reader.join(1_000) }
+        record.release()
+        return synchronized(chunks) {
+            val out = ByteArray(size)
+            var offset = 0
+            for (chunk in chunks) {
+                chunk.copyInto(out, offset)
+                offset += chunk.size
+                chunk.fill(0)
+            }
+            chunks.clear()
+            size = 0
+            out
+        }
+    }
+
+    companion object {
+        const val SAMPLE_RATE = 16_000
+        const val BYTES_PER_SEC = SAMPLE_RATE * 2
+        const val MIME_TYPE = "audio/pcm"
+
+        @SuppressLint("MissingPermission") // OverlayCoordinator checks RECORD_AUDIO before recording.
+        fun start(maxBytes: Int): PcmCapture {
+            val minBuffer = AudioRecord.getMinBufferSize(
+                SAMPLE_RATE,
+                AudioFormat.CHANNEL_IN_MONO,
+                AudioFormat.ENCODING_PCM_16BIT,
+            )
+            check(minBuffer > 0) { "AudioRecord is unavailable" }
+            val record = AudioRecord(
+                MediaRecorder.AudioSource.MIC,
+                SAMPLE_RATE,
+                AudioFormat.CHANNEL_IN_MONO,
+                AudioFormat.ENCODING_PCM_16BIT,
+                max(minBuffer * 2, BYTES_PER_SEC),
+            )
+            try {
+                check(record.state == AudioRecord.STATE_INITIALIZED) { "AudioRecord init failed" }
+                record.startRecording()
+                check(record.recordingState == AudioRecord.RECORDSTATE_RECORDING) { "Microphone is busy" }
+            } catch (e: Exception) {
+                record.release()
+                throw e
+            }
+            return PcmCapture(record, maxBytes).also { it.reader.start() }
+        }
     }
 }

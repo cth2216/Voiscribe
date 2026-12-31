@@ -1,6 +1,7 @@
 package com.cth2216.voiscribe.storage
 
 import android.content.Context
+import androidx.datastore.core.DataMigration
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
@@ -10,7 +11,9 @@ import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.core.stringSetPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import com.cth2216.voiscribe.security.DataStoreSecretVault
 import com.cth2216.voiscribe.security.SensitiveFieldGuard
+import com.cth2216.voiscribe.security.secretVaultDataStore
 import java.util.UUID
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
@@ -18,7 +21,46 @@ import kotlinx.coroutines.flow.map
 
 private val Context.settingsDataStore: DataStore<Preferences> by preferencesDataStore(
     name = "voiscribe_settings",
+    produceMigrations = { context ->
+        listOf(
+            V2SettingsMigration {
+                val vault = context.secretVaultDataStore.data.first()
+                (DataStoreSecretVault.KEY_GEMINI_API_KEY in vault) to
+                    (DataStoreSecretVault.KEY_TAILSCALE_PAIRING_CONFIG in vault)
+            },
+        )
+    },
 )
+
+/**
+ * One-time v1 -> v2 upgrade, run by DataStore before the first read so no caller can observe v2 defaults
+ * for a v1 user. [readV1Secrets] returns (hasGeminiKey, hasPairing).
+ */
+class V2SettingsMigration(
+    private val readV1Secrets: suspend () -> Pair<Boolean, Boolean>,
+) : DataMigration<Preferences> {
+    override suspend fun shouldMigrate(currentData: Preferences): Boolean =
+        currentData[SettingsRepository.KEY_SETTINGS_VERSION] == null
+
+    override suspend fun migrate(currentData: Preferences): Preferences {
+        val (hasGeminiKey, hasPairing) = readV1Secrets()
+        val prefs = currentData.toMutablePreferences()
+        if (hasGeminiKey && prefs[SettingsRepository.KEY_STT_BACKEND] == null) {
+            prefs[SettingsRepository.KEY_STT_BACKEND] = SttBackend.Api(SttApiProvider.GEMINI).id
+            // v1's implicit default was LIGHT.
+            if (prefs[SettingsRepository.KEY_POLISH_MODE] == null) {
+                prefs[SettingsRepository.KEY_POLISH_MODE] = PolishMode.LIGHT.id
+            }
+        }
+        if (hasPairing || !prefs[SettingsRepository.KEY_SYNC_HOST].isNullOrBlank()) {
+            prefs[SettingsRepository.KEY_SYNC_ENABLED] = true
+        }
+        prefs[SettingsRepository.KEY_SETTINGS_VERSION] = 2
+        return prefs.toPreferences()
+    }
+
+    override suspend fun cleanUp() = Unit
+}
 
 class SettingsRepository(private val dataStore: DataStore<Preferences>) {
 
@@ -29,7 +71,15 @@ class SettingsRepository(private val dataStore: DataStore<Preferences>) {
         AppSettings(
             deviceId = prefs[KEY_DEVICE_ID].orEmpty(),
             selectedModel = PolisherModel.fromId(prefs[KEY_SELECTED_MODEL]),
-            polishMode = PolishMode.fromId(prefs[KEY_POLISH_MODE]),
+            polishMode = prefs[KEY_POLISH_MODE]?.let(PolishMode::fromId) ?: PolishMode.RAW,
+            sttBackend = SttBackend.fromId(prefs[KEY_STT_BACKEND]),
+            localModelId = prefs[KEY_LOCAL_MODEL_ID] ?: "tinyasr-ko",
+            openAiSttModel = OpenAiSttModel.fromId(prefs[KEY_OPENAI_STT_MODEL]),
+            customPolisherBaseUrl = prefs[KEY_CUSTOM_POLISHER_BASE_URL].orEmpty(),
+            customPolisherModel = prefs[KEY_CUSTOM_POLISHER_MODEL].orEmpty(),
+            syncEnabled = prefs[KEY_SYNC_ENABLED] ?: false,
+            maxCallsPerMinute = (prefs[KEY_MAX_CALLS_PER_MINUTE] ?: 10).coerceIn(1, 120),
+            maxCallsPerDay = (prefs[KEY_MAX_CALLS_PER_DAY] ?: 200).coerceIn(1, 5000),
             overlayDisplayMode = OverlayDisplayMode.fromId(prefs[KEY_OVERLAY_DISPLAY_MODE]),
             clipboardOnlyMode = prefs[KEY_CLIPBOARD_ONLY_MODE] ?: false,
             maxRecordingSec = (prefs[KEY_MAX_RECORDING_SEC] ?: 180).coerceIn(30, 600),
@@ -58,6 +108,36 @@ class SettingsRepository(private val dataStore: DataStore<Preferences>) {
         val generated = "android-${UUID.randomUUID().toString().take(8)}"
         dataStore.edit { it[KEY_DEVICE_ID] = generated }
         return generated
+    }
+
+    suspend fun updateSttBackend(backend: SttBackend) {
+        dataStore.edit { it[KEY_STT_BACKEND] = backend.id }
+    }
+
+    suspend fun updateLocalModelId(modelId: String) {
+        dataStore.edit { it[KEY_LOCAL_MODEL_ID] = modelId }
+    }
+
+    suspend fun updateOpenAiSttModel(model: OpenAiSttModel) {
+        dataStore.edit { it[KEY_OPENAI_STT_MODEL] = model.modelId }
+    }
+
+    suspend fun updateCustomPolisher(baseUrl: String, model: String) {
+        dataStore.edit {
+            it[KEY_CUSTOM_POLISHER_BASE_URL] = baseUrl.trim()
+            it[KEY_CUSTOM_POLISHER_MODEL] = model.trim()
+        }
+    }
+
+    suspend fun updateSyncEnabled(enabled: Boolean) {
+        dataStore.edit { it[KEY_SYNC_ENABLED] = enabled }
+    }
+
+    suspend fun updateCallLimits(perMinute: Int, perDay: Int) {
+        dataStore.edit {
+            it[KEY_MAX_CALLS_PER_MINUTE] = perMinute.coerceIn(1, 120)
+            it[KEY_MAX_CALLS_PER_DAY] = perDay.coerceIn(1, 5000)
+        }
     }
 
     suspend fun updateSelectedModel(model: PolisherModel) {
@@ -137,9 +217,18 @@ class SettingsRepository(private val dataStore: DataStore<Preferences>) {
     }
 
     companion object {
+        internal val KEY_SETTINGS_VERSION = intPreferencesKey("settings_version")
+        internal val KEY_STT_BACKEND = stringPreferencesKey("stt_backend")
+        private val KEY_LOCAL_MODEL_ID = stringPreferencesKey("local_model_id")
+        private val KEY_OPENAI_STT_MODEL = stringPreferencesKey("openai_stt_model")
+        private val KEY_CUSTOM_POLISHER_BASE_URL = stringPreferencesKey("custom_polisher_base_url")
+        private val KEY_CUSTOM_POLISHER_MODEL = stringPreferencesKey("custom_polisher_model")
+        internal val KEY_SYNC_ENABLED = booleanPreferencesKey("sync_enabled")
+        private val KEY_MAX_CALLS_PER_MINUTE = intPreferencesKey("max_calls_per_minute")
+        private val KEY_MAX_CALLS_PER_DAY = intPreferencesKey("max_calls_per_day")
         private val KEY_DEVICE_ID = stringPreferencesKey("device_id")
         private val KEY_SELECTED_MODEL = stringPreferencesKey("selected_model")
-        private val KEY_POLISH_MODE = stringPreferencesKey("polish_mode")
+        internal val KEY_POLISH_MODE = stringPreferencesKey("polish_mode")
         private val KEY_OVERLAY_DISPLAY_MODE = stringPreferencesKey("overlay_display_mode")
         private val KEY_CLIPBOARD_ONLY_MODE = booleanPreferencesKey("clipboard_only_mode")
         private val KEY_MAX_RECORDING_SEC = intPreferencesKey("max_recording_sec")
@@ -149,7 +238,7 @@ class SettingsRepository(private val dataStore: DataStore<Preferences>) {
         private val KEY_BUDGET_WARN_PERCENT = intPreferencesKey("budget_warn_percent")
         private val KEY_SAVE_HISTORY = booleanPreferencesKey("save_history")
         private val KEY_SYNC_HISTORY = booleanPreferencesKey("sync_history")
-        private val KEY_SYNC_HOST = stringPreferencesKey("sync_host")
+        internal val KEY_SYNC_HOST = stringPreferencesKey("sync_host")
         private val KEY_SYNC_PORT = intPreferencesKey("sync_port")
         private val KEY_SYNC_PEER_DEVICE_ID = stringPreferencesKey("sync_peer_device_id")
         private val KEY_LAST_SYNCED_AT = stringPreferencesKey("last_synced_at")

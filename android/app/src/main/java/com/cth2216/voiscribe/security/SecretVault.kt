@@ -12,7 +12,7 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 
-private val Context.secretVaultDataStore: DataStore<Preferences> by preferencesDataStore(
+internal val Context.secretVaultDataStore: DataStore<Preferences> by preferencesDataStore(
     name = "voiscribe_secret_vault",
 )
 
@@ -24,7 +24,23 @@ data class StoredPairingRecord(
     val peerDeviceId: String,
 )
 
+/** One encrypted slot per provider; each has its own AAD so ciphertexts cannot be swapped between slots. */
+enum class ApiKeySlot(val id: String) {
+    GEMINI("gemini"),
+    OPENAI("openai"),
+    GROQ("groq"),
+    ANTHROPIC("anthropic"),
+    CUSTOM_POLISHER("custom_polisher");
+
+    val prefKey get() = stringPreferencesKey("enc_${id}_api_key")
+    val aad: ByteArray get() = "${id}_api_key".toByteArray(Charsets.UTF_8)
+}
+
 interface SecretVault {
+    suspend fun saveApiKey(slot: ApiKeySlot, apiKey: String)
+    suspend fun getApiKey(slot: ApiKeySlot): String?
+    suspend fun clearApiKey(slot: ApiKeySlot)
+
     suspend fun saveGeminiApiKey(apiKey: String)
     suspend fun getGeminiApiKey(): String?
     suspend fun clearGeminiApiKey()
@@ -55,6 +71,24 @@ class DataStoreSecretVault(
         dataStore = context.applicationContext.secretVaultDataStore,
         crypto = crypto,
     )
+
+    override suspend fun saveApiKey(slot: ApiKeySlot, apiKey: String) {
+        if (slot == ApiKeySlot.GEMINI) return saveGeminiApiKey(apiKey)
+        val trimmed = apiKey.trim()
+        if (trimmed.isEmpty()) return clearApiKey(slot)
+        val encrypted = crypto.encrypt(trimmed, slot.aad)
+        dataStore.edit { it[slot.prefKey] = encrypted }
+    }
+
+    override suspend fun getApiKey(slot: ApiKeySlot): String? {
+        if (slot == ApiKeySlot.GEMINI) return getGeminiApiKey()
+        val encrypted = dataStore.data.first()[slot.prefKey] ?: return null
+        return runCatching { crypto.decrypt(encrypted, slot.aad) }.getOrNull()?.takeIf { it.isNotBlank() }
+    }
+
+    override suspend fun clearApiKey(slot: ApiKeySlot) {
+        dataStore.edit { it.remove(slot.prefKey) }
+    }
 
     override suspend fun saveGeminiApiKey(apiKey: String) {
         val trimmed = apiKey.trim()
@@ -170,6 +204,21 @@ class InMemoryEncryptedSecretVault(
 ) : SecretVault {
     private val json = Json { ignoreUnknownKeys = false; encodeDefaults = true }
     private val store = mutableMapOf<String, String>()
+
+    override suspend fun saveApiKey(slot: ApiKeySlot, apiKey: String) {
+        val trimmed = apiKey.trim()
+        if (trimmed.isEmpty()) store.remove(slot.id) else store[slot.id] = crypto.encrypt(trimmed, slot.aad)
+    }
+
+    override suspend fun getApiKey(slot: ApiKeySlot): String? {
+        if (slot == ApiKeySlot.GEMINI) return getGeminiApiKey()
+        val enc = store[slot.id] ?: return null
+        return runCatching { crypto.decrypt(enc, slot.aad) }.getOrNull()?.takeIf { it.isNotBlank() }
+    }
+
+    override suspend fun clearApiKey(slot: ApiKeySlot) {
+        store.remove(slot.id)
+    }
 
     override suspend fun saveGeminiApiKey(apiKey: String) {
         val trimmed = apiKey.trim()

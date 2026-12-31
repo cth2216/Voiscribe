@@ -33,6 +33,15 @@ data class PricingDocument(
 object PricingTable {
     private val json = Json { ignoreUnknownKeys = true }
 
+    // Models the app offers that shared/schema/pricing.v1.json does not list yet. The JSON entry wins once added.
+    private val FALLBACK_MODELS = mapOf(
+        "openai/gpt-6-luna" to ModelPricing(
+            role = "polisher",
+            unit = "per_1m_tokens",
+            schedules = listOf(PricingSchedule("2026-01-01", null, inputPer1mUsd = 0.10, outputPer1mUsd = 0.50)),
+        ),
+    )
+
     val document: PricingDocument by lazy {
         val stream = PricingTable::class.java.classLoader
             ?.getResourceAsStream("schema/pricing.v1.json")
@@ -45,7 +54,7 @@ object PricingTable {
         get() = document.defaultKrwPerUsd
 
     fun resolveSchedule(modelId: String, date: LocalDate = LocalDate.now()): PricingSchedule? {
-        val pricing = document.models[modelId] ?: return null
+        val pricing = document.models[modelId] ?: FALLBACK_MODELS[modelId] ?: return null
         return pricing.schedules.firstOrNull { schedule ->
             val from = LocalDate.parse(schedule.effectiveFrom)
             val through = schedule.effectiveThrough?.let { LocalDate.parse(it) }

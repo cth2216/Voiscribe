@@ -9,14 +9,20 @@ import com.cth2216.voiscribe.budget.BudgetGuard
 import com.cth2216.voiscribe.budget.PricingTable
 import com.cth2216.voiscribe.budget.UsageDashboardStats
 import com.cth2216.voiscribe.overlay.OverlayCoordinator
+import com.cth2216.voiscribe.providers.CustomEndpoint
+import com.cth2216.voiscribe.providers.local.LocalModel
+import com.cth2216.voiscribe.providers.local.ModelDownloadState
+import com.cth2216.voiscribe.security.ApiKeySlot
 import com.cth2216.voiscribe.security.SecretRedactor
 import com.cth2216.voiscribe.storage.AppSettings
 import com.cth2216.voiscribe.storage.DictionaryEntry
 import com.cth2216.voiscribe.storage.DictionaryImportMode
 import com.cth2216.voiscribe.storage.HistoryItem
+import com.cth2216.voiscribe.storage.OpenAiSttModel
 import com.cth2216.voiscribe.storage.OverlayDisplayMode
 import com.cth2216.voiscribe.storage.PolishMode
 import com.cth2216.voiscribe.storage.PolisherModel
+import com.cth2216.voiscribe.storage.SttBackend
 import com.cth2216.voiscribe.storage.UsageHistoryStore
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -37,6 +43,11 @@ data class MainUiSnapshot(
     val dictionaryEntries: List<DictionaryEntry> = emptyList(),
     val syncState: SyncUiState = SyncUiState.Idle,
     val bannerMessage: String? = null,
+    /** Masked value per provider; a slot with no stored key is absent. */
+    val maskedApiKeys: Map<ApiKeySlot, String> = emptyMap(),
+    val localModels: List<LocalModel> = emptyList(),
+    val installedModelIds: Set<String> = emptySet(),
+    val modelDownload: ModelDownloadState = ModelDownloadState.Idle,
 )
 
 class MainViewModel(application: Application) : AndroidViewModel(application) {
@@ -46,7 +57,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _maskedKey = MutableStateFlow("미설정")
     private val _hasApiKey = MutableStateFlow(false)
 
-    val uiState: StateFlow<MainUiSnapshot> = combine(
+    private val _maskedKeys = MutableStateFlow<Map<ApiKeySlot, String>>(emptyMap())
+
+    private val baseState = combine(
         container.settingsRepository.settingsFlow,
         container.dataVersion,
         container.syncState,
@@ -85,6 +98,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             bannerMessage = banner,
         )
     }
+
+    // Kept apart from baseState so download progress does not re-read the usage and history files.
+    val uiState: StateFlow<MainUiSnapshot> = combine(
+        baseState,
+        _maskedKeys,
+        container.localModels.installedIds,
+        container.localModels.downloadState,
+    ) { base, keys, installed, download ->
+        base.copy(
+            maskedApiKeys = keys,
+            localModels = container.localModels.manifest.models,
+            installedModelIds = installed,
+            modelDownload = download,
+        )
+    }
         .flowOn(Dispatchers.IO)
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), MainUiSnapshot())
 
@@ -105,6 +133,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val key = container.secretVault.getGeminiApiKey()
             _hasApiKey.value = !key.isNullOrBlank()
             _maskedKey.value = SecretRedactor.maskForDisplay(key)
+            _maskedKeys.value = ApiKeySlot.entries.mapNotNull { slot ->
+                container.secretVault.getApiKey(slot)?.takeIf { it.isNotBlank() }
+                    ?.let { slot to SecretRedactor.maskForDisplay(it) }
+            }.toMap()
             container.notifyDataChanged()
         }
     }
@@ -125,6 +157,66 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 showBanner(err.message ?: "API 키 저장 중 오류가 발생했습니다.")
             }
         }
+    }
+
+    /** Blank [rawKey] deletes the slot. */
+    fun saveProviderApiKey(slot: ApiKeySlot, rawKey: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                container.secretVault.saveApiKey(slot, rawKey)
+                showBanner(if (rawKey.isBlank()) "API 키를 삭제했습니다." else "API 키를 안전하게 저장했습니다.")
+                refreshApiKeyState()
+            }.onFailure {
+                showBanner("API 키 저장 중 오류가 발생했습니다.")
+            }
+        }
+    }
+
+    fun updateSttBackend(backend: SttBackend) {
+        viewModelScope.launch {
+            container.settingsRepository.updateSttBackend(backend)
+            if (backend != SttBackend.Local) container.localSttRuntime.unload()
+        }
+    }
+
+    fun updateOpenAiSttModel(model: OpenAiSttModel) {
+        viewModelScope.launch { container.settingsRepository.updateOpenAiSttModel(model) }
+    }
+
+    /** Rejects a non-HTTPS external URL with a banner and keeps the previous value. */
+    fun updateCustomPolisher(baseUrl: String, model: String) {
+        viewModelScope.launch {
+            runCatching {
+                if (baseUrl.isNotBlank()) CustomEndpoint.parse(baseUrl)
+                container.settingsRepository.updateCustomPolisher(baseUrl, model)
+            }.onFailure { err ->
+                showBanner(err.message ?: "커스텀 서버 설정을 저장할 수 없습니다.")
+            }
+        }
+    }
+
+    /** Downloads, verifies and selects a model, replacing the installed one. */
+    fun downloadModel(modelId: String, allowMetered: Boolean = false) {
+        container.localModels.download(modelId, allowMetered)
+    }
+
+    fun cancelModelDownload() {
+        container.localModels.cancelDownload()
+    }
+
+    fun deleteModel(modelId: String) {
+        viewModelScope.launch(Dispatchers.IO) { container.localModels.delete(modelId) }
+    }
+
+    fun updateSyncEnabled(enabled: Boolean) {
+        viewModelScope.launch {
+            container.settingsRepository.updateSyncEnabled(enabled)
+            if (enabled) container.triggerBackgroundSync()
+        }
+    }
+
+    fun updateCallLimits(perMinute: Int, perDay: Int) {
+        viewModelScope.launch { container.settingsRepository.updateCallLimits(perMinute, perDay) }
     }
 
     fun updateModel(model: PolisherModel) {

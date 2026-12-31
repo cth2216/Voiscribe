@@ -1,8 +1,12 @@
 package com.cth2216.voiscribe
 
 import android.app.Application
+import android.content.ComponentCallbacks2
 import android.content.Context
 import com.cth2216.voiscribe.audio.AudioSafetyRules
+import com.cth2216.voiscribe.budget.CallRateGuard
+import com.cth2216.voiscribe.providers.local.LocalModelManager
+import com.cth2216.voiscribe.providers.local.LocalSttRuntime
 import com.cth2216.voiscribe.security.DataStoreSecretVault
 import com.cth2216.voiscribe.security.SecretVault
 import com.cth2216.voiscribe.security.StoredPairingRecord
@@ -31,6 +35,11 @@ sealed class SyncUiState {
     data class Error(val message: String) : SyncUiState()
 }
 
+/** Sync is opt-in: nothing touches the network or the peer while it is off. */
+internal suspend fun runIfSyncEnabled(settings: SettingsRepository, sync: suspend () -> Unit) {
+    if (settings.current().syncEnabled) sync()
+}
+
 class VoiscribeAppContainer(context: Context) {
     private val appContext = context.applicationContext
     private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -42,6 +51,17 @@ class VoiscribeAppContainer(context: Context) {
     val dictionaryStore: DictionaryStore = DictionaryStore(File(dataDir, "dictionary.json"))
     val usageHistoryStore: UsageHistoryStore = UsageHistoryStore(dataDir)
     val syncClient: TailscaleSyncClient = TailscaleSyncClient()
+
+    val callRateGuard = CallRateGuard(File(dataDir, "api_calls.json"))
+    val localSttRuntime = LocalSttRuntime()
+    val localModels = LocalModelManager(
+        rootDir = File(appContext.filesDir, "models"),
+        beforeSwap = { localSttRuntime.unload() },
+        onInstalled = { settingsRepository.updateLocalModelId(it) },
+        isMetered = {
+            appContext.getSystemService(android.net.ConnectivityManager::class.java)?.isActiveNetworkMetered != false
+        },
+    )
 
     private val _syncState = MutableStateFlow<SyncUiState>(SyncUiState.Idle)
     val syncState: StateFlow<SyncUiState> = _syncState.asStateFlow()
@@ -56,7 +76,7 @@ class VoiscribeAppContainer(context: Context) {
     /** Offline-first background sync: silently succeeds or records status without blocking dictation. */
     fun triggerBackgroundSync() {
         appScope.launch {
-            runSyncNow(silentOffline = true)
+            runIfSyncEnabled(settingsRepository) { runSyncNow(silentOffline = true) }
         }
     }
 
@@ -77,6 +97,8 @@ class VoiscribeAppContainer(context: Context) {
         )
         syncMutex.withLock {
             secretVault.savePairingRecord(record)
+            // Pairing is an explicit opt-in to sync.
+            settingsRepository.updateSyncEnabled(true)
             try {
                 settingsRepository.savePairing(record.host, record.port, record.peerDeviceId)
             } catch (_: Exception) {
@@ -151,6 +173,14 @@ class VoiscribeApplication : Application() {
         CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
             container.settingsRepository.ensureDeviceId()
             container.triggerBackgroundSync()
+        }
+    }
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        // UI_HIDDEN fires every time the settings screen closes; it is not memory pressure.
+        if (level != ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN) {
+            VoiscribeAppContainer.get(this).localSttRuntime.unload()
         }
     }
 }
