@@ -22,6 +22,7 @@ class AppUpdateCheckerTest {
         server.createContext("/") { exchange ->
             requests.add(exchange.requestHeaders)
             exchange.responseHeaders.add("Location", url)
+            exchange.responseHeaders.add("Retry-After", "0")
             val bytes = body.toByteArray()
             exchange.sendResponseHeaders(status, if (bytes.isEmpty()) -1 else bytes.size.toLong())
             // The client may hang up early on an oversized body.
@@ -45,7 +46,12 @@ class AppUpdateCheckerTest {
         assertEquals(false, newer("2.0.1", "v2.0.1-rc.1"))
         assertEquals(true, newer("2.0.1-rc.1", "v2.0.1"))
         assertEquals(false, newer("2.0.1", "v2.0.1+build.5"))
-        assertEquals(null, newer("2.0.1", "nightly"))
+        assertEquals(true, newer("2.0.2", "v2.0.10"))
+        assertEquals(true, newer("2.0.1-rc.2", "v2.0.1-rc.10"))
+        assertEquals(false, newer("2.0.1-rc.2", "v2.0.1-rc.1"))
+        for (tag in listOf("nightly", "v2.01.1", "v2.0.1-rc.01", "2.0.1+a..b")) {
+            assertEquals(null, newer("2.0.1", tag))
+        }
     }
 
     @Test
@@ -69,7 +75,7 @@ class AppUpdateCheckerTest {
     @Test
     fun oneAnonymousRequestReportsANewVersion() =
         withServer(200, """{"tag_name":"v99.0.0","html_url":"https://evil.example/"}""") { url, requests ->
-            val info = AppUpdateChecker.check(url).getOrThrow()
+            val info = AppUpdateChecker.fetchLatest(url).getOrThrow()
             assertTrue(info.updateAvailable)
             assertEquals("99.0.0", info.latestVersion)
             assertEquals(AppUpdateChecker.LATEST_RELEASE_PAGE, info.releaseUrl)
@@ -84,7 +90,7 @@ class AppUpdateCheckerTest {
         val oversized = """{"tag_name":"v99.0.0","x":"${"a".repeat(AppUpdateChecker.MAX_RESPONSE_BYTES)}"}"""
         for ((status, body) in listOf(302 to "", 403 to "", 503 to "", 200 to "not json", 200 to oversized)) {
             withServer(status, body) { url, requests ->
-                val error = AppUpdateChecker.check(url).exceptionOrNull()
+                val error = AppUpdateChecker.fetchLatest(url).exceptionOrNull()
                 assertTrue("HTTP $status: $error", error?.message.orEmpty().contains("다시 시도"))
                 assertEquals("HTTP $status", 1, requests.size)
             }
@@ -100,6 +106,11 @@ class AppUpdateCheckerTest {
             }.exceptionOrNull()
             assertTrue("$host: $error", error is IOException && error.message!!.contains("Cleartext"))
         }
+        val privateClient = ApiHttp.client(1, directHost = "100.64.0.1")
+        val noVpn = runCatching {
+            privateClient.newCall(Request.Builder().url("http://100.64.0.1/").build()).execute()
+        }.exceptionOrNull()
+        assertTrue(noVpn is IOException && noVpn.message!!.contains("VPN"))
         // Self-hosted servers on loopback keep working over HTTP.
         withServer(200, "{}") { url, _ ->
             assertEquals(200, client.newCall(Request.Builder().url(url).build()).execute().use { it.code })

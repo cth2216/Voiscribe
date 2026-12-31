@@ -15,7 +15,6 @@ import java.net.SocketTimeoutException
 import java.net.UnknownHostException
 import java.time.Instant
 import java.util.concurrent.TimeUnit
-import javax.net.SocketFactory
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
@@ -40,7 +39,10 @@ class TailscalePinnedDns(
         if (resolved.isEmpty()) {
             throw UnknownHostException("호스트를 해석할 수 없습니다: $hostname")
         }
-        val disallowed = resolved.firstOrNull { !PairingUriParser.isAllowedIpAddress(it) }
+        val local = PairingUriParser.isLoopbackHost(hostname)
+        val disallowed = resolved.firstOrNull {
+            !PairingUriParser.isAllowedIpAddress(it) || it.isLoopbackAddress != local
+        }
         if (disallowed != null) {
             throw UnknownHostException(
                 "Tailscale 사설망 또는 loopback이 아닌 IP로 해석되어 연결을 차단했습니다: $hostname",
@@ -63,7 +65,7 @@ class TailscaleSyncClient(
     private val maxBodyBytes: Int = MAX_SYNC_BODY_BYTES,
     private val maxPages: Int = MAX_SYNC_PAGES,
     private val client: OkHttpClient = createDefaultClient(),
-    private val vpnSocketFactory: () -> SocketFactory? = { null },
+    private val vpnNetwork: () -> TailscaleNetwork? = { TailscaleNetwork.active() },
 ) {
     private val json = Json {
         ignoreUnknownKeys = false
@@ -415,9 +417,9 @@ class TailscaleSyncClient(
     /** Plain HTTP is safe only inside the tunnel, so it must never leave through Wi-Fi or mobile data. */
     private fun clientFor(host: String): OkHttpClient {
         if (PairingUriParser.isLoopbackHost(host)) return client
-        val factory = vpnSocketFactory()
+        val network = vpnNetwork()
             ?: throw SyncException("Tailscale VPN 연결을 찾을 수 없습니다. Tailscale 앱에서 VPN을 켠 뒤 다시 시도해 주세요.")
-        return client.newBuilder().socketFactory(factory).build()
+        return client.newBuilder().socketFactory(network.sockets).dns(TailscalePinnedDns(network.dns)).build()
     }
 
     private fun executeRequest(req: Request): Response = try {

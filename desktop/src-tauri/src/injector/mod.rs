@@ -1100,10 +1100,9 @@ mod win_impl {
         app_paste_override: Option<TerminalPasteMode>,
     ) -> InjectionOutcome {
         let foreground = unsafe { GetForegroundWindow() };
-        // Only when keys would really be sent; the other cases never type into the window.
-        if !should_skip_auto_paste(target, foreground as isize)
-            && focused_control_is_password(foreground)
-        {
+        // A target that regains focus after skipping the password check must stay clipboard-only.
+        let skip_input = should_skip_auto_paste(target, foreground as isize);
+        if !skip_input && focused_control_is_password(foreground) {
             return InjectionOutcome {
                 method: "blocked_password_field".to_string(),
                 clipboard_only: false,
@@ -1115,6 +1114,9 @@ mod win_impl {
 
         let effective_method = resolve_effective_input_method(input_method, text);
         if effective_method == InputMethod::DirectTyping {
+            if skip_input {
+                return copy_to_clipboard_fallback(text, DIRECT_TYPING_FALLBACK_NOTICE);
+            }
             let current_fg = unsafe { GetForegroundWindow() as isize };
             let target_hwnd = target.hwnd;
             return execute_direct_typing_flow(
@@ -1137,7 +1139,7 @@ mod win_impl {
 
         // If target HWND is unknown, UAC elevated (UIPI), or focus was lost:
         // NEVER invoke SendInput and DO NOT restore clipboard.
-        if should_skip_auto_paste(target, current_fg) {
+        if skip_input || should_skip_auto_paste(target, current_fg) {
             return match write_result {
                 Ok(AtomicWriteStatus::Written { .. }) => InjectionOutcome {
                     method: "clipboard_only".to_string(),

@@ -11,6 +11,7 @@ import com.cth2216.voiscribe.sync.SyncException
 import com.cth2216.voiscribe.sync.SyncHealthResponse
 import com.cth2216.voiscribe.sync.SyncPageCursor
 import com.cth2216.voiscribe.sync.SyncPayload
+import com.cth2216.voiscribe.sync.TailscaleNetwork
 import com.cth2216.voiscribe.sync.TailscalePinnedDns
 import com.cth2216.voiscribe.sync.TailscaleSyncClient
 import com.sun.net.httpserver.HttpServer
@@ -124,14 +125,20 @@ class TailscaleSyncClientTest {
                 override fun createSocket(host: InetAddress, port: Int) = error("unused")
                 override fun createSocket(host: InetAddress, port: Int, local: InetAddress, localPort: Int) = error("unused")
             }
-            val client = TailscaleSyncClient(vpnSocketFactory = { vpn })
+            val dns = object : Dns {
+                override fun lookup(hostname: String) = listOf(InetAddress.getByName("100.100.10.5"))
+            }
+            val client = TailscaleSyncClient(vpnNetwork = { TailscaleNetwork(vpn, dns) })
             val viaVpn = runCatching { client.checkHealth("100.100.10.5", 18420, token) }.exceptionOrNull()
             assertTrue("$viaVpn", viaVpn?.message.orEmpty().contains("토큰"))
             assertEquals(1, vpnSockets)
 
+            val magic = runCatching { client.checkHealth("vivo.tail1234.ts.net", 18420, token) }.exceptionOrNull()
+            assertTrue("$magic", magic?.message.orEmpty().contains("토큰"))
+            assertEquals(2, vpnSockets)
             val local = runCatching { client.checkHealth("localhost", server.address.port, token) }.exceptionOrNull()
             assertTrue("$local", local?.message.orEmpty().contains("토큰"))
-            assertEquals("loopback must not need the VPN", 1, vpnSockets)
+            assertEquals("loopback must not need the VPN", 2, vpnSockets)
         } finally {
             server.stop(0)
         }
@@ -318,6 +325,10 @@ class TailscaleSyncClientTest {
                     listOf(InetAddress.getByName("100.100.10.5"))
             },
         )
+        assertTrue(runCatching { allowedDns.lookup("localhost") }.exceptionOrNull() is java.net.UnknownHostException)
+        assertFalse(TailscaleNetwork.isTunnelAddress(InetAddress.getByName("127.0.0.1")))
+        assertFalse(TailscaleNetwork.isTunnelAddress(InetAddress.getByName("192.168.0.1")))
+        assertTrue(TailscaleNetwork.isTunnelAddress(InetAddress.getByName("100.64.0.1")))
         assertEquals(1, allowedDns.lookup("vivo.tail.ts.net").size)
 
         // HTTP 302 redirect must NOT be followed

@@ -1,6 +1,7 @@
 package com.cth2216.voiscribe.providers
 
 import com.cth2216.voiscribe.security.SecretRedactor
+import com.cth2216.voiscribe.sync.TailscaleNetwork
 import java.io.IOException
 import java.io.InterruptedIOException
 import java.util.concurrent.TimeUnit
@@ -26,38 +27,57 @@ object ApiLimits {
 
 /** Single-attempt HTTP for key-bearing API calls: no retries, no redirects, bounded time and size. */
 internal object ApiHttp {
-    fun client(timeoutSec: Long, direct: Boolean = false): OkHttpClient = OkHttpClient.Builder()
-        .apply { if (direct) proxy(java.net.Proxy.NO_PROXY) }
-        .connectTimeout(minOf(timeoutSec, 15L), TimeUnit.SECONDS)
-        .readTimeout(timeoutSec, TimeUnit.SECONDS)
-        .writeTimeout(timeoutSec, TimeUnit.SECONDS)
-        .callTimeout(timeoutSec, TimeUnit.SECONDS)
-        .retryOnConnectionFailure(false)
-        .followRedirects(false)
-        .followSslRedirects(false)
-        // OkHttp can otherwise replay a POST on 503 with Retry-After: 0.
-        .addInterceptor { chain ->
-            val request = chain.request()
-            // The network security config cannot allow only private IP ranges, so external HTTP stops here.
-            if (!request.isHttps && !CustomServerUrl.isPrivateHost(request.url.host)) {
-                throw IOException("Cleartext HTTP is limited to private hosts")
+    fun client(timeoutSec: Long, directHost: String? = null): OkHttpClient {
+        val tunnelHost = directHost?.takeIf { it.startsWith("100.") && CustomServerUrl.isPrivateHost(it) }
+        val tunnel = tunnelHost?.let { TailscaleNetwork.active() }
+        return OkHttpClient.Builder()
+            .apply {
+                if (directHost != null) proxy(java.net.Proxy.NO_PROXY)
+                if (tunnel != null) socketFactory(tunnel.sockets)
+                dns(object : okhttp3.Dns {
+                    override fun lookup(hostname: String) = if (hostname == "localhost") {
+                        listOf(java.net.InetAddress.getByName("127.0.0.1"), java.net.InetAddress.getByName("::1"))
+                    } else {
+                        okhttp3.Dns.SYSTEM.lookup(hostname)
+                    }
+                })
             }
-            val body = request.body
-            if (body == null) chain.proceed(request) else {
-                val once = object : RequestBody() {
-                    override fun contentType() = body.contentType()
-                    override fun contentLength() = body.contentLength()
-                    override fun writeTo(sink: BufferedSink) = body.writeTo(sink)
-                    override fun isOneShot() = true
+            .connectTimeout(minOf(timeoutSec, 15L), TimeUnit.SECONDS)
+            .readTimeout(timeoutSec, TimeUnit.SECONDS)
+            .writeTimeout(timeoutSec, TimeUnit.SECONDS)
+            .callTimeout(timeoutSec, TimeUnit.SECONDS)
+            .retryOnConnectionFailure(false)
+            .followRedirects(false)
+            .followSslRedirects(false)
+            // OkHttp can otherwise replay a POST on 503 with Retry-After: 0.
+            .addInterceptor { chain ->
+                val request = chain.request()
+                // The network security config cannot allow only private IP ranges, so external HTTP stops here.
+                if (!request.isHttps && !CustomServerUrl.isPrivateHost(request.url.host)) {
+                    throw IOException("Cleartext HTTP is limited to private hosts")
                 }
-                chain.proceed(request.newBuilder().method(request.method, once).build())
+                if (!request.isHttps && request.url.host.startsWith("100.") &&
+                    (tunnel == null || request.url.host != tunnelHost)
+                ) {
+                    throw IOException("Tailscale VPN required for cleartext HTTP")
+                }
+                val body = request.body
+                if (body == null) chain.proceed(request) else {
+                    val once = object : RequestBody() {
+                        override fun contentType() = body.contentType()
+                        override fun contentLength() = body.contentLength()
+                        override fun writeTo(sink: BufferedSink) = body.writeTo(sink)
+                        override fun isOneShot() = true
+                    }
+                    chain.proceed(request.newBuilder().method(request.method, once).build())
+                }
             }
-        }
-        // The one-shot body cannot stop that replay for a GET, so OkHttp must not see the header.
-        .addNetworkInterceptor { chain ->
-            chain.proceed(chain.request()).newBuilder().removeHeader("Retry-After").build()
-        }
-        .build()
+            // The one-shot body cannot stop that replay for a GET, so OkHttp must not see the header.
+            .addNetworkInterceptor { chain ->
+                chain.proceed(chain.request()).newBuilder().removeHeader("Retry-After").build()
+            }
+            .build()
+    }
 
     /** Runs [request] once and returns the parsed JSON body. Cancelling the coroutine cancels the call. */
     suspend fun json(

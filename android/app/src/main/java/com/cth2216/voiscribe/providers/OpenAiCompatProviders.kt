@@ -169,7 +169,7 @@ suspend fun fetchCustomModels(
     val root = CustomServerUrl.apiRoot(baseUrl)
     val client = ApiHttp.client(
         ApiLimits.MODEL_LIST_TIMEOUT_SEC,
-        direct = CustomServerUrl.isPrivateHost(CustomServerUrl.parse(root).host),
+        directHost = CustomServerUrl.parse(root).host.takeIf(CustomServerUrl::isPrivateHost),
     )
     val request = Request.Builder()
         .url("$root/models")
@@ -202,7 +202,7 @@ class OpenAiCompatiblePolisherProvider(
     private val providerName: String = "OpenAI",
     private val client: OkHttpClient = ApiHttp.client(
         if (isFree) ApiLimits.LOCAL_POLISHER_TIMEOUT_SEC else ApiLimits.POLISHER_TIMEOUT_SEC,
-        direct = isFree,
+        directHost = if (isFree) CustomServerUrl.parse(baseUrl).host else null,
     ),
 ) : PolisherProvider {
     private val url = "${baseUrl.trimEnd('/')}/chat/completions"
