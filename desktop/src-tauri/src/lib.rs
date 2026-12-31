@@ -8,7 +8,7 @@ pub mod storage;
 pub mod sync;
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 
 use chrono::Local;
@@ -44,9 +44,9 @@ use crate::providers::{
 };
 use crate::storage::{
     current_date_prefix, current_month_key, mask_api_key, AppConfig, ConfigStore, CredentialSlot,
-    DictionaryEntry, DictionaryImportMode, DictionaryMergeReport, DictionaryStore,
-    DictionaryUpsertInput, HistoryItem, PolishMode, PolisherModel, SecretStore, SttBackend,
-    UsageEvent, UsageHistoryStore, V1Install, WindowsCredentialStore,
+    CustomEndpoint, DictionaryEntry, DictionaryImportMode, DictionaryMergeReport, DictionaryStore,
+    DictionaryUpsertInput, HistoryItem, PolishMode, PolisherModel, SecretStore, StorageError,
+    SttBackend, UsageEvent, UsageHistoryStore, V1Install, WindowsCredentialStore,
 };
 use crate::sync::{
     build_pairing_uri, detect_tailscale_status, ensure_sync_token, regenerate_sync_token,
@@ -75,6 +75,8 @@ pub struct AppSnapshot {
     pub api_key_configured: bool,
     pub api_key_masked: Option<String>,
     pub api_keys: Vec<ApiKeyStatus>,
+    /// Masked key per custom endpoint ID; an endpoint without a key is absent.
+    pub custom_endpoint_keys: BTreeMap<String, String>,
     /// Why recording cannot start yet (missing model or key), or `None` when it can.
     pub setup_issue: Option<String>,
     pub mic_status: MicStatus,
@@ -121,12 +123,16 @@ pub struct SyncStatusInfo {
     pub last_synced_at: Option<String>,
 }
 
+type EndpointSecretStores =
+    Box<dyn Fn(&str) -> Result<Arc<dyn SecretStore>, StorageError> + Send + Sync>;
+
 pub struct AppState {
     pub config_store: ConfigStore,
     pub config: Arc<Mutex<AppConfig>>,
     pub config_load_error: Mutex<Option<String>>,
     pub budget_write_failed: Mutex<Option<String>>,
     pub secret_stores: HashMap<CredentialSlot, Arc<dyn SecretStore>>,
+    pub endpoint_secret_stores: EndpointSecretStores,
     pub sync_token_store: Arc<dyn SecretStore>,
     pub dictionary_store: DictionaryStore,
     pub usage_history_store: UsageHistoryStore,
@@ -229,6 +235,9 @@ impl AppState {
             config_load_error: Mutex::new(config_load_error),
             budget_write_failed: Mutex::new(None),
             secret_stores,
+            endpoint_secret_stores: Box::new(|id| {
+                Ok(Arc::new(WindowsCredentialStore::for_custom_endpoint(id)?))
+            }),
             sync_token_store,
             dictionary_store,
             usage_history_store,
@@ -260,6 +269,120 @@ impl AppState {
         self.secret_stores[&slot]
             .get_api_key()
             .map_err(|e| e.to_string())
+    }
+
+    fn endpoint_api_key(&self, id: &str) -> Result<Option<Zeroizing<String>>, String> {
+        (self.endpoint_secret_stores)(id)
+            .and_then(|store| store.get_api_key())
+            .map_err(|e| e.to_string())
+    }
+
+    /// Key for the polisher `cfg` selects; `None` when it has none.
+    fn polisher_api_key(&self, cfg: &AppConfig) -> Result<Option<Zeroizing<String>>, String> {
+        match (cfg.polisher_model, cfg.selected_custom_endpoint()) {
+            (PolisherModel::Custom, Some(endpoint)) => self.endpoint_api_key(&endpoint.id),
+            (PolisherModel::Custom, None) => Ok(None),
+            (model, _) => self.api_key(model.credential_slot()),
+        }
+    }
+
+    /// Refuses `base_url` when the endpoint's stored key belongs to another server.
+    fn check_endpoint_server(
+        &self,
+        cfg: &AppConfig,
+        id: &str,
+        base_url: &str,
+    ) -> Result<(), String> {
+        let saved = cfg
+            .custom_endpoints
+            .iter()
+            .find(|e| e.id == id)
+            .ok_or("커스텀 엔드포인트를 찾을 수 없습니다. 목록을 다시 확인해 주세요.")?;
+        let same_server =
+            validate_custom_base_url(&saved.base_url).ok() == Some(validate_custom_base_url(base_url)?);
+        if !same_server && self.endpoint_api_key(id)?.is_some() {
+            return Err("서버 주소를 변경하려면 먼저 이 엔드포인트의 API 키를 삭제해 주세요.".into());
+        }
+        Ok(())
+    }
+
+    /// Adds the endpoint when `endpoint.id` is empty, otherwise replaces it. A blank `api_key`
+    /// leaves the stored key as it is.
+    fn save_custom_endpoint(
+        &self,
+        endpoint: CustomEndpoint,
+        api_key: &str,
+    ) -> Result<AppConfig, String> {
+        let mut endpoint = endpoint.trimmed();
+        if endpoint.name.is_empty() {
+            return Err("커스텀 엔드포인트 이름을 입력해 주세요.".into());
+        }
+        validate_custom_base_url(&endpoint.base_url)?;
+        if endpoint.model.is_empty() {
+            return Err("모델을 선택하거나 모델명을 직접 입력해 주세요.".into());
+        }
+        let mut current = self
+            .config
+            .lock()
+            .map_err(|_| "설정 잠금 오류".to_string())?;
+        let mut next = current.clone();
+        if endpoint.id.is_empty() {
+            endpoint.id = Uuid::new_v4().to_string();
+            next.selected_custom_endpoint_id
+                .get_or_insert_with(|| endpoint.id.clone());
+            next.custom_endpoints.push(endpoint.clone());
+        } else {
+            self.check_endpoint_server(&current, &endpoint.id, &endpoint.base_url)?;
+            for saved in next.custom_endpoints.iter_mut().filter(|e| e.id == endpoint.id) {
+                *saved = endpoint.clone();
+            }
+        }
+        // The address goes first: a failed save must not leave the new key bound to the old server.
+        let saved = self.config_store.save(&next).map_err(|e| e.to_string())?;
+        if !api_key.trim().is_empty() {
+            let stored = (self.endpoint_secret_stores)(&endpoint.id)
+                .and_then(|store| store.save_api_key(api_key));
+            if let Err(err) = stored {
+                self.config_store
+                    .save(&current)
+                    .map_err(|e| format!("{err} (이전 설정 복구도 실패했습니다: {e})"))?;
+                return Err(err.to_string());
+            }
+        }
+        *current = saved.clone();
+        Ok(saved)
+    }
+
+    /// The key goes first, so a failure never leaves a key without an endpoint to delete it from.
+    fn delete_custom_endpoint(&self, id: &str) -> Result<AppConfig, String> {
+        let mut current = self
+            .config
+            .lock()
+            .map_err(|_| "설정 잠금 오류".to_string())?;
+        (self.endpoint_secret_stores)(id)
+            .and_then(|store| store.delete_api_key())
+            .map_err(|e| e.to_string())?;
+        let mut next = current.clone();
+        next.custom_endpoints.retain(|e| e.id != id);
+        let saved = self.config_store.save(&next).map_err(|e| e.to_string())?;
+        *current = saved.clone();
+        Ok(saved)
+    }
+
+    /// Key for a connection test: the typed one, or the one stored for this exact server.
+    fn connection_test_key(
+        &self,
+        id: Option<&str>,
+        base_url: &str,
+        typed: Zeroizing<String>,
+    ) -> Result<Option<Zeroizing<String>>, String> {
+        if let Some(id) = id {
+            self.check_endpoint_server(&self.current_config(), id, base_url)?;
+            if typed.trim().is_empty() {
+                return self.endpoint_api_key(id);
+            }
+        }
+        Ok(Some(typed))
     }
 
     fn required_api_key(&self, slot: CredentialSlot) -> Result<Zeroizing<String>, String> {
@@ -1076,7 +1199,7 @@ fn prepare_polisher(
     if mode == PolishMode::Raw {
         return Box::new(UnavailablePolisher("교정이 꺼져 있습니다.".to_string()));
     }
-    match state.api_key(cfg.polisher_model.credential_slot()) {
+    match state.polisher_api_key(cfg) {
         Ok(key) => build_polisher(cfg, key),
         Err(msg) => Box::new(UnavailablePolisher(msg)),
     }
@@ -1153,6 +1276,12 @@ fn get_app_snapshot(state: State<'_, AppState>) -> Result<AppSnapshot, String> {
         .find(|k| k.slot == CredentialSlot::Gemini)
         .and_then(|k| k.masked.clone());
     let api_key_configured = api_key_masked.is_some();
+    let mut custom_endpoint_keys = BTreeMap::new();
+    for endpoint in &config.custom_endpoints {
+        if let Some(key) = state.endpoint_api_key(&endpoint.id)? {
+            custom_endpoint_keys.insert(endpoint.id.clone(), mask_api_key(&key));
+        }
+    }
     let setup_issue = state.check_stt_ready(&config).err();
     let hotkey_warning = check_korean_hotkey_warning(&config.hotkey);
     let last_result = state.last_result.lock().ok().and_then(|g| g.clone());
@@ -1194,6 +1323,7 @@ fn get_app_snapshot(state: State<'_, AppState>) -> Result<AppSnapshot, String> {
         api_key_configured,
         api_key_masked,
         api_keys,
+        custom_endpoint_keys,
         setup_issue,
         mic_status: AudioRecorder::check_microphone_status(
             state.current_config().selected_mic_device.as_deref(),
@@ -1243,16 +1373,37 @@ fn get_api_key_statuses(state: State<'_, AppState>) -> Result<Vec<ApiKeyStatus>,
     state.api_key_statuses()
 }
 
-/// Tests the custom server with the stored key, if any, and returns the models it offers.
+#[tauri::command]
+fn save_custom_endpoint(
+    state: State<'_, AppState>,
+    endpoint: CustomEndpoint,
+    api_key: String,
+) -> Result<AppConfig, String> {
+    state.save_custom_endpoint(endpoint, &Zeroizing::new(api_key))
+}
+
+/// Deletes the endpoint together with its stored API key.
+#[tauri::command]
+fn delete_custom_endpoint(state: State<'_, AppState>, id: String) -> Result<AppConfig, String> {
+    state.delete_custom_endpoint(&id)
+}
+
+#[tauri::command]
+fn delete_custom_endpoint_key(state: State<'_, AppState>, id: String) -> Result<(), String> {
+    (state.endpoint_secret_stores)(&id)
+        .and_then(|store| store.delete_api_key())
+        .map_err(|e| e.to_string())
+}
+
+/// Tests a custom server without saving anything and returns the models it offers.
 #[tauri::command]
 async fn list_custom_models(
     state: State<'_, AppState>,
+    id: Option<String>,
     base_url: String,
+    api_key: String,
 ) -> Result<Vec<String>, String> {
-    let api_key = state.api_key(CredentialSlot::CustomPolisher)?;
-    if base_url != state.current_config().custom_polisher_base_url {
-        return Err("서버 주소가 변경되었습니다. 설정을 저장하고 다시 시도해 주세요.".into());
-    }
+    let api_key = state.connection_test_key(id.as_deref(), &base_url, Zeroizing::new(api_key))?;
     providers::list_custom_models(&base_url, api_key)
         .await
         .map_err(|e| e.to_string())
@@ -1384,22 +1535,13 @@ async fn update_config(
 ) -> Result<ConfigUpdateResponse, String> {
     let prev = state.current_config();
     // A settings page opened before an install would otherwise point back at a deleted model.
+    // Endpoints change only through their own commands, which guard the stored keys.
     let sanitized = AppConfig {
         local_model_id: prev.local_model_id.clone(),
-        ..config.sanitized()
-    };
-    if !sanitized.custom_polisher_base_url.is_empty()
-        || sanitized.polisher_model == PolisherModel::Custom && sanitized.polish_mode != PolishMode::Raw
-    {
-        validate_custom_base_url(&sanitized.custom_polisher_base_url)?;
+        custom_endpoints: prev.custom_endpoints.clone(),
+        ..config
     }
-    if sanitized.custom_polisher_base_url != prev.custom_polisher_base_url
-        && state.api_key(CredentialSlot::CustomPolisher)?.is_some()
-        && validate_custom_base_url(&prev.custom_polisher_base_url).ok()
-            != validate_custom_base_url(&sanitized.custom_polisher_base_url).ok()
-    {
-        return Err("서버 주소를 변경하려면 먼저 기존 커스텀 API 키를 삭제해 주세요.".into());
-    }
+    .sanitized();
     let hotkey_changed =
         sanitized.hotkey != prev.hotkey || sanitized.trigger_mode != prev.trigger_mode;
     let sync_changed = sanitized.sync_enabled != prev.sync_enabled
@@ -1815,6 +1957,9 @@ pub fn run() {
             save_provider_api_key,
             delete_provider_api_key,
             get_api_key_statuses,
+            save_custom_endpoint,
+            delete_custom_endpoint,
+            delete_custom_endpoint_key,
             list_custom_models,
             list_local_models,
             install_local_model,
@@ -1854,6 +1999,9 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::providers::common::test_support::{
+        spawn_mock_server, MockResponse, RecordedHttpRequest,
+    };
     use tempfile::tempdir;
 
     #[test]
@@ -1884,6 +2032,15 @@ mod tests {
                     (slot, store)
                 })
                 .collect(),
+            endpoint_secret_stores: {
+                let stores = Mutex::new(HashMap::<String, Arc<dyn SecretStore>>::new());
+                Box::new(move |id| {
+                    WindowsCredentialStore::for_custom_endpoint(id)?;
+                    Ok(Arc::clone(stores.lock().unwrap().entry(id.into()).or_insert_with(
+                        || Arc::new(crate::storage::MemorySecretStore::new()),
+                    )))
+                })
+            },
             sync_token_store: Arc::new(crate::storage::MemorySecretStore::new()),
             dictionary_store: DictionaryStore::new(dir.join("dictionary.json")),
             usage_history_store: UsageHistoryStore::new(dir.to_path_buf()),
@@ -2016,7 +2173,8 @@ mod tests {
 
         let custom = |url: &str| AppConfig {
             polisher_model: PolisherModel::Custom,
-            custom_polisher_base_url: url.into(),
+            custom_endpoints: vec![endpoint("a", url)],
+            selected_custom_endpoint_id: Some("a".into()),
             calls_per_minute_limit: 60,
             ..AppConfig::default()
         };
@@ -2027,6 +2185,140 @@ mod tests {
         *state.budget_write_failed.lock().unwrap() = Some("disk full".into());
         assert!(ask(&custom("http://localhost:11434/v1"), PolishMode::Light, 0.0).is_ok());
         assert!(ask(&paid, PolishMode::Raw, 0.0).is_ok());
+    }
+
+    fn endpoint(id: &str, base_url: &str) -> CustomEndpoint {
+        CustomEndpoint {
+            id: id.into(),
+            name: "내 Ollama".into(),
+            base_url: base_url.into(),
+            model: "qwen3:8b".into(),
+        }
+    }
+
+    #[test]
+    fn custom_endpoints_can_be_added_edited_and_deleted_with_their_keys() {
+        let dir = tempdir().expect("tempdir");
+        let state = test_state(dir.path(), &AppConfig::default());
+        let key = |id: &str| state.endpoint_api_key(id).unwrap().map(|k| k.to_string());
+
+        let blank_name = CustomEndpoint {
+            name: "  ".into(),
+            ..endpoint("", "http://localhost:11434")
+        };
+        assert!(state.save_custom_endpoint(blank_name, "").is_err());
+        assert!(state
+            .save_custom_endpoint(endpoint("", "http://llm.example.com/v1"), "")
+            .is_err());
+        assert!(state
+            .save_custom_endpoint(endpoint("missing", "http://localhost:11434"), "")
+            .is_err());
+
+        let first = state
+            .save_custom_endpoint(endpoint("", "http://localhost:11434/v1/"), "")
+            .unwrap()
+            .custom_endpoints[0]
+            .clone();
+        let cfg = state
+            .save_custom_endpoint(endpoint("", "https://a.example.com/v1"), "sk-fake-a")
+            .unwrap();
+        let second = cfg.custom_endpoints[1].clone();
+        assert_eq!(first.base_url, "http://localhost:11434/v1");
+        assert_ne!(first.id, second.id);
+        assert_eq!(cfg.selected_custom_endpoint_id.as_ref(), Some(&first.id));
+        assert_eq!(key(&first.id), None);
+        assert_eq!(key(&second.id).as_deref(), Some("sk-fake-a"));
+
+        let renamed = CustomEndpoint {
+            name: "OpenRouter".into(),
+            ..second.clone()
+        };
+        let cfg = state.save_custom_endpoint(renamed.clone(), "").unwrap();
+        assert_eq!(cfg.custom_endpoints, vec![first.clone(), renamed]);
+        assert_eq!(key(&second.id).as_deref(), Some("sk-fake-a"));
+
+        state.delete_custom_endpoint(&second.id).unwrap();
+        assert_eq!(key(&second.id), None);
+        let cfg = state.delete_custom_endpoint(&first.id).unwrap();
+        assert!(cfg.custom_endpoints.is_empty());
+        assert_eq!(cfg.selected_custom_endpoint_id, None);
+        assert_eq!(state.config_store.load().unwrap(), cfg);
+    }
+
+    #[test]
+    fn a_stored_endpoint_key_never_follows_a_changed_server() {
+        let dir = tempdir().expect("tempdir");
+        let state = test_state(dir.path(), &AppConfig::default());
+        let saved = state
+            .save_custom_endpoint(endpoint("", "https://a.example.com"), "sk-fake-a")
+            .unwrap()
+            .custom_endpoints[0]
+            .clone();
+        let test_key = |id, url: &str, typed: &str| {
+            state
+                .connection_test_key(id, url, Zeroizing::new(typed.into()))
+                .map(|k| k.map(|k| k.to_string()).unwrap_or_default())
+        };
+        let id = Some(saved.id.as_str());
+        // A bare host and its /v1 root are the same server.
+        assert_eq!(test_key(id, "https://a.example.com/v1", "").unwrap(), "sk-fake-a");
+        assert_eq!(test_key(id, "https://a.example.com", "sk-new").unwrap(), "sk-new");
+        assert!(test_key(id, "https://b.example.com/v1", "").is_err());
+        assert_eq!(test_key(None, "https://b.example.com/v1", "").unwrap(), "");
+
+        let moved = endpoint(&saved.id, "https://b.example.com/v1");
+        assert!(state.save_custom_endpoint(moved.clone(), "sk-fake-b").is_err());
+        assert_eq!(state.current_config().custom_endpoints, vec![saved.clone()]);
+        (state.endpoint_secret_stores)(&saved.id)
+            .unwrap()
+            .delete_api_key()
+            .unwrap();
+        let cfg = state.save_custom_endpoint(moved.clone(), "sk-fake-b").unwrap();
+        assert_eq!(cfg.custom_endpoints, vec![moved]);
+        assert_eq!(test_key(id, "https://b.example.com/v1", "").unwrap(), "sk-fake-b");
+    }
+
+    #[tokio::test]
+    async fn polishing_uses_the_selected_endpoint_and_its_own_key() {
+        let reply = |_: &RecordedHttpRequest, _: &str| {
+            MockResponse::json(200, r#"{"choices":[{"message":{"content":"교정"}}]}"#.to_string())
+        };
+        let (url_a, reqs_a) = spawn_mock_server(reply).await;
+        let (url_b, reqs_b) = spawn_mock_server(reply).await;
+        let dir = tempdir().expect("tempdir");
+        let state = test_state(dir.path(), &AppConfig::default());
+        state
+            .save_custom_endpoint(endpoint("", &url_a), "sk-fake-a")
+            .unwrap();
+        let second = CustomEndpoint {
+            model: "model-b".into(),
+            ..endpoint("", &url_b)
+        };
+        let mut cfg = state.save_custom_endpoint(second, "sk-fake-b").unwrap();
+        cfg.polisher_model = PolisherModel::Custom;
+        cfg.selected_custom_endpoint_id = Some(cfg.custom_endpoints[1].id.clone());
+        let request = || crate::providers::PolishRequest {
+            raw_text: "원문".into(),
+            mode: PolishMode::Light,
+            model: PolisherModel::Custom,
+            app_context: None,
+            custom_vocabulary: vec![],
+        };
+        prepare_polisher(&state, &cfg, PolishMode::Light)
+            .polish(request())
+            .await
+            .expect("polish");
+        assert!(reqs_a.lock().unwrap().is_empty());
+        let req = reqs_b.lock().unwrap().pop().unwrap();
+        assert_eq!(req.headers["authorization"], "Bearer sk-fake-b");
+        assert!(req.body.contains("\"model-b\""));
+
+        cfg.selected_custom_endpoint_id = None;
+        let err = prepare_polisher(&state, &cfg, PolishMode::Light)
+            .polish(request())
+            .await
+            .expect_err("nothing selected");
+        assert!(matches!(err, ProviderError::Setup(msg) if msg.contains("API 연결")));
     }
 
     #[tokio::test]

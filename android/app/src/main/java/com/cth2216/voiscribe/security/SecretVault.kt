@@ -6,6 +6,7 @@ import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import com.cth2216.voiscribe.storage.CustomEndpoint
 import javax.crypto.AEADBadTagException
 import kotlinx.coroutines.flow.first
 import kotlinx.serialization.Serializable
@@ -30,6 +31,8 @@ enum class ApiKeySlot(val id: String) {
     OPENAI("openai"),
     GROQ("groq"),
     ANTHROPIC("anthropic"),
+
+    /** Key of the migrated `legacy-custom` profile; other profiles have slots of their own. */
     CUSTOM_POLISHER("custom_polisher");
 
     val prefKey get() = stringPreferencesKey("enc_${id}_api_key")
@@ -40,6 +43,10 @@ interface SecretVault {
     suspend fun saveApiKey(slot: ApiKeySlot, apiKey: String)
     suspend fun getApiKey(slot: ApiKeySlot): String?
     suspend fun clearApiKey(slot: ApiKeySlot)
+
+    /** One slot and AAD per custom endpoint. A blank [apiKey] deletes the key. */
+    suspend fun saveCustomEndpointKey(endpointId: String, apiKey: String)
+    suspend fun getCustomEndpointKey(endpointId: String): String?
 
     suspend fun saveGeminiApiKey(apiKey: String)
     suspend fun getGeminiApiKey(): String?
@@ -52,6 +59,12 @@ interface SecretVault {
     suspend fun savePairingRecord(record: StoredPairingRecord)
     suspend fun getPairingRecord(): StoredPairingRecord?
     suspend fun clearPairingRecord()
+}
+
+/** Slot name of a custom endpoint's key, or null for the migrated profile, which keeps [ApiKeySlot.CUSTOM_POLISHER]. */
+private fun customEndpointSlot(endpointId: String): String? {
+    require(CustomEndpoint.isSafeId(endpointId)) { "커스텀 엔드포인트 ID가 올바르지 않습니다." }
+    return if (endpointId == CustomEndpoint.LEGACY_ID) null else "api_key_custom_endpoint_$endpointId"
 }
 
 /**
@@ -88,6 +101,25 @@ class DataStoreSecretVault(
 
     override suspend fun clearApiKey(slot: ApiKeySlot) {
         dataStore.edit { it.remove(slot.prefKey) }
+    }
+
+    override suspend fun saveCustomEndpointKey(endpointId: String, apiKey: String) {
+        val slot = customEndpointSlot(endpointId) ?: return saveApiKey(ApiKeySlot.CUSTOM_POLISHER, apiKey)
+        val trimmed = apiKey.trim()
+        val prefKey = stringPreferencesKey("enc_$slot")
+        if (trimmed.isEmpty()) {
+            dataStore.edit { it.remove(prefKey) }
+            return
+        }
+        val encrypted = crypto.encrypt(trimmed, slot.toByteArray(Charsets.UTF_8))
+        dataStore.edit { it[prefKey] = encrypted }
+    }
+
+    override suspend fun getCustomEndpointKey(endpointId: String): String? {
+        val slot = customEndpointSlot(endpointId) ?: return getApiKey(ApiKeySlot.CUSTOM_POLISHER)
+        val encrypted = dataStore.data.first()[stringPreferencesKey("enc_$slot")] ?: return null
+        return runCatching { crypto.decrypt(encrypted, slot.toByteArray(Charsets.UTF_8)) }
+            .getOrNull()?.takeIf { it.isNotBlank() }
     }
 
     override suspend fun saveGeminiApiKey(apiKey: String) {
@@ -218,6 +250,23 @@ class InMemoryEncryptedSecretVault(
 
     override suspend fun clearApiKey(slot: ApiKeySlot) {
         store.remove(slot.id)
+    }
+
+    override suspend fun saveCustomEndpointKey(endpointId: String, apiKey: String) {
+        val slot = customEndpointSlot(endpointId) ?: return saveApiKey(ApiKeySlot.CUSTOM_POLISHER, apiKey)
+        val trimmed = apiKey.trim()
+        if (trimmed.isEmpty()) {
+            store.remove(slot)
+        } else {
+            store[slot] = crypto.encrypt(trimmed, slot.toByteArray(Charsets.UTF_8))
+        }
+    }
+
+    override suspend fun getCustomEndpointKey(endpointId: String): String? {
+        val slot = customEndpointSlot(endpointId) ?: return getApiKey(ApiKeySlot.CUSTOM_POLISHER)
+        val enc = store[slot] ?: return null
+        return runCatching { crypto.decrypt(enc, slot.toByteArray(Charsets.UTF_8)) }
+            .getOrNull()?.takeIf { it.isNotBlank() }
     }
 
     override suspend fun saveGeminiApiKey(apiKey: String) {

@@ -25,6 +25,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
@@ -69,6 +70,7 @@ import com.cth2216.voiscribe.overlay.OverlayCoordinator
 import com.cth2216.voiscribe.providers.ProviderFactory
 import com.cth2216.voiscribe.providers.local.ModelDownloadState
 import com.cth2216.voiscribe.security.ApiKeySlot
+import com.cth2216.voiscribe.storage.CustomEndpoint
 import com.cth2216.voiscribe.storage.DictionaryImportMode
 import com.cth2216.voiscribe.storage.OpenAiSttModel
 import com.cth2216.voiscribe.storage.OverlayDisplayMode
@@ -177,7 +179,9 @@ private fun formatPolishSummary(state: MainUiSnapshot): String {
         PolisherProviderKind.GEMINI -> "Gemini · ${model.modelId}"
         PolisherProviderKind.OPENAI -> "OpenAI · ${model.modelId}"
         PolisherProviderKind.ANTHROPIC -> "Claude · ${model.modelId}"
-        PolisherProviderKind.CUSTOM -> "커스텀 · ${state.settings.customPolisherModel.ifBlank { "미설정" }}"
+        PolisherProviderKind.CUSTOM ->
+            state.settings.selectedCustomEndpoint?.let { "${it.name} · ${it.model.ifBlank { "모델 미설정" }}" }
+                ?: "커스텀 · 미설정"
     }
 }
 
@@ -1113,7 +1117,7 @@ private fun PolishingSettingsSection(
                         }
                     }
 
-                    PolisherProviderKind.entries.forEach { provider ->
+                    PolisherProviderKind.entries.filter { it != PolisherProviderKind.CUSTOM }.forEach { provider ->
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -1136,10 +1140,50 @@ private fun PolishingSettingsSection(
                         }
                     }
 
+                    val activeEndpoint = state.settings.selectedCustomEndpoint
+                        .takeIf { activeProvider == PolisherProviderKind.CUSTOM }
+                    state.settings.customEndpoints.forEach { endpoint ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { vm.selectCustomEndpoint(endpoint.id) },
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            RadioButton(
+                                selected = activeEndpoint?.id == endpoint.id,
+                                onClick = { vm.selectCustomEndpoint(endpoint.id) },
+                            )
+                            Column {
+                                Text(endpoint.name, style = MaterialTheme.typography.bodyMedium)
+                                Text(
+                                    text = "${endpoint.model.ifBlank { "모델 미설정" }} · ${endpoint.baseUrl}",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                        }
+                    }
+                    if (state.settings.customEndpoints.isEmpty()) {
+                        Text(
+                            text = "Ollama 등 다른 서버를 쓰려면 API 연결 탭에서 커스텀 엔드포인트를 추가해 주세요.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+
                     HorizontalDivider()
 
                     if (activeProvider == PolisherProviderKind.CUSTOM) {
-                        CustomEndpointFields(state, vm)
+                        if (activeEndpoint == null) {
+                            Text(
+                                text = "사용할 커스텀 엔드포인트가 선택되지 않아 전사 원문을 그대로 입력합니다.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.error,
+                            )
+                        }
+                        TextButton(onClick = onGoToApiConnection) {
+                            Text("API 연결에서 커스텀 엔드포인트 관리 →")
+                        }
                     } else {
                         Text("교정 모델", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
                         PolisherModel.entries
@@ -1176,31 +1220,124 @@ private fun PolishingSettingsSection(
     }
 }
 
-/** Address, optional key, connection test and model choice for the custom server; shared by two settings pages. */
+/** Saved custom endpoints with their edit form; a new endpoint is edited with an empty ID. */
 @Composable
-private fun CustomEndpointFields(state: MainUiSnapshot, vm: MainViewModel) {
+private fun CustomEndpointsSection(state: MainUiSnapshot, vm: MainViewModel) {
+    var editing by remember { mutableStateOf<CustomEndpoint?>(null) }
+    var deleting by remember { mutableStateOf<CustomEndpoint?>(null) }
     val connection by vm.customConnection.collectAsState()
-    val savedUrl = state.settings.customPolisherBaseUrl
-    val savedModel = state.settings.customPolisherModel
-    val maskedKey = state.maskedApiKeys[ApiKeySlot.CUSTOM_POLISHER]
-    var baseUrl by remember(savedUrl) { mutableStateOf(savedUrl) }
-    var keyInput by remember(maskedKey) { mutableStateOf("") }
+    val openForm = { endpoint: CustomEndpoint ->
+        vm.resetCustomConnection()
+        editing = endpoint
+    }
+
+    Text("커스텀 엔드포인트 (OpenAI 호환)", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+    Text(
+        text = "문장 교정에 쓸 Ollama, OpenRouter 등의 서버를 이름을 붙여 여러 개 등록할 수 있습니다.",
+        style = MaterialTheme.typography.bodySmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+    )
+    state.settings.customEndpoints.forEach { endpoint ->
+        val hasKey = endpoint.id in state.maskedEndpointKeys
+        Card(modifier = Modifier.fillMaxWidth()) {
+            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = endpoint.name,
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Text(
+                        text = if (hasKey) "키 저장됨" else "키 없음",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = if (hasKey) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                Text(endpoint.baseUrl, style = MaterialTheme.typography.bodySmall)
+                Text("모델: ${endpoint.model.ifBlank { "미설정" }}", style = MaterialTheme.typography.bodySmall)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(onClick = { openForm(endpoint) }, enabled = !connection.busy) { Text("수정") }
+                    OutlinedButton(
+                        onClick = { deleting = endpoint },
+                        enabled = !connection.busy,
+                        colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error),
+                    ) {
+                        Text("삭제")
+                    }
+                }
+                if (editing?.id == endpoint.id) {
+                    HorizontalDivider()
+                    CustomEndpointForm(endpoint, state.maskedEndpointKeys[endpoint.id], vm) { editing = null }
+                }
+            }
+        }
+    }
+    if (editing?.id == "") {
+        Card(modifier = Modifier.fillMaxWidth()) {
+            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                CustomEndpointForm(CustomEndpoint("", "", "", ""), null, vm) { editing = null }
+            }
+        }
+    } else {
+        OutlinedButton(
+            onClick = { openForm(CustomEndpoint("", "", "", "")) },
+            enabled = !connection.busy,
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Text("+ 커스텀 엔드포인트 추가")
+        }
+    }
+
+    deleting?.let { endpoint ->
+        AlertDialog(
+            onDismissRequest = { deleting = null },
+            text = { Text("'${endpoint.name}' 엔드포인트와 저장된 API 키를 삭제하시겠습니까?") },
+            confirmButton = {
+                TextButton(onClick = {
+                    if (editing?.id == endpoint.id) editing = null
+                    deleting = null
+                    vm.deleteCustomEndpoint(endpoint)
+                }) {
+                    Text("삭제", color = MaterialTheme.colorScheme.error)
+                }
+            },
+            dismissButton = { TextButton(onClick = { deleting = null }) { Text("취소") } },
+        )
+    }
+}
+
+@Composable
+private fun CustomEndpointForm(initial: CustomEndpoint, maskedKey: String?, vm: MainViewModel, onClose: () -> Unit) {
+    val connection by vm.customConnection.collectAsState()
+    var name by remember { mutableStateOf(initial.name) }
+    var baseUrl by remember { mutableStateOf(initial.baseUrl) }
+    var keyInput by remember { mutableStateOf("") }
+    var model by remember { mutableStateOf(initial.model) }
     var menuOpen by remember { mutableStateOf(false) }
     var manualEntry by remember { mutableStateOf(false) }
-    var manualModel by remember(savedModel) { mutableStateOf(savedModel) }
     val current = connection.takeIf { it.baseUrl == baseUrl.trim() }
     val models = current?.models.orEmpty()
 
-    Text("커스텀 (OpenAI 호환)", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
-    Text(
-        text = "문장 교정 · Ollama, LM Studio 등. 경로를 생략하면 /v1을 사용합니다. 외부 서버는 https://만 허용되며, 로컬(localhost/127.0.0.1) 및 Tailscale 서버는 HTTP를 허용합니다.",
-        style = MaterialTheme.typography.bodySmall,
-        color = MaterialTheme.colorScheme.onSurfaceVariant,
+    OutlinedTextField(
+        value = name,
+        onValueChange = { name = it.take(60) },
+        label = { Text("이름 (예: 내 Ollama)") },
+        enabled = !connection.busy,
+        modifier = Modifier.fillMaxWidth(),
+        singleLine = true,
     )
     OutlinedTextField(
         value = baseUrl,
         onValueChange = { baseUrl = it },
         label = { Text("Base URL (예: http://100.x.x.x:11434/v1)") },
+        supportingText = {
+            Text("외부 서버는 https://만 허용되며, 로컬(localhost/127.0.0.1) 및 Tailscale 서버는 HTTP를 허용합니다. 경로를 생략하면 /v1을 사용합니다.")
+        },
         enabled = !connection.busy,
         modifier = Modifier.fillMaxWidth(),
         singleLine = true,
@@ -1215,58 +1352,42 @@ private fun CustomEndpointFields(state: MainUiSnapshot, vm: MainViewModel) {
         modifier = Modifier.fillMaxWidth(),
         singleLine = true,
     )
-    Button(
-        onClick = { vm.saveCustomConnection(baseUrl, keyInput, loadModels = true) },
+    if (maskedKey != null) {
+        OutlinedButton(
+            onClick = { vm.deleteCustomEndpointKey(initial.id, baseUrl) },
+            enabled = !connection.busy,
+            colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error),
+        ) {
+            Text("키 삭제")
+        }
+    }
+    OutlinedButton(
+        onClick = { vm.testCustomEndpoint(initial.id, baseUrl, keyInput) },
         enabled = !connection.busy && baseUrl.isNotBlank(),
         modifier = Modifier.fillMaxWidth(),
     ) {
-        Text(if (connection.busy) "연결 확인 중…" else "연결 테스트 · 모델 불러오기")
-    }
-    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        OutlinedButton(
-            onClick = { vm.saveCustomConnection(baseUrl, keyInput, loadModels = false) },
-            enabled = !connection.busy && (baseUrl.trim() != savedUrl || keyInput.isNotBlank()),
-        ) {
-            Text("저장만 하기")
-        }
-        if (maskedKey != null) {
-            OutlinedButton(
-                onClick = { vm.saveProviderApiKey(ApiKeySlot.CUSTOM_POLISHER, "") },
-                enabled = !connection.busy,
-                colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error),
-            ) {
-                Text("키 삭제")
-            }
-        }
-    }
-    current?.message?.let { message ->
-        Text(
-            text = message,
-            style = MaterialTheme.typography.bodySmall,
-            color = if (current.isError) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,
-        )
+        Text(if (connection.busy) "처리 중…" else "연결 테스트 · 모델 불러오기")
     }
 
-    HorizontalDivider()
     Text("교정 모델", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
     if (models.isEmpty()) {
         Text(
-            text = if (savedModel.isBlank()) "연결 테스트를 하면 여기에서 모델을 고를 수 있습니다." else "선택됨: $savedModel",
+            text = if (model.isBlank()) "연결 테스트를 하면 여기에서 모델을 고를 수 있습니다." else "선택됨: $model",
             style = MaterialTheme.typography.bodyMedium,
         )
     } else {
         Box {
             OutlinedButton(onClick = { menuOpen = true }, modifier = Modifier.fillMaxWidth()) {
-                Text("${savedModel.ifBlank { "모델 선택" }} ▾", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text("${model.ifBlank { "모델 선택" }} ▾", maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
             DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
-                models.forEach { model ->
+                models.forEach { id ->
                     DropdownMenuItem(
-                        text = { Text(model) },
-                        leadingIcon = { RadioButton(selected = model == savedModel, onClick = null) },
+                        text = { Text(id) },
+                        leadingIcon = { RadioButton(selected = id == model, onClick = null) },
                         onClick = {
                             menuOpen = false
-                            vm.selectCustomModel(model)
+                            model = id
                         },
                     )
                 }
@@ -1278,19 +1399,29 @@ private fun CustomEndpointFields(state: MainUiSnapshot, vm: MainViewModel) {
     }
     if (manualEntry) {
         OutlinedTextField(
-            value = manualModel,
-            onValueChange = { manualModel = it },
+            value = model,
+            onValueChange = { model = it },
             label = { Text("모델명 (예: qwen3:8b)") },
+            enabled = !connection.busy,
             modifier = Modifier.fillMaxWidth(),
             singleLine = true,
         )
+    }
+    current?.message?.let { message ->
+        Text(
+            text = message,
+            style = MaterialTheme.typography.bodySmall,
+            color = if (current.isError) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,
+        )
+    }
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         Button(
-            onClick = { vm.saveCustomConnection(baseUrl, keyInput, loadModels = false, manualModel = manualModel) },
-            enabled = !connection.busy && baseUrl.isNotBlank() && manualModel.isNotBlank() &&
-                (manualModel.trim() != savedModel || baseUrl.trim() != savedUrl || keyInput.isNotBlank()),
+            onClick = { vm.saveCustomEndpoint(CustomEndpoint(initial.id, name, baseUrl, model), keyInput, onClose) },
+            enabled = !connection.busy && name.isNotBlank() && baseUrl.isNotBlank() && model.isNotBlank(),
         ) {
-            Text("서버 설정과 모델명 저장")
+            Text("저장")
         }
+        OutlinedButton(onClick = onClose, enabled = !connection.busy) { Text("취소") }
     }
 }
 
@@ -1384,11 +1515,7 @@ private fun ApiConnectionSettingsSection(
             }
         }
 
-        Card(modifier = Modifier.fillMaxWidth()) {
-            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                CustomEndpointFields(state, vm)
-            }
-        }
+        CustomEndpointsSection(state, vm)
 
         Card(modifier = Modifier.fillMaxWidth()) {
             Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {

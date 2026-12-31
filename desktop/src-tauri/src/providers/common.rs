@@ -174,7 +174,7 @@ pub(super) fn extract_usage_metadata(body: &Value) -> TokenUsage {
 }
 
 #[cfg(test)]
-pub(super) mod test_support {
+pub(crate) mod test_support {
     use std::collections::HashMap;
     use std::sync::{Arc, Mutex};
 

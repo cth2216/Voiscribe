@@ -3,6 +3,7 @@ use std::sync::RwLock;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
+use super::config::{is_safe_endpoint_id, LEGACY_CUSTOM_ENDPOINT_ID};
 use super::StorageError;
 
 pub const CREDENTIAL_SERVICE: &str = "com.cth2216.voiscribe";
@@ -17,6 +18,7 @@ pub enum CredentialSlot {
     OpenAi,
     Groq,
     Anthropic,
+    /// Key of the migrated `legacy-custom` profile; other profiles use `for_custom_endpoint`.
     CustomPolisher,
 }
 
@@ -121,6 +123,21 @@ impl WindowsCredentialStore {
         Self {
             target_name: format!("{CREDENTIAL_SERVICE}/{}", slot.key_name()),
         }
+    }
+
+    pub fn for_custom_endpoint(id: &str) -> Result<Self, StorageError> {
+        if !is_safe_endpoint_id(id) {
+            return Err(StorageError::Credential(
+                "커스텀 엔드포인트 ID가 올바르지 않습니다.".into(),
+            ));
+        }
+        // The migrated profile keeps its original credential, so no key has to be moved.
+        if id == LEGACY_CUSTOM_ENDPOINT_ID {
+            return Ok(Self::for_slot(CredentialSlot::CustomPolisher));
+        }
+        Ok(Self {
+            target_name: format!("{CREDENTIAL_SERVICE}/custom_endpoint_{id}"),
+        })
     }
 
     pub fn for_sync_token() -> Self {
@@ -302,6 +319,24 @@ mod tests {
             .map(|s| WindowsCredentialStore::for_slot(*s).target_name().to_string())
             .collect();
         assert_eq!(targets.len(), CredentialSlot::ALL.len());
+    }
+
+    #[test]
+    fn custom_endpoints_have_their_own_targets_and_reject_unsafe_ids() {
+        let target = |id: &str| {
+            WindowsCredentialStore::for_custom_endpoint(id).map(|s| s.target_name().to_string())
+        };
+        assert_eq!(
+            target("groq-llm").unwrap(),
+            "com.cth2216.voiscribe/custom_endpoint_groq-llm"
+        );
+        assert_eq!(
+            target("legacy-custom").unwrap(),
+            "com.cth2216.voiscribe/custom_polisher_api_key"
+        );
+        for id in ["", "../gemini_api_key", "A", "a b", "한글"] {
+            assert!(target(id).is_err(), "{id}");
+        }
     }
 
     #[test]

@@ -18,6 +18,8 @@ import java.util.UUID
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
 
 private val Context.settingsDataStore: DataStore<Preferences> by preferencesDataStore(
     name = "voiscribe_settings",
@@ -28,6 +30,7 @@ private val Context.settingsDataStore: DataStore<Preferences> by preferencesData
                 (DataStoreSecretVault.KEY_GEMINI_API_KEY in vault) to
                     (DataStoreSecretVault.KEY_TAILSCALE_PAIRING_CONFIG in vault)
             },
+            CustomEndpointsMigration(),
         )
     },
 )
@@ -62,6 +65,27 @@ class V2SettingsMigration(
     override suspend fun cleanUp() = Unit
 }
 
+/** Turns the former single custom server into the first profile. Its API key stays in its original vault slot. */
+class CustomEndpointsMigration : DataMigration<Preferences> {
+    override suspend fun shouldMigrate(currentData: Preferences): Boolean =
+        SettingsRepository.KEY_CUSTOM_POLISHER_BASE_URL in currentData ||
+            SettingsRepository.KEY_CUSTOM_POLISHER_MODEL in currentData
+
+    override suspend fun migrate(currentData: Preferences): Preferences {
+        val prefs = currentData.toMutablePreferences()
+        val baseUrl = prefs.remove(SettingsRepository.KEY_CUSTOM_POLISHER_BASE_URL).orEmpty().trim()
+        val model = prefs.remove(SettingsRepository.KEY_CUSTOM_POLISHER_MODEL).orEmpty().trim()
+        if (baseUrl.isNotEmpty() && SettingsRepository.customEndpoints(prefs).isEmpty()) {
+            val legacy = CustomEndpoint(CustomEndpoint.LEGACY_ID, "커스텀", baseUrl, model)
+            prefs[SettingsRepository.KEY_CUSTOM_ENDPOINTS] = Json.encodeToString(listOf(legacy))
+            prefs[SettingsRepository.KEY_SELECTED_CUSTOM_ENDPOINT_ID] = legacy.id
+        }
+        return prefs.toPreferences()
+    }
+
+    override suspend fun cleanUp() = Unit
+}
+
 class SettingsRepository(private val dataStore: DataStore<Preferences>) {
 
     constructor(context: Context) : this(context.applicationContext.settingsDataStore)
@@ -75,8 +99,8 @@ class SettingsRepository(private val dataStore: DataStore<Preferences>) {
             sttBackend = SttBackend.fromId(prefs[KEY_STT_BACKEND]),
             localModelId = prefs[KEY_LOCAL_MODEL_ID] ?: "tinyasr-ko",
             openAiSttModel = OpenAiSttModel.fromId(prefs[KEY_OPENAI_STT_MODEL]),
-            customPolisherBaseUrl = prefs[KEY_CUSTOM_POLISHER_BASE_URL].orEmpty(),
-            customPolisherModel = prefs[KEY_CUSTOM_POLISHER_MODEL].orEmpty(),
+            customEndpoints = customEndpoints(prefs),
+            selectedCustomEndpointId = prefs[KEY_SELECTED_CUSTOM_ENDPOINT_ID],
             syncEnabled = prefs[KEY_SYNC_ENABLED] ?: false,
             maxCallsPerMinute = (prefs[KEY_MAX_CALLS_PER_MINUTE] ?: 10).coerceIn(1, 120),
             maxCallsPerDay = (prefs[KEY_MAX_CALLS_PER_DAY] ?: 200).coerceIn(1, 5000),
@@ -122,10 +146,34 @@ class SettingsRepository(private val dataStore: DataStore<Preferences>) {
         dataStore.edit { it[KEY_OPENAI_STT_MODEL] = model.modelId }
     }
 
-    suspend fun updateCustomPolisher(baseUrl: String, model: String) {
+    /** Replaces the endpoint with the same ID or appends it. The first one added becomes the selected one. */
+    suspend fun saveCustomEndpoint(endpoint: CustomEndpoint) {
+        require(CustomEndpoint.isSafeId(endpoint.id))
+        dataStore.edit { prefs ->
+            val saved = customEndpoints(prefs)
+            val next = if (saved.any { it.id == endpoint.id }) {
+                saved.map { if (it.id == endpoint.id) endpoint else it }
+            } else {
+                saved + endpoint
+            }
+            prefs[KEY_CUSTOM_ENDPOINTS] = Json.encodeToString(next)
+            if (KEY_SELECTED_CUSTOM_ENDPOINT_ID !in prefs) prefs[KEY_SELECTED_CUSTOM_ENDPOINT_ID] = endpoint.id
+        }
+    }
+
+    /** Use `CustomEndpointManager.delete`, which also deletes the API key. */
+    suspend fun deleteCustomEndpoint(id: String) {
+        dataStore.edit { prefs ->
+            prefs[KEY_CUSTOM_ENDPOINTS] = Json.encodeToString(customEndpoints(prefs).filter { it.id != id })
+            if (prefs[KEY_SELECTED_CUSTOM_ENDPOINT_ID] == id) prefs.remove(KEY_SELECTED_CUSTOM_ENDPOINT_ID)
+        }
+    }
+
+    /** Makes the endpoint the active polisher. */
+    suspend fun selectCustomEndpoint(id: String) {
         dataStore.edit {
-            it[KEY_CUSTOM_POLISHER_BASE_URL] = baseUrl.trim()
-            it[KEY_CUSTOM_POLISHER_MODEL] = model.trim()
+            it[KEY_SELECTED_CUSTOM_ENDPOINT_ID] = id
+            it[KEY_SELECTED_MODEL] = PolisherModel.CUSTOM.modelId
         }
     }
 
@@ -221,8 +269,11 @@ class SettingsRepository(private val dataStore: DataStore<Preferences>) {
         internal val KEY_STT_BACKEND = stringPreferencesKey("stt_backend")
         private val KEY_LOCAL_MODEL_ID = stringPreferencesKey("local_model_id")
         private val KEY_OPENAI_STT_MODEL = stringPreferencesKey("openai_stt_model")
-        private val KEY_CUSTOM_POLISHER_BASE_URL = stringPreferencesKey("custom_polisher_base_url")
-        private val KEY_CUSTOM_POLISHER_MODEL = stringPreferencesKey("custom_polisher_model")
+        /** Written by earlier v2 builds; read only by [CustomEndpointsMigration]. */
+        internal val KEY_CUSTOM_POLISHER_BASE_URL = stringPreferencesKey("custom_polisher_base_url")
+        internal val KEY_CUSTOM_POLISHER_MODEL = stringPreferencesKey("custom_polisher_model")
+        internal val KEY_CUSTOM_ENDPOINTS = stringPreferencesKey("custom_endpoints")
+        internal val KEY_SELECTED_CUSTOM_ENDPOINT_ID = stringPreferencesKey("selected_custom_endpoint_id")
         internal val KEY_SYNC_ENABLED = booleanPreferencesKey("sync_enabled")
         private val KEY_MAX_CALLS_PER_MINUTE = intPreferencesKey("max_calls_per_minute")
         private val KEY_MAX_CALLS_PER_DAY = intPreferencesKey("max_calls_per_day")
@@ -246,5 +297,11 @@ class SettingsRepository(private val dataStore: DataStore<Preferences>) {
         private val KEY_ONBOARDING_COMPLETED = booleanPreferencesKey("onboarding_completed")
         private val KEY_OVERLAY_X = intPreferencesKey("overlay_x")
         private val KEY_OVERLAY_Y = intPreferencesKey("overlay_y")
+
+        internal fun customEndpoints(prefs: Preferences): List<CustomEndpoint> =
+            prefs[KEY_CUSTOM_ENDPOINTS]
+                ?.let { runCatching { Json.decodeFromString<List<CustomEndpoint>>(it) }.getOrNull() }
+                .orEmpty()
+                .filter { CustomEndpoint.isSafeId(it.id) }
     }
 }

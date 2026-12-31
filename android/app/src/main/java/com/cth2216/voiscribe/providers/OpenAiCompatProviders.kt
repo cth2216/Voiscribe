@@ -127,7 +127,7 @@ class OpenAiCompatibleSttProvider(
 }
 
 /** URL policy for the user-supplied OpenAI-compatible server. */
-object CustomEndpoint {
+object CustomServerUrl {
     private val IPV4 = Regex("""(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})""")
 
     /** localhost, 127.0.0.1 or a Tailscale CGNAT (100.64.0.0/10) address literal. */
@@ -166,10 +166,10 @@ suspend fun fetchCustomModels(
     apiKey: String,
     maxResponseBytes: Int = ApiLimits.MAX_RESPONSE_BYTES,
 ): List<String> {
-    val root = CustomEndpoint.apiRoot(baseUrl)
+    val root = CustomServerUrl.apiRoot(baseUrl)
     val client = ApiHttp.client(
         ApiLimits.MODEL_LIST_TIMEOUT_SEC,
-        direct = CustomEndpoint.isPrivateHost(CustomEndpoint.parse(root).host),
+        direct = CustomServerUrl.isPrivateHost(CustomServerUrl.parse(root).host),
     )
     val request = Request.Builder()
         .url("$root/models")

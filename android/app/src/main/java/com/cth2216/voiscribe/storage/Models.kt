@@ -108,6 +108,25 @@ enum class PolisherModel(
     }
 }
 
+/** One user-named OpenAI-compatible server. Its API key lives in the secret vault under [id]. */
+@Serializable
+data class CustomEndpoint(
+    val id: String,
+    val name: String,
+    val baseUrl: String,
+    val model: String,
+) {
+    companion object {
+        /** Profile made from the single custom server that earlier v2 builds stored. */
+        const val LEGACY_ID = "legacy-custom"
+
+        private val SAFE_ID = Regex("[a-z0-9_-]{1,64}")
+
+        /** IDs become vault key names and AAD, so only `[a-z0-9_-]` is accepted. */
+        fun isSafeId(id: String): Boolean = SAFE_ID.matches(id)
+    }
+}
+
 @Serializable
 enum class OverlayDisplayMode(val id: String, val label: String) {
     @SerialName("auto_focus")
@@ -228,8 +247,8 @@ data class AppSettings(
     val sttBackend: SttBackend = SttBackend.Local,
     val localModelId: String = "tinyasr-ko",
     val openAiSttModel: OpenAiSttModel = OpenAiSttModel.GPT_TRANSCRIBE,
-    val customPolisherBaseUrl: String = "",
-    val customPolisherModel: String = "",
+    val customEndpoints: List<CustomEndpoint> = emptyList(),
+    val selectedCustomEndpointId: String? = null,
     val syncEnabled: Boolean = false,
     val maxCallsPerMinute: Int = 10,
     val maxCallsPerDay: Int = 200,
@@ -251,6 +270,10 @@ data class AppSettings(
     val overlayX: Int = 40,
     val overlayY: Int = 480,
 ) {
+    /** Null when nothing valid is selected; never another profile, so text only goes to a server the user picked. */
+    val selectedCustomEndpoint: CustomEndpoint?
+        get() = customEndpoints.firstOrNull { it.id == selectedCustomEndpointId }
+
     val isPaired: Boolean
         get() = syncHost.isNotBlank() && syncPort in 1..65535
 }

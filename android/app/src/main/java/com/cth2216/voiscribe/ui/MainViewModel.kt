@@ -9,14 +9,14 @@ import com.cth2216.voiscribe.budget.BudgetGuard
 import com.cth2216.voiscribe.budget.PricingTable
 import com.cth2216.voiscribe.budget.UsageDashboardStats
 import com.cth2216.voiscribe.overlay.OverlayCoordinator
-import com.cth2216.voiscribe.providers.CustomEndpoint
+import com.cth2216.voiscribe.providers.CustomEndpointManager
 import com.cth2216.voiscribe.providers.ProviderException
-import com.cth2216.voiscribe.providers.fetchCustomModels
 import com.cth2216.voiscribe.providers.local.LocalModel
 import com.cth2216.voiscribe.providers.local.ModelDownloadState
 import com.cth2216.voiscribe.security.ApiKeySlot
 import com.cth2216.voiscribe.security.SecretRedactor
 import com.cth2216.voiscribe.storage.AppSettings
+import com.cth2216.voiscribe.storage.CustomEndpoint
 import com.cth2216.voiscribe.storage.DictionaryEntry
 import com.cth2216.voiscribe.storage.DictionaryImportMode
 import com.cth2216.voiscribe.storage.HistoryItem
@@ -32,10 +32,10 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 data class MainUiSnapshot(
     val settings: AppSettings = AppSettings(),
@@ -49,12 +49,14 @@ data class MainUiSnapshot(
     val bannerMessage: String? = null,
     /** Masked value per provider; a slot with no stored key is absent. */
     val maskedApiKeys: Map<ApiKeySlot, String> = emptyMap(),
+    /** Masked key per custom endpoint ID; an endpoint without a key is absent. */
+    val maskedEndpointKeys: Map<String, String> = emptyMap(),
     val localModels: List<LocalModel> = emptyList(),
     val installedModelIds: Set<String> = emptySet(),
     val modelDownload: ModelDownloadState = ModelDownloadState.Idle,
 )
 
-/** Result of the last custom server connection test. [models] belongs to [baseUrl] only. */
+/** Result of the last custom endpoint action. [models] belongs to [baseUrl] only. */
 data class CustomConnectionState(
     val busy: Boolean = false,
     val baseUrl: String = "",
@@ -72,6 +74,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _maskedKeys = MutableStateFlow<Map<ApiKeySlot, String>>(emptyMap())
 
+    private val _maskedEndpointKeys = MutableStateFlow<Map<String, String>>(emptyMap())
+
+    private val customEndpoints = CustomEndpointManager(container.settingsRepository, container.secretVault)
     private val _customConnection = MutableStateFlow(CustomConnectionState())
     val customConnection: StateFlow<CustomConnectionState> = _customConnection.asStateFlow()
 
@@ -119,11 +124,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val uiState: StateFlow<MainUiSnapshot> = combine(
         baseState,
         _maskedKeys,
+        _maskedEndpointKeys,
         container.localModels.installedIds,
         container.localModels.downloadState,
-    ) { base, keys, installed, download ->
+    ) { base, keys, endpointKeys, installed, download ->
         base.copy(
             maskedApiKeys = keys,
+            maskedEndpointKeys = endpointKeys,
             localModels = container.localModels.manifest.models,
             installedModelIds = installed,
             modelDownload = download,
@@ -152,6 +159,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _maskedKeys.value = ApiKeySlot.entries.mapNotNull { slot ->
                 container.secretVault.getApiKey(slot)?.takeIf { it.isNotBlank() }
                     ?.let { slot to SecretRedactor.maskForDisplay(it) }
+            }.toMap()
+            _maskedEndpointKeys.value = container.settingsRepository.current().customEndpoints.mapNotNull { endpoint ->
+                container.secretVault.getCustomEndpointKey(endpoint.id)
+                    ?.let { endpoint.id to SecretRedactor.maskForDisplay(it) }
             }.toMap()
             container.notifyDataChanged()
         }
@@ -199,70 +210,70 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch { container.settingsRepository.updateOpenAiSttModel(model) }
     }
 
-    /**
-     * Saves the custom server address and, when [apiKeyInput] is not blank, its key. The model may still be unset.
-     * With [loadModels] it then asks the server for its models and picks the first one if none was chosen.
-     * A URL that breaks the policy saves nothing.
-     */
-    fun saveCustomConnection(baseUrl: String, apiKeyInput: String, loadModels: Boolean, manualModel: String? = null) {
+    fun resetCustomConnection() {
+        _customConnection.value = CustomConnectionState()
+    }
+
+    fun testCustomEndpoint(id: String, baseUrl: String, apiKeyInput: String) = runCustomEndpointAction(baseUrl) {
+        val models = customEndpoints.loadModels(id, baseUrl, apiKeyInput)
+        CustomConnectionState(
+            baseUrl = baseUrl.trim(),
+            models = models,
+            message = if (models.isEmpty()) {
+                "연결됐지만 사용할 수 있는 모델이 없습니다. 서버에 모델을 설치하거나 모델명을 직접 입력해 주세요."
+            } else {
+                "연결 성공 · 모델 ${models.size}개. 아래에서 모델을 선택한 뒤 저장해 주세요."
+            },
+        )
+    }
+
+    /** [onSaved] runs only after the endpoint and its key are stored. */
+    fun saveCustomEndpoint(endpoint: CustomEndpoint, apiKeyInput: String, onSaved: () -> Unit) =
+        runCustomEndpointAction(endpoint.baseUrl) {
+            val saved = customEndpoints.save(endpoint, apiKeyInput)
+            refreshApiKeyState()
+            showBanner("'${saved.name}' 엔드포인트를 저장했습니다.")
+            withContext(Dispatchers.Main) { onSaved() }
+            CustomConnectionState()
+        }
+
+    fun deleteCustomEndpointKey(id: String, baseUrl: String) = runCustomEndpointAction(baseUrl) {
+        customEndpoints.deleteKey(id)
+        refreshApiKeyState()
+        CustomConnectionState(baseUrl = baseUrl.trim(), message = "API 키를 삭제했습니다.")
+    }
+
+    private fun runCustomEndpointAction(baseUrl: String, action: suspend () -> CustomConnectionState) {
         if (_customConnection.value.busy) return
         val url = baseUrl.trim()
         _customConnection.value = CustomConnectionState(busy = true, baseUrl = url)
         viewModelScope.launch(Dispatchers.IO) {
-            _customConnection.value = runCatching {
-                if (loadModels || url.isNotEmpty()) CustomEndpoint.parse(url)
-                val repository = container.settingsRepository
-                val saved = repository.settingsFlow.first()
-                val previousUrl = saved.customPolisherBaseUrl
-                if (url.isEmpty() && apiKeyInput.isNotBlank()) {
-                    throw ProviderException.Invalid("API 키를 저장하려면 서버 주소를 입력해 주세요.")
-                }
-                if (previousUrl != url && !container.secretVault.getApiKey(ApiKeySlot.CUSTOM_POLISHER).isNullOrBlank() &&
-                    (url.isEmpty() || previousUrl.isBlank() || CustomEndpoint.apiRoot(previousUrl) != CustomEndpoint.apiRoot(url))
-                ) {
-                    throw ProviderException.Invalid("서버 주소를 변경하려면 먼저 기존 커스텀 API 키를 삭제해 주세요.")
-                }
-                val savedModel = manualModel?.trim() ?: saved.customPolisherModel
-                repository.updateCustomPolisher(url, savedModel)
-                if (apiKeyInput.isNotBlank()) {
-                    container.secretVault.saveApiKey(ApiKeySlot.CUSTOM_POLISHER, apiKeyInput)
-                    refreshApiKeyState()
-                }
-                if (!loadModels) {
-                    CustomConnectionState(baseUrl = url, message = "커스텀 서버 설정을 저장했습니다.")
-                } else {
-                    val key = container.secretVault.getApiKey(ApiKeySlot.CUSTOM_POLISHER).orEmpty()
-                    val models = fetchCustomModels(url, key)
-                    val autoPick = models.firstOrNull()?.takeIf { savedModel.isBlank() }
-                    if (autoPick != null) repository.updateCustomPolisher(url, autoPick)
-                    CustomConnectionState(
-                        baseUrl = url,
-                        models = models,
-                        message = when {
-                            models.isEmpty() -> "연결됐지만 사용할 수 있는 모델이 없습니다. 서버에 모델을 설치하거나 모델명을 직접 입력해 주세요."
-                            autoPick != null -> "연결 성공 · 모델 ${models.size}개. 첫 번째 모델($autoPick)을 선택했습니다."
-                            savedModel in models -> "연결 성공 · 모델 ${models.size}개를 불러왔습니다."
-                            else -> "연결 성공 · 모델 ${models.size}개. 저장된 모델이 목록에 없으니 다시 선택해 주세요."
-                        },
-                    )
-                }
-            }.getOrElse { err ->
+            _customConnection.value = runCatching { action() }.getOrElse { err ->
                 CustomConnectionState(
                     baseUrl = url,
                     // Other exceptions could quote the key or the address.
-                    message = (err as? ProviderException)?.message ?: "커스텀 서버 설정을 처리하지 못했습니다. 주소와 API 키를 확인해 주세요.",
+                    message = (err as? ProviderException)?.message ?: "커스텀 엔드포인트를 처리하지 못했습니다. 주소와 API 키를 확인해 주세요.",
                     isError = true,
                 )
             }
         }
     }
 
-    fun selectCustomModel(model: String) {
-        viewModelScope.launch {
-            val repository = container.settingsRepository
-            repository.updateCustomPolisher(repository.settingsFlow.first().customPolisherBaseUrl, model)
-            showBanner("교정 모델을 저장했습니다: ${model.trim()}")
+    /** Deletes the endpoint together with its stored API key. */
+    fun deleteCustomEndpoint(endpoint: CustomEndpoint) {
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                customEndpoints.delete(endpoint.id)
+                refreshApiKeyState()
+                showBanner("'${endpoint.name}' 엔드포인트와 API 키를 삭제했습니다.")
+            }.onFailure {
+                showBanner("커스텀 엔드포인트를 삭제하지 못했습니다.")
+            }
         }
+    }
+
+    fun selectCustomEndpoint(id: String) {
+        viewModelScope.launch { container.settingsRepository.selectCustomEndpoint(id) }
     }
 
     /** Downloads, verifies and selects a model, replacing the installed one. */

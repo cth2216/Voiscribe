@@ -68,11 +68,19 @@ pub fn build_polisher(
             PolisherModel::ClaudeHaiku55 | PolisherModel::ClaudeSonnet56 => Box::new(
                 AnthropicPolisherProvider::new(api_key.ok_or_else(missing_key)?)?,
             ),
-            PolisherModel::Custom => Box::new(OpenAiCompatiblePolisherProvider::custom(
-                &cfg.custom_polisher_base_url,
-                &cfg.custom_polisher_model,
-                api_key,
-            )?),
+            PolisherModel::Custom => {
+                let endpoint = cfg.selected_custom_endpoint().ok_or_else(|| {
+                    ProviderError::Setup(
+                        "사용할 커스텀 엔드포인트가 없습니다. API 연결 탭에서 추가한 뒤 문장 교정 탭에서 선택해 주세요."
+                            .to_string(),
+                    )
+                })?;
+                Box::new(OpenAiCompatiblePolisherProvider::custom(
+                    &endpoint.base_url,
+                    &endpoint.model,
+                    api_key,
+                )?)
+            }
         })
     })();
     built.unwrap_or_else(|err| Box::new(UnavailablePolisher(err.to_string())))
@@ -82,5 +90,7 @@ pub fn build_polisher(
 pub fn polish_is_billable(cfg: &AppConfig, mode: PolishMode) -> bool {
     mode != PolishMode::Raw
         && !(cfg.polisher_model == PolisherModel::Custom
-            && is_local_base_url(&cfg.custom_polisher_base_url))
+            && cfg
+                .selected_custom_endpoint()
+                .is_some_and(|e| is_local_base_url(&e.base_url)))
 }

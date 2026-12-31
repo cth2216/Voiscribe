@@ -10,8 +10,9 @@ use std::path::Path;
 use uuid::Uuid;
 
 pub use config::{
-    AppConfig, AppRule, ConfigStore, InputMethod, PolishMode, PolisherModel, SttApiModel,
-    SttBackend, TerminalPasteMode, TriggerMode, V1Install,
+    is_safe_endpoint_id, AppConfig, AppRule, ConfigStore, CustomEndpoint, InputMethod, PolishMode,
+    PolisherModel, SttApiModel, SttBackend, TerminalPasteMode, TriggerMode, V1Install,
+    LEGACY_CUSTOM_ENDPOINT_ID,
 };
 pub use credentials::{
     mask_api_key, CredentialSlot, MemorySecretStore, SecretStore, WindowsCredentialStore,

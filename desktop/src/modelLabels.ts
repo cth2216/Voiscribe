@@ -1,6 +1,7 @@
 import type {
   AppConfig,
   CredentialSlot,
+  CustomEndpoint,
   LocalModelInfo,
   PolishMode,
   PolisherModel,
@@ -108,6 +109,12 @@ export function polisherCredentialSlot(model: PolisherModel): CredentialSlot {
   return provider === "custom" ? "custom_polisher" : provider;
 }
 
+export function selectedCustomEndpoint(
+  cfg: AppConfig,
+): CustomEndpoint | undefined {
+  return cfg.customEndpoints.find((e) => e.id === cfg.selectedCustomEndpointId);
+}
+
 export function formatPolishSummary(cfg: AppConfig): string {
   if (cfg.polishMode === "raw") {
     return "원문 그대로 (교정 OFF)";
@@ -123,8 +130,12 @@ export function formatPolishSummary(cfg: AppConfig): string {
       return "Claude · Haiku 5.5";
     case "anthropic/claude-sonnet-5-6":
       return "Claude · Sonnet 5.6";
-    case "custom":
-      return `커스텀 · ${cfg.customPolisherModel || "미설정"}`;
+    case "custom": {
+      const endpoint = selectedCustomEndpoint(cfg);
+      return endpoint
+        ? `${endpoint.name} · ${endpoint.model || "모델 미설정"}`
+        : "커스텀 · 미설정";
+    }
   }
 }
 

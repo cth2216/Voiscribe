@@ -19,6 +19,8 @@ pub const MIN_SYNC_PORT: u16 = 1024;
 /// Absent from v1 files, so its absence is what triggers the v1 migration.
 pub const CONFIG_VERSION: u32 = 2;
 pub const DEFAULT_LOCAL_MODEL_ID: &str = "tinyasr-ko";
+/// Profile made from the single custom server that earlier v2 builds stored.
+pub const LEGACY_CUSTOM_ENDPOINT_ID: &str = "legacy-custom";
 pub const DEFAULT_CALLS_PER_MINUTE: u32 = 10;
 pub const DEFAULT_CALLS_PER_DAY: u32 = 200;
 
@@ -79,7 +81,7 @@ pub enum PolisherModel {
     ClaudeHaiku55,
     #[serde(rename = "anthropic/claude-sonnet-5-6")]
     ClaudeSonnet56,
-    /// OpenAI-compatible server described by the `custom_polisher_*` settings.
+    /// The `custom_endpoints` profile named by `selected_custom_endpoint_id`.
     #[serde(rename = "custom")]
     Custom,
 }
@@ -291,6 +293,37 @@ pub fn default_app_rules() -> Vec<AppRule> {
     ]
 }
 
+/// One user-named OpenAI-compatible server. Its API key lives in the credential store under `id`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CustomEndpoint {
+    #[serde(default)]
+    pub id: String,
+    pub name: String,
+    pub base_url: String,
+    #[serde(default)]
+    pub model: String,
+}
+
+impl CustomEndpoint {
+    pub fn trimmed(self) -> Self {
+        Self {
+            id: self.id,
+            name: self.name.trim().to_string(),
+            base_url: self.base_url.trim().trim_end_matches('/').to_string(),
+            model: self.model.trim().to_string(),
+        }
+    }
+}
+
+/// IDs become credential names, so only `[a-z0-9_-]` is accepted.
+pub fn is_safe_endpoint_id(id: &str) -> bool {
+    (1..=64).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'_' | b'-'))
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppConfig {
@@ -303,9 +336,15 @@ pub struct AppConfig {
     /// Changed only by installing a model, never through `update_config`.
     #[serde(default = "default_local_model_id")]
     pub local_model_id: String,
+    /// Changed only by the custom endpoint commands, never through `update_config`.
     #[serde(default)]
+    pub custom_endpoints: Vec<CustomEndpoint>,
+    #[serde(default)]
+    pub selected_custom_endpoint_id: Option<String>,
+    /// Read only to migrate the former single custom server; `sanitized` empties it.
+    #[serde(default, skip_serializing)]
     pub custom_polisher_base_url: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing)]
     pub custom_polisher_model: String,
     #[serde(default)]
     pub sync_enabled: bool,
@@ -414,6 +453,8 @@ impl Default for AppConfig {
             stt_backend: SttBackend::default(),
             stt_api_model: SttApiModel::default(),
             local_model_id: default_local_model_id(),
+            custom_endpoints: Vec::new(),
+            selected_custom_endpoint_id: None,
             custom_polisher_base_url: String::new(),
             custom_polisher_model: String::new(),
             sync_enabled: false,
@@ -449,12 +490,24 @@ impl AppConfig {
         if self.local_model_id.trim().is_empty() {
             self.local_model_id = default_local_model_id();
         }
-        self.custom_polisher_base_url = self
-            .custom_polisher_base_url
-            .trim()
-            .trim_end_matches('/')
-            .to_string();
-        self.custom_polisher_model = self.custom_polisher_model.trim().to_string();
+        let legacy = CustomEndpoint {
+            id: LEGACY_CUSTOM_ENDPOINT_ID.to_string(),
+            name: "커스텀".to_string(),
+            base_url: std::mem::take(&mut self.custom_polisher_base_url),
+            model: std::mem::take(&mut self.custom_polisher_model),
+        }
+        .trimmed();
+        if self.custom_endpoints.is_empty() && !legacy.base_url.is_empty() {
+            self.selected_custom_endpoint_id = Some(legacy.id.clone());
+            self.custom_endpoints.push(legacy);
+        }
+        let mut seen = std::collections::HashSet::new();
+        self.custom_endpoints
+            .retain(|e| is_safe_endpoint_id(&e.id) && seen.insert(e.id.clone()));
+        // Never falls back to another profile: the transcript must not reach a server nobody picked.
+        if self.selected_custom_endpoint().is_none() {
+            self.selected_custom_endpoint_id = None;
+        }
         self.calls_per_minute_limit = self.calls_per_minute_limit.clamp(1, 60);
         self.calls_per_day_limit = self.calls_per_day_limit.clamp(1, 5_000);
         self.max_recording_secs = self
@@ -514,6 +567,11 @@ impl AppConfig {
             })
             .collect();
         self
+    }
+
+    pub fn selected_custom_endpoint(&self) -> Option<&CustomEndpoint> {
+        let id = self.selected_custom_endpoint_id.as_deref()?;
+        self.custom_endpoints.iter().find(|e| e.id == id)
     }
 
     /// Resolves the effective polish mode for the captured foreground window.
@@ -747,6 +805,56 @@ mod tests {
             })
             .expect("migrate");
         assert_eq!(cfg.polish_mode, PolishMode::Light);
+    }
+
+    #[test]
+    fn single_custom_server_becomes_the_first_profile_only_once() {
+        let dir = tempdir().expect("tempdir");
+        let store = ConfigStore::new(dir.path().join("config.json"));
+        fs::write(
+            store.path(),
+            r#"{"configVersion":2,"polisherModel":"custom","customPolisherBaseUrl":"http://localhost:11434/v1/","customPolisherModel":"qwen3:8b"}"#,
+        )
+        .unwrap();
+        let mut cfg = store.load().expect("migrate");
+        assert_eq!(cfg.polisher_model, PolisherModel::Custom);
+        assert_eq!(
+            cfg.selected_custom_endpoint(),
+            Some(&CustomEndpoint {
+                id: "legacy-custom".into(),
+                name: "커스텀".into(),
+                base_url: "http://localhost:11434/v1".into(),
+                model: "qwen3:8b".into(),
+            })
+        );
+        assert_eq!(store.save(&cfg).unwrap(), cfg);
+        assert_eq!(store.load().unwrap(), cfg);
+
+        cfg.custom_endpoints.clear();
+        store.save(&cfg).unwrap();
+        let emptied = store.load().unwrap();
+        assert!(emptied.custom_endpoints.is_empty());
+        assert_eq!(emptied.selected_custom_endpoint_id, None);
+    }
+
+    #[test]
+    fn unsafe_or_duplicate_endpoint_ids_are_dropped() {
+        let endpoint = |id: &str| CustomEndpoint {
+            id: id.into(),
+            name: "서버".into(),
+            base_url: "https://llm.example.com/v1".into(),
+            model: "m".into(),
+        };
+        let cfg = AppConfig {
+            custom_endpoints: ["ok_1-a", "ok_1-a", "../x", "UPPER", ""].map(endpoint).to_vec(),
+            selected_custom_endpoint_id: Some("../x".into()),
+            ..Default::default()
+        }
+        .sanitized();
+        assert_eq!(cfg.custom_endpoints, vec![endpoint("ok_1-a")]);
+        assert_eq!(cfg.selected_custom_endpoint_id, None);
+        assert!(!is_safe_endpoint_id(&"a".repeat(65)));
+        assert!(is_safe_endpoint_id(&Uuid::new_v4().to_string()));
     }
 
     #[test]

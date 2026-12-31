@@ -9,7 +9,7 @@ import com.cth2216.voiscribe.budget.BudgetExceededException
 import com.cth2216.voiscribe.budget.CallRateGuard
 import com.cth2216.voiscribe.budget.PricingTable
 import com.cth2216.voiscribe.providers.AnthropicPolisherProvider
-import com.cth2216.voiscribe.providers.CustomEndpoint
+import com.cth2216.voiscribe.providers.CustomServerUrl
 import com.cth2216.voiscribe.providers.DictationPipeline
 import com.cth2216.voiscribe.providers.OpenAiCompatiblePolisherProvider
 import com.cth2216.voiscribe.providers.OpenAiCompatibleSttProvider
@@ -134,7 +134,7 @@ class MultiApiAndBudgetTest {
     @Test
     fun customPolisherAllowsEmptyKeyAndEscapesTranscript() = runBlocking {
         reply = """{"choices":[{"message":{"content":" 교정됨 "}}],"usage":{"prompt_tokens":7,"completion_tokens":3}}"""
-        val result = OpenAiCompatiblePolisherProvider("", "llama3", "custom/llama3", CustomEndpoint.apiRoot(base), true)
+        val result = OpenAiCompatiblePolisherProvider("", "llama3", "custom/llama3", CustomServerUrl.apiRoot(base), true)
             .polish(polishRequest)
         assertEquals("교정됨", result.polishedText)
         assertEquals(7L, result.usage.inputTokens)
@@ -198,9 +198,9 @@ class MultiApiAndBudgetTest {
     @Test
     fun customUrlPolicy() {
         listOf("https://api.example.com/v1", "http://localhost:11434", "http://127.0.0.1:8080", "http://100.64.0.1", "http://100.127.255.255")
-            .forEach { CustomEndpoint.parse(it) }
+            .forEach { CustomServerUrl.parse(it) }
         listOf("http://localhost.evil.com", "http://[::1]", "http://100.064.0.1", "http://api.example.com", "http://192.168.0.2", "http://100.128.0.1", "http://100.64.0.1.evil.com", "http://user:pw@localhost", "nonsense")
-            .forEach { assertThrows(it, ProviderException.Invalid::class.java) { CustomEndpoint.parse(it) } }
+            .forEach { assertThrows(it, ProviderException.Invalid::class.java) { CustomServerUrl.parse(it) } }
     }
 
     private class Stt(override val pricingModelId: String, override val isFree: Boolean = false) : SttProvider {

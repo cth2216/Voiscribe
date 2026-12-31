@@ -70,15 +70,16 @@ object ProviderFactory {
                 PolisherProviderKind.ANTHROPIC ->
                     AnthropicPolisherProvider(vault.getApiKey(ApiKeySlot.ANTHROPIC).orEmpty(), model.modelId)
                 PolisherProviderKind.CUSTOM -> {
-                    val name = settings.customPolisherModel.trim()
+                    val endpoint = requireNotNull(settings.selectedCustomEndpoint)
+                    val name = endpoint.model.trim()
                     require(name.isNotEmpty())
-                    val root = CustomEndpoint.apiRoot(settings.customPolisherBaseUrl)
+                    val root = CustomServerUrl.apiRoot(endpoint.baseUrl)
                     OpenAiCompatiblePolisherProvider(
-                        apiKey = vault.getApiKey(ApiKeySlot.CUSTOM_POLISHER).orEmpty(),
+                        apiKey = vault.getCustomEndpointKey(endpoint.id).orEmpty(),
                         modelName = name,
                         pricingModelId = "custom/$name",
                         baseUrl = root,
-                        isFree = CustomEndpoint.isPrivateHost(CustomEndpoint.parse(root).host),
+                        isFree = CustomServerUrl.isPrivateHost(CustomServerUrl.parse(root).host),
                         providerName = "커스텀 서버",
                     )
                 }

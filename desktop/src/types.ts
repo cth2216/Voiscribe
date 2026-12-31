@@ -33,13 +33,21 @@ export interface AppRule {
   pasteMode?: TerminalPasteMode | null;
 }
 
+export interface CustomEndpoint {
+  id: string;
+  name: string;
+  baseUrl: string;
+  model: string;
+}
+
 export interface AppConfig {
   configVersion: number;
   sttBackend: SttBackend;
   sttApiModel: SttApiModel;
   localModelId: string;
-  customPolisherBaseUrl: string;
-  customPolisherModel: string;
+  /** Read-only here: only the custom endpoint commands change it. */
+  customEndpoints: CustomEndpoint[];
+  selectedCustomEndpointId: string | null;
   syncEnabled: boolean;
   autostartEnabled: boolean;
   callsPerMinuteLimit: number;
@@ -198,6 +206,8 @@ export interface AppSnapshot {
   apiKeyConfigured: boolean;
   apiKeyMasked: string | null;
   apiKeys: ApiKeyStatus[];
+  /** Masked key per custom endpoint ID; an endpoint without a key is absent. */
+  customEndpointKeys: Record<string, string>;
   setupIssue: string | null;
   micStatus: MicStatus;
   isRecording: boolean;

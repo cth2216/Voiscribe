@@ -20,6 +20,7 @@ import {
   localModelShortNote,
   polisherCredentialSlot,
   polisherProviderOf,
+  selectedCustomEndpoint,
   STATIC_OPEN_SOURCE_NOTICES,
   sttApiCredentialSlot,
   sttApiProviderOf,
@@ -604,8 +605,42 @@ export default function SettingsApp() {
     updateDraft({ sttBackend: "api", sttApiModel: nextModel });
   };
 
-  const handleSelectPolisherProvider = (provider: PolisherProviderId) => {
+  /** `config` is what an endpoint command saved; omitted when only a stored key changed. */
+  const handleEndpointsChanged = async (config?: AppConfig) => {
+    if (config && snapshotRef.current && draftRef.current) {
+      const { customEndpoints } = config;
+      const draftSelected = draftRef.current.selectedCustomEndpointId;
+      const nextDraft = {
+        ...draftRef.current,
+        customEndpoints,
+        selectedCustomEndpointId: customEndpoints.some(
+          (e) => e.id === draftSelected,
+        )
+          ? draftSelected
+          : config.selectedCustomEndpointId,
+      };
+      snapshotRef.current = { ...snapshotRef.current, config };
+      setSnapshot(snapshotRef.current);
+      draftRef.current = nextDraft;
+      setDraft(nextDraft);
+      dirtyRef.current = JSON.stringify(nextDraft) !== JSON.stringify(config);
+      setDirty(dirtyRef.current);
+    }
+    await loadSnapshot(false);
+    await emit("voiscribe://data-updated", true);
+  };
+
+  /** `value` is a provider ID, or `custom:<endpoint ID>` for one custom endpoint. */
+  const handleSelectPolisherProvider = (value: string) => {
     if (!draft) return;
+    if (value.startsWith("custom:")) {
+      updateDraft({
+        polisherModel: "custom",
+        selectedCustomEndpointId: value.slice("custom:".length),
+      });
+      return;
+    }
+    const provider = value as PolisherProviderId;
     if (polisherProviderOf(draft.polisherModel) === provider) return;
     updateDraft({
       polisherModel: defaultPolisherModelForProvider(provider),
@@ -625,28 +660,7 @@ export default function SettingsApp() {
   const selectedPolisherKeyStatus = draft
     ? keyStatusFor(polisherCredentialSlot(draft.polisherModel))
     : keyStatusFor("gemini");
-
-  const customEndpointPanel = draft && (
-    <CustomEndpointPanel
-      baseUrl={draft.customPolisherBaseUrl}
-      model={draft.customPolisherModel}
-      keyStatus={keyStatusFor("custom_polisher")}
-      keyInput={keyInputs.custom_polisher}
-      onBaseUrlChange={(customPolisherBaseUrl) =>
-        updateDraft({ customPolisherBaseUrl })
-      }
-      onKeyInputChange={(custom_polisher) =>
-        setKeyInputs((prev) => ({ ...prev, custom_polisher }))
-      }
-      onSaveConnection={async (customPolisherBaseUrl) => {
-        // The address goes first: a rejected address must not leave a new key behind.
-        await savePatch({ customPolisherBaseUrl });
-        await storeProviderKey("custom_polisher");
-      }}
-      onSaveModel={(customPolisherModel) => savePatch({ customPolisherModel })}
-      onDeleteKey={() => handleDeleteProviderKey("custom_polisher")}
-    />
-  );
+  const activeEndpoint = draft ? selectedCustomEndpoint(draft) : undefined;
 
   const anyLocalInstalled =
     modelsStatus?.models.some((m) => m.installed) ?? false;
@@ -1232,7 +1246,11 @@ export default function SettingsApp() {
                               : "API 키 미등록"}
                           </span>
                         ) : (
-                          <span className="badge ok">커스텀 호환</span>
+                          <span
+                            className={`badge ${activeEndpoint ? "ok" : "warn"}`}
+                          >
+                            {activeEndpoint ? "커스텀 호환" : "엔드포인트 미선택"}
+                          </span>
                         )}
                       </div>
 
@@ -1240,11 +1258,14 @@ export default function SettingsApp() {
                         <label htmlFor="polish-provider">교정 공급자</label>
                         <select
                           id="polish-provider"
-                          value={selectedPolisherProvider}
+                          value={
+                            activeEndpoint &&
+                            selectedPolisherProvider === "custom"
+                              ? `custom:${activeEndpoint.id}`
+                              : selectedPolisherProvider
+                          }
                           onChange={(e) =>
-                            handleSelectPolisherProvider(
-                              e.target.value as PolisherProviderId,
-                            )
+                            handleSelectPolisherProvider(e.target.value)
                           }
                         >
                           <option value="gemini">Google Gemini</option>
@@ -1252,8 +1273,27 @@ export default function SettingsApp() {
                             OpenAI (기본 gpt-6-luna)
                           </option>
                           <option value="anthropic">Anthropic Claude</option>
-                          <option value="custom">커스텀 (OpenAI 호환)</option>
+                          {selectedPolisherProvider === "custom" &&
+                            !activeEndpoint && (
+                              <option value="custom" disabled>
+                                커스텀 엔드포인트를 선택하세요
+                              </option>
+                            )}
+                          {draft.customEndpoints.map((endpoint) => (
+                            <option
+                              key={endpoint.id}
+                              value={`custom:${endpoint.id}`}
+                            >
+                              {endpoint.name}
+                            </option>
+                          ))}
                         </select>
+                        {draft.customEndpoints.length === 0 && (
+                          <span className="hint">
+                            Ollama 등 다른 서버를 쓰려면 API 연결 탭에서 커스텀
+                            엔드포인트를 추가해 주세요.
+                          </span>
+                        )}
                       </div>
 
                       {selectedPolisherProvider === "gemini" && (
@@ -1325,17 +1365,22 @@ export default function SettingsApp() {
                         </div>
                       )}
 
-                      {selectedPolisherProvider === "custom" ? (
-                        customEndpointPanel
-                      ) : (
-                        <button
-                          type="button"
-                          className="btn-link"
-                          onClick={() => setActiveTab("api")}
-                        >
-                          API 연결에서 공용 키 등록 및 상태 확인 →
-                        </button>
-                      )}
+                      {selectedPolisherProvider === "custom" &&
+                        activeEndpoint && (
+                          <span className="hint">
+                            {activeEndpoint.baseUrl} ·{" "}
+                            {activeEndpoint.model || "모델 미설정"}
+                          </span>
+                        )}
+                      <button
+                        type="button"
+                        className="btn-link"
+                        onClick={() => setActiveTab("api")}
+                      >
+                        {selectedPolisherProvider === "custom"
+                          ? "API 연결에서 커스텀 엔드포인트 관리 →"
+                          : "API 연결에서 공용 키 등록 및 상태 확인 →"}
+                      </button>
                     </div>
                   )}
 
@@ -1418,22 +1463,11 @@ export default function SettingsApp() {
                     );
                   })}
 
-                  <div className="api-card">
-                    <div className="api-card-head">
-                      <div>
-                        <strong>커스텀 (OpenAI 호환)</strong>
-                        <span className="api-card-role"> — 문장 교정</span>
-                      </div>
-                      <span
-                        className={`badge ${snapshot.config.customPolisherBaseUrl ? "ok" : "warn"}`}
-                      >
-                        {snapshot.config.customPolisherBaseUrl
-                          ? "주소 저장됨"
-                          : "미설정"}
-                      </span>
-                    </div>
-                    {customEndpointPanel}
-                  </div>
+                  <CustomEndpointPanel
+                    endpoints={draft.customEndpoints}
+                    maskedKeys={snapshot.customEndpointKeys}
+                    onConfigChanged={handleEndpointsChanged}
+                  />
 
                   <div className="card">
                     <h3>예산 및 호출 상한 안전장치</h3>
