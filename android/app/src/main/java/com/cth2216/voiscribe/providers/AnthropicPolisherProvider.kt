@@ -1,5 +1,6 @@
 package com.cth2216.voiscribe.providers
 
+import com.cth2216.voiscribe.storage.PolisherModel
 import com.cth2216.voiscribe.storage.ReasoningLevel
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
@@ -32,7 +33,13 @@ class AnthropicPolisherProvider(
         val payload = buildJsonObject {
             put("model", modelName)
             put("max_tokens", MAX_TOKENS)
-            when (val level = request.reasoningLevel) {
+            // claude-sonnet-5-6 rejects disabled thinking; low effort is its lowest level.
+            val level = if (modelName == PolisherModel.CLAUDE_SONNET.modelId && request.reasoningLevel == ReasoningLevel.MINIMAL) {
+                ReasoningLevel.LOW
+            } else {
+                request.reasoningLevel
+            }
+            when (level) {
                 ReasoningLevel.DEFAULT -> Unit
                 ReasoningLevel.MINIMAL -> put("thinking", buildJsonObject { put("type", "disabled") })
                 else -> put("output_config", buildJsonObject { put("effort", level.id) })

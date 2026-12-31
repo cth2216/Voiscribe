@@ -71,8 +71,12 @@ class ReasoningAndAutoModeTest {
         dir.deleteRecursively()
     }
 
-    private fun sent(provider: PolisherProvider, level: ReasoningLevel): JsonObject = runBlocking {
-        provider.polish(PolishRequest("원문", PolishMode.LIGHT, PolisherModel.GEMINI_3_8_FLASH, reasoningLevel = level))
+    private fun sent(
+        provider: PolisherProvider,
+        level: ReasoningLevel,
+        model: PolisherModel = PolisherModel.GEMINI_3_5_FLASH_LITE,
+    ): JsonObject = runBlocking {
+        provider.polish(PolishRequest("원문", PolishMode.LIGHT, model, reasoningLevel = level))
         Json.parseToJsonElement(bodies.last()).jsonObject
     }
 
@@ -87,6 +91,15 @@ class ReasoningAndAutoModeTest {
             val body = sent(gemini, level)
             assertEquals(level.name, body.at("generationConfig", "thinkingConfig", "thinkingLevel"))
         }
+    }
+
+    @Test
+    fun legacyModelsSendTheirLowestSupportedLevelForMinimal() {
+        val flash = sent(GeminiPolisherProvider("key", base), ReasoningLevel.MINIMAL, PolisherModel.GEMINI_3_8_FLASH)
+        assertEquals("LOW", flash.at("generationConfig", "thinkingConfig", "thinkingLevel"))
+        val sonnet = sent(AnthropicPolisherProvider("sk-ant", "claude-sonnet-5-6", base), ReasoningLevel.MINIMAL)
+        assertNull(sonnet["thinking"])
+        assertEquals("low", sonnet.at("output_config", "effort"))
     }
 
     @Test

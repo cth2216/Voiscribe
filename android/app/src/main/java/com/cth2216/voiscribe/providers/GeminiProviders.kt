@@ -2,6 +2,7 @@ package com.cth2216.voiscribe.providers
 
 import com.cth2216.voiscribe.security.SecretRedactor
 import com.cth2216.voiscribe.storage.PolishMode
+import com.cth2216.voiscribe.storage.PolisherModel
 import com.cth2216.voiscribe.storage.ReasoningLevel
 import java.io.ByteArrayOutputStream
 import java.io.IOException
@@ -505,6 +506,14 @@ class GeminiPolisherProvider(
     }
 
     companion object {
+        // gemini-3.8-flash rejects MINIMAL; LOW is its lowest level.
+        private fun thinkingLevel(request: PolishRequest): String =
+            if (request.model == PolisherModel.GEMINI_3_8_FLASH && request.reasoningLevel == ReasoningLevel.MINIMAL) {
+                ReasoningLevel.LOW.name
+            } else {
+                request.reasoningLevel.name
+            }
+
         fun buildGenerateContentPayload(request: PolishRequest): JsonObject {
             val systemPrompt = PolisherPrompts.system(request)
             val userPrompt = PolisherPrompts.user(request)
@@ -544,7 +553,7 @@ class GeminiPolisherProvider(
                             put(
                                 "thinkingConfig",
                                 buildJsonObject {
-                                    put("thinkingLevel", request.reasoningLevel.name)
+                                    put("thinkingLevel", thinkingLevel(request))
                                 },
                             )
                         },
