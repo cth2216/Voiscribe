@@ -56,7 +56,7 @@ class AppUpdateCheckerTest {
 
     @Test
     fun onlyThisProjectsReleasePagesCanBeOpened() {
-        val ok = "https://github.com/cth2216/voiscribe/releases/tag/v2.1.0"
+        val ok = "https://github.com/cth2216/voiscribe/releases/tag/v2.1.1"
         assertEquals(ok, AppUpdateChecker.safeReleaseUrl(ok))
         for (bad in listOf(
             "",
@@ -81,7 +81,7 @@ class AppUpdateCheckerTest {
             assertEquals(AppUpdateChecker.LATEST_RELEASE_PAGE, info.releaseUrl)
             val headers = requests.single()
             assertEquals("application/vnd.github+json", headers.getFirst("Accept"))
-            assertEquals("Voiscribe/2.1.0", headers.getFirst("User-Agent"))
+            assertEquals("Voiscribe/2.1.1", headers.getFirst("User-Agent"))
             assertFalse(headers.containsKey("Authorization"))
         }
 

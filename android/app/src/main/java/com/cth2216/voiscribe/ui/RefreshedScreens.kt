@@ -49,8 +49,10 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -64,10 +66,14 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.cth2216.voiscribe.BuildConfig
 import com.cth2216.voiscribe.R
 import com.cth2216.voiscribe.overlay.DictationPhase
 import com.cth2216.voiscribe.overlay.OverlayCoordinator
+import com.cth2216.voiscribe.overlay.VoiscribeAccessibilityService
 import com.cth2216.voiscribe.providers.ProviderFactory
 import com.cth2216.voiscribe.providers.local.ModelDownloadState
 import com.cth2216.voiscribe.security.ApiKeySlot
@@ -685,23 +691,7 @@ fun SettingsHubScreen(
                         }
                     }
                     SettingsCategory.PERMISSIONS -> {
-                        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                            OutlinedButton(onClick = {
-                                context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
-                            }) {
-                                Text("접근성 서비스 설정 열기")
-                            }
-                            OutlinedButton(onClick = {
-                                context.startActivity(
-                                    Intent(
-                                        Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
-                                        Uri.parse("package:${context.packageName}"),
-                                    ),
-                                )
-                            }) {
-                                Text("다른 앱 위에 표시(오버레이) 권한 열기")
-                            }
-                        }
+                        PermissionsSettingsSection()
                     }
                     SettingsCategory.TRANSCRIPTION -> {
                         TranscriptionSettingsSection(
@@ -1807,10 +1797,99 @@ private fun AboutSettingsSection() {
     }
 }
 
-private fun isAccessibilityServiceEnabled(context: android.content.Context): Boolean {
+@Composable
+private fun PermissionsSettingsSection() {
+    val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
+    var refreshTick by remember { mutableIntStateOf(0) }
+
+    DisposableEffect(lifecycleOwner) {
+        val obs = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                refreshTick++
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(obs)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(obs) }
+    }
+
+    val accessibilityEnabled = remember(refreshTick) {
+        VoiscribeAccessibilityService.isConnected() || isAccessibilityServiceEnabled(context)
+    }
+    val overlayGranted = remember(refreshTick) { Settings.canDrawOverlays(context) }
+    val micGranted = remember(refreshTick) {
+        ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
+            PackageManager.PERMISSION_GRANTED
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Card(modifier = Modifier.fillMaxWidth()) {
+            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                StatusRow("접근성 서비스 권한", if (accessibilityEnabled) "허용됨" else "필요")
+                StatusRow("다른 앱 위에 표시(오버레이)", if (overlayGranted) "허용됨" else "필요")
+                StatusRow("마이크 권한", if (micGranted) "허용됨" else "필요")
+            }
+        }
+
+        OutlinedButton(onClick = {
+            context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+        }) {
+            Text("접근성 서비스 설정 열기")
+        }
+
+        if (restrictedSettingsStepState(accessibilityEnabled) == RestrictedSettingsStepState.NEEDED_IF_BLOCKED) {
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
+            ) {
+                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "'제한된 설정' 팝업으로 막힌 경우 (Android 13+)",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    Text(
+                        text = "먼저 접근성 켜기를 한 번 시도해 '보안을 위해 제한된 설정' 팝업이 떴다면, " +
+                            "앱 정보 열기 → 우측 상단 ⋮ (더보기) → '제한된 설정 허용' (지문/PIN 확인) 후 다시 접근성을 켜세요.\n" +
+                            "※ ⋮ 메뉴가 안 보이면 먼저 접근성 켜기를 한 번 시도해 주세요.",
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                    OutlinedButton(onClick = { openAppDetails(context) }) {
+                        Text("앱 정보 열기")
+                    }
+                }
+            }
+        }
+
+        OutlinedButton(onClick = {
+            context.startActivity(
+                Intent(
+                    Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                    Uri.parse("package:${context.packageName}"),
+                ),
+            )
+        }) {
+            Text("다른 앱 위에 표시(오버레이) 권한 열기")
+        }
+    }
+}
+
+internal fun isAccessibilityServiceListed(enabledServices: String?, packageName: String): Boolean {
+    if (enabledServices.isNullOrBlank() || packageName.isBlank()) return false
+    val prefix = "$packageName/"
+    return enabledServices.split(':').any { it.trim().startsWith(prefix) }
+}
+
+internal fun isAccessibilityServiceEnabled(context: android.content.Context): Boolean {
     val enabled = Settings.Secure.getString(
         context.contentResolver,
         Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES,
-    ) ?: return false
-    return enabled.contains(context.packageName)
+    )
+    return isAccessibilityServiceListed(enabled, context.packageName)
 }

@@ -39,6 +39,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -51,6 +52,24 @@ import com.cth2216.voiscribe.providers.local.ModelDownloadState
 import java.util.Locale
 
 private const val DEFAULT_LOCAL_MODEL_ID = "tinyasr-ko"
+
+internal enum class RestrictedSettingsStepState {
+    /** Accessibility is already enabled; step 4 is automatically completed/skipped. */
+    SKIPPED_ALREADY_ENABLED,
+    /** Android 12 or lower does not gate accessibility behind restricted settings. */
+    NOT_APPLICABLE_PRE_ANDROID_13,
+    /** Android 13+ and accessibility is not yet enabled; show instructions when blocked. */
+    NEEDED_IF_BLOCKED,
+}
+
+internal fun restrictedSettingsStepState(
+    accessibilityEnabled: Boolean,
+    sdkInt: Int = Build.VERSION.SDK_INT,
+): RestrictedSettingsStepState = when {
+    accessibilityEnabled -> RestrictedSettingsStepState.SKIPPED_ALREADY_ENABLED
+    sdkInt < Build.VERSION_CODES.TIRAMISU -> RestrictedSettingsStepState.NOT_APPLICABLE_PRE_ANDROID_13
+    else -> RestrictedSettingsStepState.NEEDED_IF_BLOCKED
+}
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -94,7 +113,10 @@ fun OnboardingScreen(
         }
     }
     val overlayGranted = remember(refreshTick) { Settings.canDrawOverlays(context) }
-    val accessibilityEnabled = remember(refreshTick) { VoiscribeAccessibilityService.isConnected() }
+    val accessibilityEnabled = remember(refreshTick) {
+        VoiscribeAccessibilityService.isConnected() || isAccessibilityServiceEnabled(context)
+    }
+    val restrictedStepState = restrictedSettingsStepState(accessibilityEnabled)
 
     val modelInstalled = DEFAULT_LOCAL_MODEL_ID in state.installedModelIds || state.installedModelIds.isNotEmpty()
     val dl = state.modelDownload
@@ -124,7 +146,7 @@ fun OnboardingScreen(
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             Text(
-                text = "권한 4단계와 무료 오프라인 모델 1단계를 완료하면 API 키·계정·Tailscale 없이 바로 받아쓰기를 시작할 수 있습니다.",
+                text = "필수 권한 설정과 무료 오프라인 모델 설치를 완료하면 API 키·계정·Tailscale 없이 바로 받아쓰기를 시작할 수 있습니다.",
                 style = MaterialTheme.typography.bodyMedium,
             )
 
@@ -170,31 +192,14 @@ fun OnboardingScreen(
                 }
             }
 
-            // Step 3: Restricted Settings (Android 13+ sideload required step)
+            // Step 3: Accessibility + One UI Battery Optimization (try this FIRST on Android 13+)
             OnboardingStepCard(
                 step = 3,
-                title = "제한된 설정 허용 (APK 직접 설치 필수)",
+                title = "접근성 서비스 켜기",
                 done = accessibilityEnabled,
-                description = "Android 13 이상에서 APK로 직접 설치한 앱은 접근성을 켜기 전에 '제한된 설정 허용'이 필요합니다.\n" +
-                    "1) 아래 버튼으로 앱 정보 화면 열기\n" +
-                    "2) 우측 상단 ⋮ (더보기) 메뉴 탭\n" +
-                    "3) '제한된 설정 허용' 선택 후 지문/PIN 확인",
-            ) {
-                Button(
-                    onClick = { openAppDetails(context) },
-                ) {
-                    Text("앱 정보 열기 (우측 상단 ⋮ → 제한된 설정 허용)")
-                }
-            }
-
-            // Step 4: Accessibility + One UI Battery Optimization
-            OnboardingStepCard(
-                step = 4,
-                title = "접근성 서비스 활성화 & One UI 배터리 예외",
-                done = accessibilityEnabled,
-                description = "설치된 앱 → 'Voiscribe 입력창 자동 감지 및 입력'을 켜세요.\n" +
-                    "비밀번호 입력창과 은행·보안 앱에서는 자동으로 숨겨지고 차단됩니다.\n" +
-                    "One UI에서 백그라운드 종료를 방지하려면 배터리 사용량을 '제한 없음'으로 설정하는 것을 권장합니다.",
+                description = "먼저 접근성 설정을 열어 설치된 앱 → 'Voiscribe 입력창 자동 감지 및 입력'을 켜주세요.\n" +
+                    "바로 켜지면 아래 4단계 없이 완료됩니다. '보안을 위해 제한된 설정' 팝업으로 막히면 4단계를 진행해 주세요.\n" +
+                    "비밀번호 입력창과 은행·보안 앱에서는 자동으로 숨겨지고 차단됩니다. One UI에서는 배터리 사용량을 '제한 없음'으로 설정하는 것을 권장합니다.",
             ) {
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Button(
@@ -212,6 +217,48 @@ fun OnboardingScreen(
                         },
                     ) {
                         Text("배터리 최적화 예외")
+                    }
+                }
+            }
+
+            // Step 4: Restricted Settings (Android 13+, only shown as actionable when accessibility is blocked)
+            when (restrictedStepState) {
+                RestrictedSettingsStepState.SKIPPED_ALREADY_ENABLED -> {
+                    OnboardingStepCard(
+                        step = 4,
+                        title = "'제한된 설정' 팝업으로 막힌 경우 (Android 13+)",
+                        done = true,
+                        statusLabel = "완료 · 생략",
+                        description = "접근성 서비스가 이미 켜져 있어 이 단계는 자동으로 생략됩니다.",
+                    )
+                }
+                RestrictedSettingsStepState.NOT_APPLICABLE_PRE_ANDROID_13 -> {
+                    OnboardingStepCard(
+                        step = 4,
+                        title = "'제한된 설정' 팝업으로 막힌 경우 (Android 13+)",
+                        done = true,
+                        statusLabel = "생략",
+                        description = "Android 12 이하 기기에서는 필요하지 않습니다. 3단계에서 바로 접근성 서비스를 켜세요.",
+                    )
+                }
+                RestrictedSettingsStepState.NEEDED_IF_BLOCKED -> {
+                    OnboardingStepCard(
+                        step = 4,
+                        title = "'제한된 설정' 팝업으로 막힌 경우 (Android 13+)",
+                        done = false,
+                        statusLabel = "막힌 경우",
+                        statusColor = MaterialTheme.colorScheme.secondary,
+                        description = "3단계 접근성 시도가 '보안을 위해 제한된 설정' 팝업으로 막혔을 때만 진행하세요.\n" +
+                            "1) 아래 버튼으로 앱 정보 열기\n" +
+                            "2) 이제 나타난 우측 상단 ⋮ (더보기) → '제한된 설정 허용' 선택 (지문/PIN 확인)\n" +
+                            "3) 다시 3단계에서 접근성 서비스 켜기\n" +
+                            "※ ⋮ 메뉴가 안 보이면 먼저 3단계 접근성 켜기를 한 번 시도해 주세요.",
+                    ) {
+                        OutlinedButton(
+                            onClick = { openAppDetails(context) },
+                        ) {
+                            Text("앱 정보 열기")
+                        }
                     }
                 }
             }
@@ -358,7 +405,7 @@ internal fun formatBytesMb(bytes: Long): String {
     }
 }
 
-private fun openAppDetails(context: Context) {
+internal fun openAppDetails(context: Context) {
     val intent = Intent(
         Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
         Uri.parse("package:${context.packageName}"),
@@ -372,7 +419,9 @@ private fun OnboardingStepCard(
     title: String,
     done: Boolean,
     description: String,
-    action: @Composable () -> Unit,
+    statusLabel: String = if (done) "완료" else "필요",
+    statusColor: Color = if (done) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error,
+    action: (@Composable () -> Unit)? = null,
 ) {
     Card(
         modifier = Modifier.fillMaxWidth(),
@@ -400,13 +449,13 @@ private fun OnboardingStepCard(
                     modifier = Modifier.weight(1f),
                 )
                 Text(
-                    text = if (done) "완료" else "필요",
+                    text = statusLabel,
                     style = MaterialTheme.typography.labelMedium,
-                    color = if (done) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error,
+                    color = statusColor,
                 )
             }
             Text(text = description, style = MaterialTheme.typography.bodySmall)
-            action()
+            action?.invoke()
         }
     }
 }

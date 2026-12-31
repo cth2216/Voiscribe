@@ -141,7 +141,7 @@ mod tests {
 
     #[test]
     fn only_this_projects_release_pages_can_be_opened() {
-        let ok = "https://github.com/cth2216/voiscribe/releases/tag/v2.1.0";
+        let ok = "https://github.com/cth2216/voiscribe/releases/tag/v2.1.1";
         assert_eq!(safe_release_url(ok), ok);
         for bad in [
             "",
@@ -175,7 +175,7 @@ mod tests {
         assert_eq!(requests.len(), 1);
         let headers = &requests[0].headers;
         assert_eq!(headers["accept"], "application/vnd.github+json");
-        assert_eq!(headers["user-agent"], "Voiscribe/2.1.0");
+        assert_eq!(headers["user-agent"], "Voiscribe/2.1.1");
         assert!(!headers.contains_key("authorization"));
     }
 
