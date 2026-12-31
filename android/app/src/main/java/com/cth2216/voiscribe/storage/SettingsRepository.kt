@@ -157,7 +157,9 @@ class SettingsRepository(private val dataStore: DataStore<Preferences>) {
                 saved + endpoint
             }
             prefs[KEY_CUSTOM_ENDPOINTS] = Json.encodeToString(next)
-            if (KEY_SELECTED_CUSTOM_ENDPOINT_ID !in prefs) prefs[KEY_SELECTED_CUSTOM_ENDPOINT_ID] = endpoint.id
+            if (KEY_SELECTED_CUSTOM_ENDPOINT_ID !in prefs && prefs[KEY_SELECTED_MODEL] != PolisherModel.CUSTOM.modelId) {
+                prefs[KEY_SELECTED_CUSTOM_ENDPOINT_ID] = endpoint.id
+            }
         }
     }
 
@@ -172,6 +174,7 @@ class SettingsRepository(private val dataStore: DataStore<Preferences>) {
     /** Makes the endpoint the active polisher. */
     suspend fun selectCustomEndpoint(id: String) {
         dataStore.edit {
+            if (customEndpoints(it).none { endpoint -> endpoint.id == id }) return@edit
             it[KEY_SELECTED_CUSTOM_ENDPOINT_ID] = id
             it[KEY_SELECTED_MODEL] = PolisherModel.CUSTOM.modelId
         }

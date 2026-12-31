@@ -163,6 +163,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _maskedEndpointKeys.value = container.settingsRepository.current().customEndpoints.mapNotNull { endpoint ->
                 container.secretVault.getCustomEndpointKey(endpoint.id)
                     ?.let { endpoint.id to SecretRedactor.maskForDisplay(it) }
+                    ?: if (container.secretVault.hasCustomEndpointKey(endpoint.id)) endpoint.id to "읽기 실패" else null
             }.toMap()
             container.notifyDataChanged()
         }

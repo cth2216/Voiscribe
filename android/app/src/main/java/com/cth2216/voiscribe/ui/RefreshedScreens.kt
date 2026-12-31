@@ -1333,7 +1333,11 @@ private fun CustomEndpointForm(initial: CustomEndpoint, maskedKey: String?, vm: 
     )
     OutlinedTextField(
         value = baseUrl,
-        onValueChange = { baseUrl = it },
+        onValueChange = {
+            vm.resetCustomConnection()
+            keyInput = ""
+            baseUrl = it
+        },
         label = { Text("Base URL (예: http://100.x.x.x:11434/v1)") },
         supportingText = {
             Text("외부 서버는 https://만 허용되며, 로컬(localhost/127.0.0.1) 및 Tailscale 서버는 HTTP를 허용합니다. 경로를 생략하면 /v1을 사용합니다.")
@@ -1344,7 +1348,10 @@ private fun CustomEndpointForm(initial: CustomEndpoint, maskedKey: String?, vm: 
     )
     OutlinedTextField(
         value = keyInput,
-        onValueChange = { keyInput = it },
+        onValueChange = {
+            vm.resetCustomConnection()
+            keyInput = it
+        },
         label = { Text("API 키 (선택 · Ollama 등 로컬 서버는 비워도 됨)") },
         supportingText = { Text(if (maskedKey != null) "저장됨 ($maskedKey)" else "미설정 (키 없이 요청)") },
         enabled = !connection.busy,
@@ -1354,7 +1361,10 @@ private fun CustomEndpointForm(initial: CustomEndpoint, maskedKey: String?, vm: 
     )
     if (maskedKey != null) {
         OutlinedButton(
-            onClick = { vm.deleteCustomEndpointKey(initial.id, baseUrl) },
+            onClick = {
+                keyInput = ""
+                vm.deleteCustomEndpointKey(initial.id, baseUrl)
+            },
             enabled = !connection.busy,
             colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error),
         ) {

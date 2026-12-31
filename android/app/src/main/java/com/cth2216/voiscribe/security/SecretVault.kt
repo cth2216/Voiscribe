@@ -47,6 +47,7 @@ interface SecretVault {
     /** One slot and AAD per custom endpoint. A blank [apiKey] deletes the key. */
     suspend fun saveCustomEndpointKey(endpointId: String, apiKey: String)
     suspend fun getCustomEndpointKey(endpointId: String): String?
+    suspend fun hasCustomEndpointKey(endpointId: String): Boolean = getCustomEndpointKey(endpointId) != null
 
     suspend fun saveGeminiApiKey(apiKey: String)
     suspend fun getGeminiApiKey(): String?
@@ -101,6 +102,13 @@ class DataStoreSecretVault(
 
     override suspend fun clearApiKey(slot: ApiKeySlot) {
         dataStore.edit { it.remove(slot.prefKey) }
+    }
+
+    // A temporarily unreadable ciphertext still belongs to its original server.
+    override suspend fun hasCustomEndpointKey(endpointId: String): Boolean {
+        val key = customEndpointSlot(endpointId)?.let { stringPreferencesKey("enc_$it") }
+            ?: ApiKeySlot.CUSTOM_POLISHER.prefKey
+        return key in dataStore.data.first()
     }
 
     override suspend fun saveCustomEndpointKey(endpointId: String, apiKey: String) {

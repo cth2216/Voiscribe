@@ -195,6 +195,8 @@ function EndpointForm({
   const deleteKey = () =>
     run(async () => {
       await invoke("delete_custom_endpoint_key", { id: initial.id });
+      setApiKey("");
+      setModels([]);
       await onConfigChanged();
       return "API 키를 삭제했습니다.";
     });
@@ -224,6 +226,7 @@ function EndpointForm({
           onChange={(e) => {
             setModels([]);
             setStatus(null);
+            setApiKey("");
             setBaseUrl(e.target.value);
           }}
         />
@@ -244,7 +247,11 @@ function EndpointForm({
             placeholder={maskedKey ?? "비워 두면 키 없이 요청합니다"}
             value={apiKey}
             disabled={busy}
-            onChange={(e) => setApiKey(e.target.value)}
+            onChange={(e) => {
+              setModels([]);
+              setStatus(null);
+              setApiKey(e.target.value);
+            }}
           />
           {maskedKey && (
             <button

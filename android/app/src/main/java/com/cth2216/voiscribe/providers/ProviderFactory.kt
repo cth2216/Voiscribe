@@ -55,7 +55,7 @@ object ProviderFactory {
     }
 
     /** Null for raw mode or an unusable polisher configuration; the pipeline then keeps the raw text. */
-    suspend fun polisher(settings: AppSettings, vault: SecretVault): PolisherProvider? {
+    suspend fun polisher(settings: AppSettings, vault: SecretVault, endpoints: CustomEndpointManager): PolisherProvider? {
         if (settings.polishMode.skipPolisher) return null
         val model = settings.selectedModel
         return runCatching {
@@ -75,7 +75,7 @@ object ProviderFactory {
                     require(name.isNotEmpty())
                     val root = CustomServerUrl.apiRoot(endpoint.baseUrl)
                     OpenAiCompatiblePolisherProvider(
-                        apiKey = vault.getCustomEndpointKey(endpoint.id).orEmpty(),
+                        apiKey = endpoints.polisherKey(endpoint),
                         modelName = name,
                         pricingModelId = "custom/$name",
                         baseUrl = root,

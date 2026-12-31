@@ -617,7 +617,9 @@ export default function SettingsApp() {
           (e) => e.id === draftSelected,
         )
           ? draftSelected
-          : config.selectedCustomEndpointId,
+          : draftRef.current.polisherModel === "custom"
+            ? null
+            : config.selectedCustomEndpointId,
       };
       snapshotRef.current = { ...snapshotRef.current, config };
       setSnapshot(snapshotRef.current);

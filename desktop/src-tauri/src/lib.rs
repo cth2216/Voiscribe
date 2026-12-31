@@ -280,7 +280,14 @@ impl AppState {
     /// Key for the polisher `cfg` selects; `None` when it has none.
     fn polisher_api_key(&self, cfg: &AppConfig) -> Result<Option<Zeroizing<String>>, String> {
         match (cfg.polisher_model, cfg.selected_custom_endpoint()) {
-            (PolisherModel::Custom, Some(endpoint)) => self.endpoint_api_key(&endpoint.id),
+            (PolisherModel::Custom, Some(endpoint)) => {
+                // A recording can outlive an edit. Read the key under the same lock as saves.
+                let current = self.config.lock().map_err(|_| "설정 잠금 오류")?;
+                if !current.custom_endpoints.contains(endpoint) {
+                    return Err("커스텀 엔드포인트가 변경되었습니다.".into());
+                }
+                self.endpoint_api_key(&endpoint.id)
+            }
             (PolisherModel::Custom, None) => Ok(None),
             (model, _) => self.api_key(model.credential_slot()),
         }
@@ -328,8 +335,10 @@ impl AppState {
         let mut next = current.clone();
         if endpoint.id.is_empty() {
             endpoint.id = Uuid::new_v4().to_string();
-            next.selected_custom_endpoint_id
-                .get_or_insert_with(|| endpoint.id.clone());
+            if next.polisher_model != PolisherModel::Custom {
+                next.selected_custom_endpoint_id
+                    .get_or_insert_with(|| endpoint.id.clone());
+            }
             next.custom_endpoints.push(endpoint.clone());
         } else {
             self.check_endpoint_server(&current, &endpoint.id, &endpoint.base_url)?;
@@ -377,7 +386,8 @@ impl AppState {
         typed: Zeroizing<String>,
     ) -> Result<Option<Zeroizing<String>>, String> {
         if let Some(id) = id {
-            self.check_endpoint_server(&self.current_config(), id, base_url)?;
+            let current = self.config.lock().map_err(|_| "설정 잠금 오류")?;
+            self.check_endpoint_server(&current, id, base_url)?;
             if typed.trim().is_empty() {
                 return self.endpoint_api_key(id);
             }
@@ -1347,6 +1357,9 @@ fn save_provider_api_key(
     api_key: String,
 ) -> Result<String, String> {
     let api_key = Zeroizing::new(api_key);
+    if slot == CredentialSlot::CustomPolisher {
+        return Err("커스텀 키는 엔드포인트 설정에서 저장해 주세요.".into());
+    }
     state.secret_stores[&slot]
         .save_api_key(&api_key)
         .map_err(|e| e.to_string())?;
@@ -1539,6 +1552,9 @@ async fn update_config(
     let sanitized = AppConfig {
         local_model_id: prev.local_model_id.clone(),
         custom_endpoints: prev.custom_endpoints.clone(),
+        // Only the disk loader may migrate the old single-server fields.
+        custom_polisher_base_url: String::new(),
+        custom_polisher_model: String::new(),
         ..config
     }
     .sanitized();
@@ -1554,7 +1570,21 @@ async fn update_config(
         register_configured_hotkey(&app, &sanitized)?;
     }
 
-    let saved = match state.config_store.save(&sanitized) {
+    let save_result = {
+        let mut current = state.config.lock().map_err(|_| "설정 잠금 오류")?;
+        // An endpoint edit or model install may have completed during OS integration.
+        let next = AppConfig {
+            local_model_id: current.local_model_id.clone(),
+            custom_endpoints: current.custom_endpoints.clone(),
+            ..sanitized
+        };
+        let result = state.config_store.save(&next);
+        if let Ok(saved) = &result {
+            *current = saved.clone();
+        }
+        result
+    };
+    let saved = match save_result {
         Ok(s) => s,
         Err(err) => {
             if hotkey_changed {
@@ -1569,9 +1599,6 @@ async fn update_config(
         }
     };
 
-    if let Ok(mut guard) = state.config.lock() {
-        *guard = saved.clone();
-    }
     if let Ok(mut err_guard) = state.config_load_error.lock() {
         *err_guard = None;
     }
@@ -2246,6 +2273,24 @@ mod tests {
     }
 
     #[test]
+    fn adding_an_endpoint_after_deletion_keeps_custom_polishing_unconfigured() {
+        let dir = tempdir().unwrap();
+        let cfg = AppConfig {
+            polisher_model: PolisherModel::Custom,
+            selected_custom_endpoint_id: Some("old".into()),
+            custom_endpoints: vec![endpoint("old", "https://old.example.com")],
+            ..AppConfig::default()
+        };
+        let state = test_state(dir.path(), &cfg);
+        state.delete_custom_endpoint("old").unwrap();
+        let saved = state
+            .save_custom_endpoint(endpoint("", "https://new.example.com"), "")
+            .unwrap();
+        assert!(saved.selected_custom_endpoint().is_none());
+        assert!(state.polisher_api_key(&cfg).is_err());
+    }
+
+    #[test]
     fn a_stored_endpoint_key_never_follows_a_changed_server() {
         let dir = tempdir().expect("tempdir");
         let state = test_state(dir.path(), &AppConfig::default());
@@ -2266,6 +2311,10 @@ mod tests {
         assert!(test_key(id, "https://b.example.com/v1", "").is_err());
         assert_eq!(test_key(None, "https://b.example.com/v1", "").unwrap(), "");
 
+        let stale = AppConfig {
+            polisher_model: PolisherModel::Custom,
+            ..state.current_config()
+        };
         let moved = endpoint(&saved.id, "https://b.example.com/v1");
         assert!(state.save_custom_endpoint(moved.clone(), "sk-fake-b").is_err());
         assert_eq!(state.current_config().custom_endpoints, vec![saved.clone()]);
@@ -2274,6 +2323,7 @@ mod tests {
             .delete_api_key()
             .unwrap();
         let cfg = state.save_custom_endpoint(moved.clone(), "sk-fake-b").unwrap();
+        assert!(state.polisher_api_key(&stale).is_err());
         assert_eq!(cfg.custom_endpoints, vec![moved]);
         assert_eq!(test_key(id, "https://b.example.com/v1", "").unwrap(), "sk-fake-b");
     }

@@ -12,7 +12,16 @@ class CustomEndpointManager(
     private val settings: SettingsRepository,
     private val vault: SecretVault,
 ) {
-    private val lock = Mutex()
+    // The overlay and settings screen can have different manager instances.
+    private companion object {
+        val lock = Mutex()
+    }
+
+    suspend fun polisherKey(endpoint: CustomEndpoint): String = lock.withLock {
+        // Dictation settings may predate a deletion or an address change.
+        require(settings.current().selectedCustomEndpoint == endpoint)
+        vault.getCustomEndpointKey(endpoint.id).orEmpty()
+    }
 
     /** Adds the endpoint when its ID is empty, otherwise replaces it. A blank [apiKeyInput] leaves the stored key as it is. */
     suspend fun save(endpoint: CustomEndpoint, apiKeyInput: String): CustomEndpoint = lock.withLock {
@@ -51,8 +60,10 @@ class CustomEndpointManager(
 
     /** Tests the server without saving anything. Uses the typed key, or the one stored for this exact server. */
     suspend fun loadModels(id: String, baseUrl: String, apiKeyInput: String): List<String> {
-        if (id.isNotEmpty()) savedFor(id, baseUrl)
-        val key = apiKeyInput.ifBlank { if (id.isEmpty()) "" else vault.getCustomEndpointKey(id).orEmpty() }
+        val key = lock.withLock {
+            if (id.isNotEmpty()) savedFor(id, baseUrl)
+            apiKeyInput.ifBlank { if (id.isEmpty()) "" else vault.getCustomEndpointKey(id).orEmpty() }
+        }
         return fetchCustomModels(baseUrl, key)
     }
 
@@ -61,7 +72,7 @@ class CustomEndpointManager(
         val saved = settings.current().customEndpoints.firstOrNull { it.id == id }
             ?: throw ProviderException.Invalid("커스텀 엔드포인트를 찾을 수 없습니다. 목록을 다시 확인해 주세요.")
         val sameServer = runCatching { CustomServerUrl.apiRoot(saved.baseUrl) }.getOrNull() == CustomServerUrl.apiRoot(baseUrl)
-        if (!sameServer && !vault.getCustomEndpointKey(id).isNullOrBlank()) {
+        if (!sameServer && vault.hasCustomEndpointKey(id)) {
             throw ProviderException.Invalid("서버 주소를 변경하려면 먼저 이 엔드포인트의 API 키를 삭제해 주세요.")
         }
         return saved

@@ -21,6 +21,7 @@ import com.cth2216.voiscribe.injector.AndroidClipboardAdapter
 import com.cth2216.voiscribe.injector.resolveVerifiedTargetNode
 import com.cth2216.voiscribe.providers.DictationPipeline
 import com.cth2216.voiscribe.providers.ProviderException
+import com.cth2216.voiscribe.providers.CustomEndpointManager
 import com.cth2216.voiscribe.providers.ProviderFactory
 import com.cth2216.voiscribe.storage.SttBackend
 import com.cth2216.voiscribe.security.SensitiveFieldGuard
@@ -385,7 +386,11 @@ object OverlayCoordinator {
                             container.localModels,
                             container.localSttRuntime,
                         ),
-                        polisherProvider = ProviderFactory.polisher(settings, container.secretVault),
+                        polisherProvider = ProviderFactory.polisher(
+                            settings,
+                            container.secretVault,
+                            CustomEndpointManager(container.settingsRepository, container.secretVault),
+                        ),
                         dictionaryStore = container.dictionaryStore,
                         usageHistoryStore = container.usageHistoryStore,
                         callRateGuard = container.callRateGuard,

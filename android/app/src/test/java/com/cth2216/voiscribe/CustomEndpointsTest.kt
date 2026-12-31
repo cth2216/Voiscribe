@@ -142,15 +142,20 @@ class CustomEndpointsTest {
         assertEquals(PolisherModel.CUSTOM, current.selectedModel)
 
         val request = PolishRequest("원문", PolishMode.LIGHT, PolisherModel.CUSTOM)
-        assertEquals("교정", ProviderFactory.polisher(current, vault)!!.polish(request).polishedText)
+        assertEquals("교정", ProviderFactory.polisher(current, vault, manager)!!.polish(request).polishedText)
         val sent = captured.single()
         assertEquals("/v1/chat/completions", sent.path)
         assertEquals("Bearer sk-fake-b", sent.authorization)
         assertTrue(sent.body.contains("\"model-b\""))
 
         // Deleting the selected endpoint must not send text to the remaining one.
+        manager.deleteKey(second.id)
+        manager.save(second.copy(baseUrl = "https://other.example.com"), "sk-new")
+        assertNull(ProviderFactory.polisher(current, vault, manager))
         manager.delete(second.id)
-        assertNull(ProviderFactory.polisher(settings.current(), vault))
+        manager.save(endpoint(base), "")
+        manager.save(settings.current().customEndpoints.first(), "")
+        assertNull(ProviderFactory.polisher(settings.current(), vault, manager))
     }
 
     @Test
@@ -194,6 +199,11 @@ class CustomEndpointsTest {
         assertEquals("sk-fake-a", crypto.decrypt(encrypted, "api_key_custom_endpoint_a".toByteArray()))
         store.edit { it[slot("b")] = encrypted }
         assertNull(dataVault.getCustomEndpointKey("b"))
+        assertTrue(dataVault.hasCustomEndpointKey("b"))
+        settings.saveCustomEndpoint(endpoint(base, id = "b"))
+        assertInvalid {
+            CustomEndpointManager(settings, dataVault).save(endpoint("https://other.example.com", id = "b"), "")
+        }
 
         dataVault.saveCustomEndpointKey("a", "")
         assertFalse(slot("a") in store.data.first())
