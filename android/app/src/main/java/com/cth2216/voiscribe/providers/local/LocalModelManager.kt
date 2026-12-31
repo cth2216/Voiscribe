@@ -145,6 +145,9 @@ class LocalModelManager(
     fun cancelDownload() {
         job?.cancel()
         call?.cancel()
+        if (_downloadState.value is ModelDownloadState.NeedsMeteredConfirmation) {
+            _downloadState.value = ModelDownloadState.Idle
+        }
     }
 
     suspend fun delete(modelId: String) {

@@ -22,12 +22,19 @@ function formatTime(secs: number): string {
   return `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
 }
 
+function isLocalTranscribing(state: OverlayStatePayload): boolean {
+  return (
+    state.phase === "transcribing" &&
+    (state.message.includes("로컬") || state.message.includes("Esc"))
+  );
+}
+
 function getCompactMessage(state: OverlayStatePayload): string {
   switch (state.phase) {
     case "recording":
       return "녹음 중";
     case "transcribing":
-      return "변환 중";
+      return isLocalTranscribing(state) ? "로컬 인식 중" : "변환 중";
     case "polishing":
       return "교정 중";
     case "done":
@@ -83,10 +90,15 @@ export function OverlayApp() {
       state.message.includes("경고") ||
       state.message.includes("기본 마이크"));
   const showCloseBtn = state.phase === "error" && !isTransientError;
+  const localCancelable = isLocalTranscribing(state);
 
   const handleClose = () => {
     setState(INITIAL_STATE);
     void getCurrentWindow().hide();
+  };
+
+  const handleCancelLocal = () => {
+    void invoke("cancel_recording").catch(() => {});
   };
 
   return (
@@ -106,6 +118,16 @@ export function OverlayApp() {
               ? `-${state.remainingSecs}s`
               : formatTime(state.elapsedSecs)}
           </span>
+        ) : localCancelable ? (
+          <button
+            type="button"
+            className="capsule-esc-btn"
+            onClick={handleCancelLocal}
+            title="Esc 키를 누르거나 클릭하여 로컬 인식 취소"
+            aria-label="로컬 인식 취소 (Esc)"
+          >
+            Esc
+          </button>
         ) : showCloseBtn ? (
           <button
             type="button"

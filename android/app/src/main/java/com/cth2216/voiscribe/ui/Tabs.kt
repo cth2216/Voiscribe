@@ -54,6 +54,132 @@ import java.util.Locale
 import kotlin.math.roundToInt
 
 @Composable
+fun UsageDashboardCards(
+    state: MainUiSnapshot,
+    onRecoverCorrupt: () -> Unit,
+    onResetStats: (() -> Unit)? = null,
+) {
+    val stats = state.dashboard
+
+    if (state.storageCorruptMessage != null) {
+        Card(
+            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    text = "예산/사용량 파일 손상 감지 (안전 차단)",
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.onErrorContainer,
+                )
+                Text(
+                    text = state.storageCorruptMessage,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onErrorContainer,
+                )
+                Button(onClick = onRecoverCorrupt) {
+                    Text("손상 파일 백업 및 복구")
+                }
+            }
+        }
+    }
+
+    if (stats != null) {
+        val budget = stats.budget
+        val progress = (budget.percentUsed / 100.0).toFloat().coerceIn(0f, 1f)
+        Card(
+            modifier = Modifier.fillMaxWidth(),
+            colors = CardDefaults.cardColors(
+                containerColor = when (budget.level) {
+                    BudgetLevel.EXCEEDED -> MaterialTheme.colorScheme.errorContainer
+                    BudgetLevel.WARNING -> MaterialTheme.colorScheme.tertiaryContainer
+                    BudgetLevel.OK -> MaterialTheme.colorScheme.surfaceVariant
+                },
+            ),
+        ) {
+            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = "월 예산 한도 (${budget.monthKey})",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    if (onResetStats != null) {
+                        TextButton(onClick = onResetStats) {
+                            Text("통계 초기화")
+                        }
+                    }
+                }
+                Text(
+                    text = String.format(
+                        Locale.US,
+                        "$%.4f / $%.2f (약 %,d원 · %.1f%%)",
+                        budget.monthlySpentUsd,
+                        budget.monthlyLimitUsd,
+                        budget.monthlySpentKrw.roundToInt(),
+                        budget.percentUsed,
+                    ),
+                    style = MaterialTheme.typography.bodyLarge,
+                    fontWeight = FontWeight.Medium,
+                )
+                LinearProgressIndicator(
+                    progress = { progress },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Text(
+                    text = String.format(
+                        Locale.US,
+                        "경고선: %d%% ($%.2f) · 도달 시 유료 API 자동 차단 ($%.2f)",
+                        budget.warnPercent,
+                        budget.warnThresholdUsd,
+                        budget.monthlyLimitUsd,
+                    ),
+                    style = MaterialTheme.typography.bodySmall,
+                )
+                budget.message?.let { msg ->
+                    Text(
+                        text = msg,
+                        style = MaterialTheme.typography.bodySmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                }
+            }
+        }
+
+        Card(modifier = Modifier.fillMaxWidth()) {
+            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text("받아쓴 단어 · 글자 수", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                StatRow("오늘", "${stats.todayWords}단어 / ${stats.todayChars}자")
+                StatRow("이번 달", "${stats.monthWords}단어 / ${stats.monthChars}자")
+                StatRow("전체 누적", "${stats.totalWords}단어 / ${stats.totalChars}자")
+            }
+        }
+
+        Card(modifier = Modifier.fillMaxWidth()) {
+            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text("토큰 · 예상 금액 · 지연", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                StatRow("이번 달 STT 토큰", "입력 ${stats.monthSttInputTokens} / 출력 ${stats.monthSttOutputTokens}")
+                StatRow("이번 달 교정 토큰", "입력 ${stats.monthPolishInputTokens} / 출력 ${stats.monthPolishOutputTokens}")
+                StatRow("전체 STT 토큰", "입력 ${stats.totalSttInputTokens} / 출력 ${stats.totalSttOutputTokens}")
+                StatRow("전체 교정 토큰", "입력 ${stats.totalPolishInputTokens} / 출력 ${stats.totalPolishOutputTokens}")
+                HorizontalDivider()
+                StatRow(
+                    "누적 예상 금액",
+                    String.format(Locale.US, "$%.4f (약 %,d원)", stats.totalCostUsd, stats.totalCostKrw.roundToInt()),
+                )
+                StatRow("총 녹음 시간", String.format(Locale.US, "%.1f초 (%d회 호출)", stats.totalAudioDurationSec, stats.totalCalls))
+                StatRow("평균 변환 지연", "${stats.avgLatencyMs} ms")
+            }
+        }
+    }
+}
+
+@Composable
 fun DashboardTab(
     state: MainUiSnapshot,
     onRecoverCorrupt: () -> Unit,
@@ -61,7 +187,6 @@ fun DashboardTab(
 ) {
     val context = LocalContext.current
     val overlayVisible by OverlayCoordinator.overlayVisible.collectAsState()
-    val stats = state.dashboard
 
     Column(
         modifier = Modifier
@@ -70,35 +195,11 @@ fun DashboardTab(
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        if (state.storageCorruptMessage != null) {
-            Card(
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer),
-                modifier = Modifier.fillMaxWidth(),
-            ) {
-                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text(
-                        text = "예산/사용량 파일 손상 감지 (안전 차단)",
-                        fontWeight = FontWeight.Bold,
-                        color = MaterialTheme.colorScheme.onErrorContainer,
-                    )
-                    Text(
-                        text = state.storageCorruptMessage,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onErrorContainer,
-                    )
-                    Button(onClick = onRecoverCorrupt) {
-                        Text("손상 파일 백업 및 복구")
-                    }
-                }
-            }
-        }
-
-        // Quick Floating Overlay Control
         Card(modifier = Modifier.fillMaxWidth()) {
             Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("플로팅 마이크 빠른 제어", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
                 Text(
-                    text = "현재 모드: ${state.settings.polishMode.label} · ${state.settings.selectedModel.modelId}",
+                    text = "현재 모드: ${state.settings.polishMode.label}",
                     style = MaterialTheme.typography.bodySmall,
                 )
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -107,7 +208,7 @@ fun DashboardTab(
                     ) {
                         Text(if (overlayVisible) "플로팅 아이콘 숨기기" else "플로팅 아이콘 표시")
                     }
-                    if (state.settings.isPaired) {
+                    if (state.settings.syncEnabled && state.settings.isPaired) {
                         OutlinedButton(onClick = onSyncNow) {
                             Text("지금 동기화")
                         }
@@ -116,91 +217,10 @@ fun DashboardTab(
             }
         }
 
-        if (stats != null) {
-            // Budget Hard Cap Card
-            val budget = stats.budget
-            val progress = (budget.percentUsed / 100.0).toFloat().coerceIn(0f, 1f)
-            Card(
-                modifier = Modifier.fillMaxWidth(),
-                colors = CardDefaults.cardColors(
-                    containerColor = when (budget.level) {
-                        BudgetLevel.EXCEEDED -> MaterialTheme.colorScheme.errorContainer
-                        BudgetLevel.WARNING -> MaterialTheme.colorScheme.tertiaryContainer
-                        BudgetLevel.OK -> MaterialTheme.colorScheme.surfaceVariant
-                    },
-                ),
-            ) {
-                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text(
-                        text = "PC+Android 합산 월 예산 한도 (${budget.monthKey})",
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.SemiBold,
-                    )
-                    Text(
-                        text = String.format(
-                            Locale.US,
-                            "$%.4f / $%.2f (약 %,d원 · %.1f%%)",
-                            budget.monthlySpentUsd,
-                            budget.monthlyLimitUsd,
-                            budget.monthlySpentKrw.roundToInt(),
-                            budget.percentUsed,
-                        ),
-                        style = MaterialTheme.typography.bodyLarge,
-                        fontWeight = FontWeight.Medium,
-                    )
-                    LinearProgressIndicator(
-                        progress = { progress },
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                    Text(
-                        text = String.format(
-                            Locale.US,
-                            "경고선: %d%% ($%.2f) · 도달 시 API 자동 차단 ($%.2f)",
-                            budget.warnPercent,
-                            budget.warnThresholdUsd,
-                            budget.monthlyLimitUsd,
-                        ),
-                        style = MaterialTheme.typography.bodySmall,
-                    )
-                    budget.message?.let { msg ->
-                        Text(
-                            text = msg,
-                            style = MaterialTheme.typography.bodySmall,
-                            fontWeight = FontWeight.SemiBold,
-                            color = MaterialTheme.colorScheme.error,
-                        )
-                    }
-                }
-            }
-
-            // Words & Chars
-            Card(modifier = Modifier.fillMaxWidth()) {
-                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text("받아쓴 단어 · 글자 수", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
-                    StatRow("오늘", "${stats.todayWords}단어 / ${stats.todayChars}자")
-                    StatRow("이번 달", "${stats.monthWords}단어 / ${stats.monthChars}자")
-                    StatRow("전체 누적", "${stats.totalWords}단어 / ${stats.totalChars}자")
-                }
-            }
-
-            // Tokens & Cost
-            Card(modifier = Modifier.fillMaxWidth()) {
-                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text("토큰 · 예상 금액 · 지연", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
-                    StatRow("이번 달 STT 토큰", "입력 ${stats.monthSttInputTokens} / 출력 ${stats.monthSttOutputTokens}")
-                    StatRow("이번 달 교정 토큰", "입력 ${stats.monthPolishInputTokens} / 출력 ${stats.monthPolishOutputTokens}")
-                    StatRow("전체 STT 토큰", "입력 ${stats.totalSttInputTokens} / 출력 ${stats.totalSttOutputTokens}")
-                    StatRow("전체 교정 토큰", "입력 ${stats.totalPolishInputTokens} / 출력 ${stats.totalPolishOutputTokens}")
-                    HorizontalDivider()
-                    StatRow(
-                        "누적 예상 금액",
-                        String.format(Locale.US, "$%.4f (약 %,d원)", stats.totalCostUsd, stats.totalCostKrw.roundToInt()),
-                    )
-                    StatRow("총 녹음 시간", String.format(Locale.US, "%.1f초 (%d회 호출)", stats.totalAudioDurationSec, stats.totalCalls))
-                    StatRow("평균 변환 지연", "${stats.avgLatencyMs} ms")
-                }
-            }
-        }
+        UsageDashboardCards(
+            state = state,
+            onRecoverCorrupt = onRecoverCorrupt,
+        )
     }
 }
 
@@ -417,6 +437,7 @@ private fun DictionaryEditDialog(
 @Composable
 fun SyncTab(
     state: MainUiSnapshot,
+    onToggleSyncEnabled: (Boolean) -> Unit,
     onScanQr: () -> Unit,
     onPairManual: (String) -> Unit,
     onSyncNow: () -> Unit,
@@ -432,6 +453,36 @@ fun SyncTab(
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
+        Card(modifier = Modifier.fillMaxWidth()) {
+            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = "기기 동기화 (선택)",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    Switch(
+                        checked = state.settings.syncEnabled,
+                        onCheckedChange = onToggleSyncEnabled,
+                    )
+                }
+                Text(
+                    text = "PC와 스마트폰에서 입력 기록·개인 사전을 함께 쓰고 싶을 때만 켜는 선택 기능입니다. " +
+                        "한 기기만 사용한다면 꺼둔 채로 완전히 무료·오프라인 사용이 가능합니다.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
+
+        if (!state.settings.syncEnabled) {
+            return@Column
+        }
+
         Card(modifier = Modifier.fillMaxWidth()) {
             Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text("Tailscale 직결 동기화 상태", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
@@ -450,7 +501,7 @@ fun SyncTab(
                         OutlinedButton(onClick = onUnpair) { Text("페어링 해제") }
                     }
                 } else {
-                    Text("아직 Windows 호스트와 페어링되지 않았습니다. (오프라인 독립 동작 가능)")
+                    Text("아직 Windows 호스트와 페어링되지 않았습니다. PC와 스마트폰에 Tailscale을 로그인한 뒤 아래에서 페어링하세요.")
                 }
                 when (val s = state.syncState) {
                     is SyncUiState.Success -> Text(
@@ -471,7 +522,8 @@ fun SyncTab(
             Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("Windows 호스트 페어링", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
                 Text(
-                    "Windows Voiscribe의 동기화 화면에서 QR 코드를 스캔하거나 연결 코드(voiscribe://pair?...)를 붙여넣으세요. Gemini API 키와 음성은 절대 전송되지 않습니다.",
+                    "Windows Voiscribe의 '기기 동기화 (선택)' 화면에서 QR 코드를 스캔하거나 연결 코드(voiscribe://pair?...)를 붙여넣으세요. " +
+                        "모든 API 키와 녹음 음성은 절대 전송되지 않습니다.",
                     style = MaterialTheme.typography.bodySmall,
                 )
                 Button(onClick = onScanQr, modifier = Modifier.fillMaxWidth()) {
@@ -545,15 +597,10 @@ fun SettingsTab(
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
-        // API Key Card
         Card(modifier = Modifier.fillMaxWidth()) {
             Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("Gemini API 키 (Android Keystore 암호화)", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
                 Text("현재 저장된 키: ${state.maskedApiKey}", style = MaterialTheme.typography.bodySmall)
-                Text(
-                    "데이터 처리 고지: 녹음된 음성은 전사·교정을 위해 Google Gemini API로 전송됩니다. 유료 Tier 1(결제 계정 연결)은 모델 학습에 데이터를 사용하지 않으며, 무료 티어는 Google 정책에 따라 검토·학습에 활용될 수 있습니다.",
-                    style = MaterialTheme.typography.bodySmall,
-                )
                 OutlinedTextField(
                     value = apiKeyInput,
                     onValueChange = { apiKeyInput = it },
@@ -577,10 +624,9 @@ fun SettingsTab(
             }
         }
 
-        // Model selection
         Card(modifier = Modifier.fillMaxWidth()) {
             Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text("교정 모델 선택 (STT: gemini-transcribe-1 고정)", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                Text("교정 모델 선택", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
                 PolisherModel.entries.forEach { model ->
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
@@ -599,7 +645,6 @@ fun SettingsTab(
             }
         }
 
-        // Polish mode
         Card(modifier = Modifier.fillMaxWidth()) {
             Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text("교정 모드", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
@@ -621,7 +666,6 @@ fun SettingsTab(
             }
         }
 
-        // Overlay & Clipboard-only mode
         Card(modifier = Modifier.fillMaxWidth()) {
             Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("플로팅 아이콘 및 입력 방식", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
@@ -651,7 +695,6 @@ fun SettingsTab(
             }
         }
 
-        // Recording duration & monthly budget limit
         Card(modifier = Modifier.fillMaxWidth()) {
             Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("녹음 시간 및 월 예산 한도", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
@@ -675,7 +718,7 @@ fun SettingsTab(
                 }
                 if (state.settings.vadAutoStopEnabled) {
                     Text(
-                        "발화 후 무음 대기 시간: ${String.format("%.1f", state.settings.vadSilenceSecs)}초",
+                        "발화 후 무음 대기 시간: ${String.format(Locale.US, "%.1f", state.settings.vadSilenceSecs)}초",
                         style = MaterialTheme.typography.bodySmall,
                     )
                     Slider(
@@ -705,7 +748,6 @@ fun SettingsTab(
             }
         }
 
-        // Security/Banking app blacklist editor
         Card(modifier = Modifier.fillMaxWidth()) {
             Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("보안·금융 앱 차단 목록 (줄바꿈 구분)", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
@@ -733,7 +775,7 @@ fun SettingsTab(
             onClick = onReopenOnboarding,
             modifier = Modifier.fillMaxWidth(),
         ) {
-            Text("4단계 권한 온보딩 가이드 다시 열기")
+            Text("초기 설정 온보딩 가이드 다시 열기")
         }
 
         Spacer(modifier = Modifier.height(16.dp))

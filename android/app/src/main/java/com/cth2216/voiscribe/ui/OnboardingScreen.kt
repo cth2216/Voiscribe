@@ -19,15 +19,18 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
-import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
@@ -44,10 +47,17 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.cth2216.voiscribe.overlay.VoiscribeAccessibilityService
+import com.cth2216.voiscribe.providers.local.ModelDownloadState
+import java.util.Locale
+
+private const val DEFAULT_LOCAL_MODEL_ID = "tinyasr-ko"
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun OnboardingScreen(
+    state: MainUiSnapshot,
+    onDownloadModel: (modelId: String, allowMetered: Boolean) -> Unit,
+    onCancelDownload: () -> Unit,
     onFinish: () -> Unit,
 ) {
     val context = LocalContext.current
@@ -86,10 +96,22 @@ fun OnboardingScreen(
     val overlayGranted = remember(refreshTick) { Settings.canDrawOverlays(context) }
     val accessibilityEnabled = remember(refreshTick) { VoiscribeAccessibilityService.isConnected() }
 
+    val modelInstalled = DEFAULT_LOCAL_MODEL_ID in state.installedModelIds || state.installedModelIds.isNotEmpty()
+    val dl = state.modelDownload
+    val meteredPrompt = dl as? ModelDownloadState.NeedsMeteredConfirmation
+
+    if (meteredPrompt != null) {
+        MeteredDownloadConfirmDialog(
+            bytes = meteredPrompt.bytes,
+            onConfirm = { onDownloadModel(meteredPrompt.modelId, true) },
+            onDismiss = onCancelDownload,
+        )
+    }
+
     Scaffold(
         topBar = {
             TopAppBar(
-                title = { Text("Voiscribe 초기 권한 설정 (4단계)") },
+                title = { Text("Voiscribe 초기 설정 (5단계)") },
             )
         },
     ) { innerPadding ->
@@ -102,7 +124,7 @@ fun OnboardingScreen(
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             Text(
-                text = "Galaxy S24 (Android 14+)에서 입력창 자동 감지 플로팅 마이크와 자동 입력을 사용하려면 아래 4단계를 순서대로 완료해 주세요.",
+                text = "권한 4단계와 무료 오프라인 모델 1단계를 완료하면 API 키·계정·Tailscale 없이 바로 받아쓰기를 시작할 수 있습니다.",
                 style = MaterialTheme.typography.bodyMedium,
             )
 
@@ -194,15 +216,145 @@ fun OnboardingScreen(
                 }
             }
 
+            // Step 5: Free Offline Local Model Install (TinyASR Korean)
+            OnboardingStepCard(
+                step = 5,
+                title = "무료 오프라인 모델 설치 (TinyASR 한국어 · 약 40 MB)",
+                done = modelInstalled,
+                description = "API 키 없이 기기 안에서 바로 한국어 음성을 인식합니다. " +
+                    "네트워크 요금이 발생하지 않으며, 다른 로컬 모델이나 API는 나중에 설정에서 언제든 바꿀 수 있습니다.",
+            ) {
+                when {
+                    modelInstalled -> {
+                        Text(
+                            text = "설치 완료 · API 키 없이 바로 오프라인 음성 입력을 사용할 수 있습니다.",
+                            style = MaterialTheme.typography.bodySmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.primary,
+                        )
+                    }
+                    dl is ModelDownloadState.Downloading && dl.modelId == DEFAULT_LOCAL_MODEL_ID -> {
+                        val progress = if (dl.totalBytes > 0L) {
+                            (dl.doneBytes.toFloat() / dl.totalBytes.toFloat()).coerceIn(0f, 1f)
+                        } else {
+                            0f
+                        }
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text(
+                                text = "다운로드 중... ${formatBytesMb(dl.doneBytes)} / ${formatBytesMb(dl.totalBytes)} (${(progress * 100).toInt()}%)",
+                                style = MaterialTheme.typography.bodySmall,
+                                fontWeight = FontWeight.Medium,
+                            )
+                            LinearProgressIndicator(
+                                progress = { progress },
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                            OutlinedButton(onClick = onCancelDownload) {
+                                Text("다운로드 취소")
+                            }
+                        }
+                    }
+                    dl is ModelDownloadState.Verifying && dl.modelId == DEFAULT_LOCAL_MODEL_ID -> {
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text(
+                                text = "무결성 검증 및 압축 해제 중...",
+                                style = MaterialTheme.typography.bodySmall,
+                                fontWeight = FontWeight.Medium,
+                            )
+                            LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                            OutlinedButton(onClick = onCancelDownload) {
+                                Text("취소")
+                            }
+                        }
+                    }
+                    else -> {
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            if (dl is ModelDownloadState.Failed && dl.modelId == DEFAULT_LOCAL_MODEL_ID) {
+                                Text(
+                                    text = dl.message,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.error,
+                                )
+                            } else if (dl is ModelDownloadState.Cancelled && dl.modelId == DEFAULT_LOCAL_MODEL_ID) {
+                                Text(
+                                    text = "다운로드가 취소되었습니다. 다시 누르면 이어받습니다.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            Button(
+                                onClick = { onDownloadModel(DEFAULT_LOCAL_MODEL_ID, false) },
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                val resumeLabel = dl is ModelDownloadState.Cancelled || dl is ModelDownloadState.Failed
+                                Text(
+                                    if (resumeLabel) {
+                                        "다운로드 이어받기 (TinyASR 한국어 · 약 40 MB)"
+                                    } else {
+                                        "무료 오프라인 모델 설치 (TinyASR 한국어 · 약 40 MB)"
+                                    },
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
             Spacer(modifier = Modifier.height(8.dp))
 
-            Button(
-                onClick = onFinish,
-                modifier = Modifier.fillMaxWidth(),
-            ) {
-                Text("시작하기 (나중에 설정에서도 변경 가능)")
+            if (modelInstalled) {
+                Button(
+                    onClick = onFinish,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text("시작하기")
+                }
+            } else {
+                OutlinedButton(
+                    onClick = onFinish,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text("나중에 설정에서 설치 / API 사용")
+                }
             }
         }
+    }
+}
+
+@Composable
+internal fun MeteredDownloadConfirmDialog(
+    bytes: Long,
+    onConfirm: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("모바일 데이터로 다운로드할까요?") },
+        text = {
+            Text(
+                "현재 Wi-Fi가 아닌 모바일 데이터(종량제 네트워크)에 연결되어 있습니다.\n" +
+                    "약 ${formatBytesMb(bytes)}의 로컬 음성 인식 모델을 다운로드합니다.",
+            )
+        },
+        confirmButton = {
+            Button(onClick = onConfirm) {
+                Text("모바일 데이터로 다운로드")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("취소")
+            }
+        },
+    )
+}
+
+internal fun formatBytesMb(bytes: Long): String {
+    val mb = bytes / 1_000_000.0
+    return if (mb >= 100.0) {
+        String.format(Locale.US, "%.0f MB", mb)
+    } else {
+        String.format(Locale.US, "%.1f MB", mb)
     }
 }
 
@@ -245,6 +397,7 @@ private fun OnboardingStepCard(
                     text = "$step. $title",
                     style = MaterialTheme.typography.titleMedium,
                     fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.weight(1f),
                 )
                 Text(
                     text = if (done) "완료" else "필요",

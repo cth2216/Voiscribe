@@ -7,34 +7,19 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.padding
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Book
-import androidx.compose.material.icons.filled.History
-import androidx.compose.material.icons.filled.Home
-import androidx.compose.material.icons.filled.Settings
-import androidx.compose.material.icons.filled.Sync
-import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.Icon
-import androidx.compose.material3.NavigationBar
-import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
-import androidx.compose.material3.Text
-import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.cth2216.voiscribe.storage.DictionaryImportMode
@@ -45,14 +30,6 @@ import java.io.ByteArrayOutputStream
 import java.io.InputStream
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
-
-private enum class MainTab(val label: String, val icon: ImageVector) {
-    HOME("홈", Icons.Filled.Home),
-    HISTORY("기록", Icons.Filled.History),
-    DICTIONARY("사전", Icons.Filled.Book),
-    SYNC("동기화", Icons.Filled.Sync),
-    SETTINGS("설정", Icons.Filled.Settings),
-}
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -80,7 +57,6 @@ internal fun readBoundedUtf8(input: InputStream, maxBytes: Int): String {
     return out.toString(Charsets.UTF_8.name())
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun VoiscribeRootScreen(
     vm: MainViewModel = viewModel(),
@@ -89,7 +65,6 @@ private fun VoiscribeRootScreen(
     val ioScope = rememberCoroutineScope()
     val state by vm.uiState.collectAsState()
     var forceOnboarding by remember { mutableStateOf(false) }
-    var selectedTabIndex by remember { mutableIntStateOf(0) }
     var pendingImportMode by remember { mutableStateOf(DictionaryImportMode.MERGE) }
     val snackbarHostState = remember { SnackbarHostState() }
 
@@ -149,6 +124,9 @@ private fun VoiscribeRootScreen(
 
     if (!state.settings.onboardingCompleted || forceOnboarding) {
         OnboardingScreen(
+            state = state,
+            onDownloadModel = vm::downloadModel,
+            onCancelDownload = vm::cancelModelDownload,
             onFinish = {
                 forceOnboarding = false
                 vm.completeOnboarding()
@@ -158,12 +136,18 @@ private fun VoiscribeRootScreen(
     }
 
     var showSettings by remember { mutableStateOf(false) }
+    var initialSettingsCategory by remember { mutableStateOf<SettingsCategory?>(null) }
 
     if (showSettings) {
         SettingsHubScreen(
             state = state,
             vm = vm,
-            onBackToMain = { showSettings = false },
+            snackbarHostState = snackbarHostState,
+            initialCategory = initialSettingsCategory,
+            onBackToMain = {
+                showSettings = false
+                initialSettingsCategory = null
+            },
             onOpenQrScanner = {
                 qrLauncher.launch(Intent(context, QrScannerActivity::class.java))
             },
@@ -174,6 +158,7 @@ private fun VoiscribeRootScreen(
             },
             onReplayOnboarding = {
                 showSettings = false
+                initialSettingsCategory = null
                 forceOnboarding = true
             },
         )
@@ -185,7 +170,12 @@ private fun VoiscribeRootScreen(
     ) { innerPadding ->
         MainStatusScreen(
             state = state,
-            onOpenSettings = { showSettings = true },
+            onDownloadModel = vm::downloadModel,
+            onCancelDownload = vm::cancelModelDownload,
+            onOpenSettings = { category ->
+                initialSettingsCategory = category
+                showSettings = true
+            },
             modifier = Modifier.padding(innerPadding),
         )
     }

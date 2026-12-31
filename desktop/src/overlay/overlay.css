@@ -137,6 +137,24 @@ body,
   background: rgba(255, 255, 255, 0.1);
 }
 
+.capsule-esc-btn {
+  background: rgba(53, 208, 186, 0.16);
+  color: #35d0ba;
+  border: 1px solid rgba(53, 208, 186, 0.45);
+  border-radius: 6px;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1;
+  padding: 4px 6px;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.capsule-esc-btn:hover {
+  background: rgba(53, 208, 186, 0.28);
+  color: #ffffff;
+}
+
 .level-track {
   width: 100%;
   height: 4px;

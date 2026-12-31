@@ -1664,7 +1664,10 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
         .tooltip("Voiscribe — 음성 입력")
         .on_menu_event(|app, event| match event.id.as_ref() {
             "open_settings" => {
-                let _ = open_settings_window(app.clone());
+                let app_open = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    let _ = open_settings_window(app_open).await;
+                });
             }
             "toggle_recording" => {
                 handle_toggle_recording(app);

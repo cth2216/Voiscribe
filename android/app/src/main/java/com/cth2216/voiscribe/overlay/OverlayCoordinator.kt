@@ -365,9 +365,14 @@ object OverlayCoordinator {
         capturedTarget: FocusTargetSnapshot?,
     ) {
         val container = VoiscribeAppContainer.get(appContext)
-        _phase.value = DictationPhase.Processing("음성 인식 및 교정 중...")
-
         val capturedSettings = recordingSettings
+        val processingLabel = if (capturedSettings?.sttBackend == SttBackend.Local) {
+            "로컬 인식 중 · 길게 눌러 취소"
+        } else {
+            "음성 인식 중..."
+        }
+        _phase.value = DictationPhase.Processing(processingLabel)
+
         processingJob = scope.launch(Dispatchers.IO) {
             try {
                 val settings = capturedSettings ?: container.settingsRepository.current()

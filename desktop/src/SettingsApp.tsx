@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { emit } from "@tauri-apps/api/event";
+import { emit, listen } from "@tauri-apps/api/event";
 import {
   getCurrentWindow,
   PhysicalPosition,
@@ -13,18 +13,36 @@ import { HistoryPanel } from "./components/HistoryPanel";
 import { HotkeyRecorder } from "./components/HotkeyRecorder";
 import { SyncPanel } from "./components/SyncPanel";
 import { UsageDashboard } from "./components/UsageDashboard";
+import {
+  defaultPolisherModelForProvider,
+  formatBytesMb,
+  localModelShortNote,
+  polisherCredentialSlot,
+  polisherProviderOf,
+  STATIC_OPEN_SOURCE_NOTICES,
+  sttApiCredentialSlot,
+  sttApiProviderOf,
+  type PolisherProviderId,
+  type SttApiProviderId,
+} from "./modelLabels";
 import type {
+  ApiKeyStatus,
   AppConfig,
   AppSnapshot,
   ConfigUpdateResponse,
+  CredentialSlot,
   DictionaryEntry,
   DictionaryImportMode,
   DictionaryMergeReport,
   DictionaryUpsertInput,
   HistoryItem,
+  LocalModelsStatus,
   MicStatus,
+  ModelProgress,
   PolishMode,
   PolisherModel,
+  SttApiModel,
+  SttBackend,
   SyncStatusInfo,
   TerminalPasteMode,
   TriggerMode,
@@ -51,8 +69,40 @@ const TABS: { id: SettingsTab; label: string }[] = [
   { id: "api", label: "API 연결" },
   { id: "dictionary", label: "개인 사전" },
   { id: "history", label: "입력 기록" },
-  { id: "sync", label: "동기화" },
+  { id: "sync", label: "기기 동기화 (선택)" },
   { id: "about", label: "정보" },
+];
+
+const SHARED_PROVIDER_CARDS: {
+  slot: CredentialSlot;
+  title: string;
+  role: string;
+  placeholder: string;
+}[] = [
+  {
+    slot: "gemini",
+    title: "Google Gemini",
+    role: "전사·교정 공용",
+    placeholder: "AIza... Gemini API 키 입력",
+  },
+  {
+    slot: "openai",
+    title: "OpenAI",
+    role: "전사·교정 공용",
+    placeholder: "sk-... OpenAI API 키 입력",
+  },
+  {
+    slot: "groq",
+    title: "Groq",
+    role: "음성 전사",
+    placeholder: "gsk_... Groq API 키 입력",
+  },
+  {
+    slot: "anthropic",
+    title: "Anthropic",
+    role: "문장 교정",
+    placeholder: "sk-ant-... Anthropic API 키 입력",
+  },
 ];
 
 const TAB_STORAGE_KEY = "voscribe.settings.tab";
@@ -76,6 +126,20 @@ export default function SettingsApp() {
   const [saving, setSaving] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
 
+  const [autostartEnabled, setAutostartEnabled] = useState(false);
+  const [autostartBusy, setAutostartBusy] = useState(false);
+
+  const [modelsStatus, setModelsStatus] = useState<LocalModelsStatus | null>(
+    null,
+  );
+  const [installingModelId, setInstallingModelId] = useState<string | null>(
+    null,
+  );
+  const [modelProgress, setModelProgress] = useState<ModelProgress | null>(
+    null,
+  );
+  const [modelNotice, setModelNotice] = useState<string | null>(null);
+
   const [micList, setMicList] = useState<string[]>([]);
   const [micStatus, setMicStatus] = useState<MicStatus>({
     connected: true,
@@ -88,7 +152,14 @@ export default function SettingsApp() {
   const streamRef = useRef<MediaStream | null>(null);
   const rafRef = useRef<number | null>(null);
 
-  const [apiKeyInput, setApiKeyInput] = useState("");
+  const [keyInputs, setKeyInputs] = useState<Record<CredentialSlot, string>>({
+    gemini: "",
+    openai: "",
+    groq: "",
+    anthropic: "",
+    custom_polisher: "",
+  });
+  const [apiKeyStatuses, setApiKeyStatuses] = useState<ApiKeyStatus[]>([]);
   const [dictEntries, setDictEntries] = useState<DictionaryEntry[]>([]);
   const [historyItems, setHistoryItems] = useState<HistoryItem[]>([]);
   const [syncStatus, setSyncStatus] = useState<SyncStatusInfo | null>(null);
@@ -96,28 +167,83 @@ export default function SettingsApp() {
   const loadSnapshot = useCallback(async (forceDraft = false) => {
     const snap = await invoke<AppSnapshot>("get_app_snapshot");
     setSnapshot(snap);
+    setApiKeyStatuses(snap.apiKeys ?? []);
     if (forceDraft || !dirtyRef.current) {
       setDraft(snap.config);
       setDirty(false);
     }
-    const [devs, status, dict, hist, sync] = await Promise.all([
-      invoke<string[]>("list_mic_devices"),
-      invoke<MicStatus>("check_mic_status", {
-        preferredDevice: snap.config.selectedMicDevice ?? null,
-      }),
-      invoke<DictionaryEntry[]>("list_dictionary"),
-      invoke<HistoryItem[]>("list_history", { limit: 100 }),
-      invoke<SyncStatusInfo>("get_sync_status"),
-    ]);
+    const [devs, status, dict, hist, sync, models, autoStart] =
+      await Promise.all([
+        invoke<string[]>("list_mic_devices"),
+        invoke<MicStatus>("check_mic_status", {
+          preferredDevice: snap.config.selectedMicDevice ?? null,
+        }),
+        invoke<DictionaryEntry[]>("list_dictionary"),
+        invoke<HistoryItem[]>("list_history", { limit: 100 }),
+        invoke<SyncStatusInfo>("get_sync_status"),
+        invoke<LocalModelsStatus>("list_local_models"),
+        invoke<boolean>("get_autostart_enabled").catch(
+          () => snap.config.autostartEnabled,
+        ),
+      ]);
     setMicList(devs);
     setMicStatus(status);
     setDictEntries(dict);
     setHistoryItems(hist);
     setSyncStatus(sync);
+    setModelsStatus(models);
+    setInstallingModelId(models.installingModelId);
+    setAutostartEnabled(autoStart);
   }, []);
 
   useEffect(() => {
     void loadSnapshot(true);
+  }, [loadSnapshot]);
+
+  useEffect(() => {
+    const unlistenTab = listen<string>("voiscribe://open-settings-tab", (e) => {
+      const next = e.payload as SettingsTab;
+      if (TABS.some((t) => t.id === next)) {
+        setActiveTab(next);
+      }
+    });
+    const unlistenProgress = listen<ModelProgress>(
+      "voiscribe://model-progress",
+      (e) => {
+        setModelProgress(e.payload);
+        if (
+          e.payload.phase === "downloading" ||
+          e.payload.phase === "verifying"
+        ) {
+          setInstallingModelId(e.payload.modelId);
+          setModelNotice(null);
+        } else {
+          setInstallingModelId(null);
+          if (e.payload.phase === "cancelled") {
+            setModelNotice(
+              e.payload.message ??
+                "모델 다운로드가 취소되었습니다. 다시 누르면 이어받습니다.",
+            );
+          } else if (e.payload.phase === "failed") {
+            setModelNotice(
+              e.payload.message ??
+                "모델 다운로드에 실패했습니다. 다시 누르면 이어받습니다.",
+            );
+          } else if (e.payload.phase === "completed") {
+            setModelNotice("로컬 모델 설치가 완료되었습니다.");
+          }
+          void loadSnapshot(false);
+        }
+      },
+    );
+    const unlistenData = listen("voiscribe://data-updated", () => {
+      void loadSnapshot(false);
+    });
+    return () => {
+      void unlistenTab.then((f) => f());
+      void unlistenProgress.then((f) => f());
+      void unlistenData.then((f) => f());
+    };
   }, [loadSnapshot]);
 
   useEffect(() => {
@@ -300,6 +426,7 @@ export default function SettingsApp() {
       });
       setMicStatus(status);
       setNotice(res.hotkeyWarning ?? "설정이 저장되었습니다.");
+      await emit("voiscribe://data-updated", true);
     } catch (err) {
       setNotice(err instanceof Error ? err.message : String(err));
     } finally {
@@ -317,33 +444,170 @@ export default function SettingsApp() {
       setSnapshot((prev) => (prev ? { ...prev, config: res.config } : prev));
       setDraft((prev) => (prev ? { ...prev, ...patch } : prev));
       setNotice(res.hotkeyWarning ?? "설정이 즉시 적용되었습니다.");
+      await emit("voiscribe://data-updated", true);
     } catch (err) {
       setNotice(err instanceof Error ? err.message : String(err));
     }
   };
 
-  const handleSaveApiKey = async () => {
-    const key = apiKeyInput.trim();
+  const handleToggleAutostart = async (enabled: boolean) => {
+    setAutostartBusy(true);
+    try {
+      const res = await invoke<ConfigUpdateResponse>("set_autostart_enabled", {
+        enabled,
+      });
+      setAutostartEnabled(res.config.autostartEnabled);
+      setSnapshot((prev) => (prev ? { ...prev, config: res.config } : prev));
+      setDraft((prev) =>
+        prev ? { ...prev, autostartEnabled: res.config.autostartEnabled } : prev,
+      );
+      setNotice(
+        enabled
+          ? "Windows 시작 시 자동 실행이 켜졌습니다."
+          : "Windows 시작 시 자동 실행이 꺼졌습니다.",
+      );
+      await emit("voiscribe://data-updated", true);
+    } catch (err) {
+      setNotice(err instanceof Error ? err.message : String(err));
+    } finally {
+      setAutostartBusy(false);
+    }
+  };
+
+  const handleInstallLocalModel = async (modelId: string) => {
+    setInstallingModelId(modelId);
+    setModelNotice(null);
+    const target = modelsStatus?.models.find((m) => m.id === modelId);
+    setModelProgress({
+      modelId,
+      phase: "downloading",
+      downloadedBytes: target?.partialBytes ?? 0,
+      totalBytes: target?.downloadBytes ?? 0,
+      message: null,
+    });
+    try {
+      let updatedCfg = await invoke<AppConfig>("install_local_model", {
+        modelId,
+      });
+      if (updatedCfg.sttBackend !== "local") {
+        const res = await invoke<ConfigUpdateResponse>("update_config", {
+          config: { ...updatedCfg, sttBackend: "local" },
+        });
+        updatedCfg = res.config;
+      }
+      setSnapshot((prev) => (prev ? { ...prev, config: updatedCfg } : prev));
+      setDraft((prev) =>
+        prev
+          ? {
+              ...prev,
+              sttBackend: "local",
+              localModelId: updatedCfg.localModelId,
+            }
+          : prev,
+      );
+      setModelProgress(null);
+      setModelNotice("로컬 모델 설치 및 활성화가 완료되었습니다.");
+      await loadSnapshot(false);
+      await emit("voiscribe://data-updated", true);
+    } catch (err) {
+      setModelNotice(err instanceof Error ? err.message : String(err));
+      await loadSnapshot(false);
+    } finally {
+      setInstallingModelId(null);
+    }
+  };
+
+  const handleCancelLocalInstall = async () => {
+    try {
+      await invoke<boolean>("cancel_local_model_install");
+    } catch (err) {
+      setModelNotice(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleDeleteLocalModel = async (modelId: string) => {
+    setModelNotice(null);
+    try {
+      await invoke("delete_local_model", { modelId });
+      setModelNotice("로컬 모델을 삭제했습니다.");
+      await loadSnapshot(false);
+    } catch (err) {
+      setModelNotice(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleSaveProviderKey = async (slot: CredentialSlot) => {
+    const key = keyInputs[slot]?.trim() ?? "";
     if (!key) return;
     try {
-      await invoke("save_api_key", { apiKey: key });
-      setApiKeyInput("");
+      await invoke<string>("save_provider_api_key", { slot, apiKey: key });
+      setKeyInputs((prev) => ({ ...prev, [slot]: "" }));
+      const statuses = await invoke<ApiKeyStatus[]>("get_api_key_statuses");
+      setApiKeyStatuses(statuses);
       await loadSnapshot(false);
-      setNotice("API 키가 저장되었습니다.");
+      await emit("voiscribe://data-updated", true);
+      setNotice("API 키가 안전하게 저장되었습니다.");
     } catch (err) {
       setNotice(err instanceof Error ? err.message : String(err));
     }
   };
 
-  const handleDeleteApiKey = async () => {
+  const handleDeleteProviderKey = async (slot: CredentialSlot) => {
     try {
-      await invoke("delete_api_key");
+      await invoke("delete_provider_api_key", { slot });
+      const statuses = await invoke<ApiKeyStatus[]>("get_api_key_statuses");
+      setApiKeyStatuses(statuses);
       await loadSnapshot(false);
+      await emit("voiscribe://data-updated", true);
       setNotice("API 키가 삭제되었습니다.");
     } catch (err) {
       setNotice(err instanceof Error ? err.message : String(err));
     }
   };
+
+  const keyStatusFor = (slot: CredentialSlot): ApiKeyStatus =>
+    apiKeyStatuses.find((k) => k.slot === slot) ?? {
+      slot,
+      configured: false,
+      masked: null,
+    };
+
+  const handleSelectSttApiProvider = (provider: SttApiProviderId) => {
+    const nextModel: SttApiModel =
+      provider === "groq"
+        ? "groq/whisper-large-v3-turbo"
+        : provider === "openai"
+          ? draft && sttApiProviderOf(draft.sttApiModel) === "openai"
+            ? draft.sttApiModel
+            : "openai/gpt-transcribe"
+          : "gemini-transcribe-1";
+    updateDraft({ sttBackend: "api", sttApiModel: nextModel });
+  };
+
+  const handleSelectPolisherProvider = (provider: PolisherProviderId) => {
+    if (!draft) return;
+    if (polisherProviderOf(draft.polisherModel) === provider) return;
+    updateDraft({
+      polisherModel: defaultPolisherModelForProvider(provider),
+    });
+  };
+
+  const selectedSttProvider: SttApiProviderId = draft
+    ? sttApiProviderOf(draft.sttApiModel)
+    : "gemini";
+  const selectedSttKeyStatus = draft
+    ? keyStatusFor(sttApiCredentialSlot(draft.sttApiModel))
+    : keyStatusFor("gemini");
+
+  const selectedPolisherProvider: PolisherProviderId = draft
+    ? polisherProviderOf(draft.polisherModel)
+    : "gemini";
+  const selectedPolisherKeyStatus = draft
+    ? keyStatusFor(polisherCredentialSlot(draft.polisherModel))
+    : keyStatusFor("gemini");
+
+  const anyLocalInstalled =
+    modelsStatus?.models.some((m) => m.installed) ?? false;
 
   return (
     <div className="settings-shell">
@@ -383,9 +647,26 @@ export default function SettingsApp() {
                       onChange={(e) => setTheme(e.target.value)}
                     >
                       <option value="system">시스템 설정 따르기</option>
-                      <option value="light">라이트 모드 (Warm Paper)</option>
+                      <option value="light">라이트 모드 (Cool Paper)</option>
                       <option value="dark">다크 모드 (Ink)</option>
                     </select>
+                  </div>
+                  <div className="field-row checkbox-row">
+                    <label>
+                      <input
+                        type="checkbox"
+                        checked={autostartEnabled}
+                        disabled={autostartBusy}
+                        onChange={(e) =>
+                          void handleToggleAutostart(e.target.checked)
+                        }
+                      />
+                      Windows 시작 시 자동 실행 (즉시 적용)
+                    </label>
+                    <span className="hint">
+                      PC 로그인 시 시스템 트레이에 자동 실행되어 언제든 단축키로
+                      음성 입력을 시작할 수 있습니다.
+                    </span>
                   </div>
                   <div className="field-row">
                     <label htmlFor="input-method">텍스트 입력 방식</label>
@@ -510,14 +791,14 @@ export default function SettingsApp() {
                     <input
                       id="max-rec-secs"
                       type="number"
-                      min={10}
+                      min={30}
                       max={600}
                       value={draft.maxRecordingSecs}
                       onChange={(e) =>
                         updateDraft({
                           maxRecordingSecs: Math.max(
-                            10,
-                            Number(e.target.value) || 60,
+                            30,
+                            Number(e.target.value) || 180,
                           ),
                         })
                       }
@@ -545,15 +826,15 @@ export default function SettingsApp() {
                       <input
                         id="vad-silence"
                         type="number"
-                        min={1}
-                        max={30}
-                        step={0.5}
+                        min={0.8}
+                        max={5}
+                        step={0.2}
                         value={draft.vadSilenceSecs}
                         onChange={(e) =>
                           updateDraft({
                             vadSilenceSecs: Math.max(
-                              1,
-                              Number(e.target.value) || 3,
+                              0.8,
+                              Number(e.target.value) || 1.8,
                             ),
                           })
                         }
@@ -590,23 +871,283 @@ export default function SettingsApp() {
                       <option value="both">둘 다 지원</option>
                     </select>
                   </div>
+                  <span className="hint">
+                    녹음 중이거나 로컬 인식 중일 때 <code>Esc</code> 키를 누르면
+                    즉시 취소됩니다.
+                  </span>
                 </div>
               )}
 
               {activeTab === "stt" && (
                 <div className="panel-group">
                   <h2>음성 전사</h2>
-                  <div className="field-row">
-                    <label>전사 제공자</label>
-                    <input type="text" value="Google · Gemini STT" readOnly />
-                  </div>
-                  <button
-                    type="button"
-                    className="btn-link"
-                    onClick={() => setActiveTab("api")}
+
+                  <div
+                    className="segmented-control"
+                    role="tablist"
+                    aria-label="음성 전사 엔진 방식"
                   >
-                    API 연결 상태 확인 및 키 설정 →
-                  </button>
+                    {(
+                      [
+                        { id: "local", label: "로컬 (무료·오프라인)" },
+                        { id: "api", label: "API (선택)" },
+                      ] as { id: SttBackend; label: string }[]
+                    ).map((opt) => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        role="tab"
+                        aria-selected={draft.sttBackend === opt.id}
+                        className={`segmented-btn ${draft.sttBackend === opt.id ? "active" : ""}`}
+                        onClick={() => updateDraft({ sttBackend: opt.id })}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+
+                  {draft.sttBackend === "local" ? (
+                    <div className="stack">
+                      <p className="hint">
+                        API 키·인터넷 없이 PC에서 직접 전사합니다. 저장 공간을
+                        아끼기 위해 로컬 모델은 1종만 유지되며, 다른 모델을
+                        설치하면 기존 모델은 안전하게 교체됩니다. 로컬 인식 중{" "}
+                        <code>Esc</code> 키로 취소할 수 있습니다.
+                      </p>
+
+                      {modelNotice && (
+                        <div className="info-banner">{modelNotice}</div>
+                      )}
+
+                      <div className="model-list">
+                        {(modelsStatus?.models ?? []).map((model) => {
+                          const isActive =
+                            model.installed &&
+                            modelsStatus?.activeModelId === model.id;
+                          const isInstallingThis =
+                            installingModelId === model.id;
+                          const pct =
+                            isInstallingThis &&
+                            modelProgress &&
+                            modelProgress.totalBytes > 0
+                              ? Math.min(
+                                  100,
+                                  Math.round(
+                                    (modelProgress.downloadedBytes /
+                                      modelProgress.totalBytes) *
+                                      100,
+                                  ),
+                                )
+                              : 0;
+                          const note = localModelShortNote(model.id);
+
+                          return (
+                            <div
+                              key={model.id}
+                              className={`model-card ${isActive ? "selected" : ""}`}
+                            >
+                              <div className="model-card-head">
+                                <label className="model-radio-label">
+                                  <input
+                                    type="radio"
+                                    name="local-model-choice"
+                                    checked={isActive}
+                                    readOnly
+                                  />
+                                  <span className="model-title">
+                                    {model.displayName}
+                                  </span>
+                                  {model.id === "tinyasr-ko" && (
+                                    <span className="badge ok">추천</span>
+                                  )}
+                                </label>
+                                <div className="model-badges">
+                                  <span className="chip mono">
+                                    약 {formatBytesMb(model.downloadBytes)}
+                                  </span>
+                                  {isActive ? (
+                                    <span className="badge ok">설치됨</span>
+                                  ) : model.installed ? (
+                                    <span className="badge ok">보유 중</span>
+                                  ) : model.partialBytes > 0 ? (
+                                    <span className="badge-pill">
+                                      이어받기 ({formatBytesMb(model.partialBytes)})
+                                    </span>
+                                  ) : (
+                                    <span className="badge-pill">미설치</span>
+                                  )}
+                                </div>
+                              </div>
+
+                              {note && <p className="hint">{note}</p>}
+
+                              {isInstallingThis ? (
+                                <div className="model-progress-wrap">
+                                  <div className="progress-meta">
+                                    <span>
+                                      {modelProgress?.phase === "verifying"
+                                        ? "무결성 검증 및 압축 해제 중..."
+                                        : `${formatBytesMb(modelProgress?.downloadedBytes ?? 0)} / ${formatBytesMb(modelProgress?.totalBytes || model.downloadBytes)} (${pct}%)`}
+                                    </span>
+                                    <button
+                                      type="button"
+                                      className="btn-secondary btn-xs"
+                                      onClick={() =>
+                                        void handleCancelLocalInstall()
+                                      }
+                                    >
+                                      취소
+                                    </button>
+                                  </div>
+                                  <div className="progress-track">
+                                    <div
+                                      className={`progress-fill ${modelProgress?.phase === "verifying" ? "indeterminate" : ""}`}
+                                      style={{
+                                        width:
+                                          modelProgress?.phase === "verifying"
+                                            ? "100%"
+                                            : `${pct}%`,
+                                      }}
+                                    />
+                                  </div>
+                                </div>
+                              ) : (
+                                <div className="model-card-actions">
+                                  {isActive ? (
+                                    <button
+                                      type="button"
+                                      className="btn-danger btn-sm"
+                                      disabled={Boolean(installingModelId)}
+                                      onClick={() =>
+                                        void handleDeleteLocalModel(model.id)
+                                      }
+                                    >
+                                      삭제
+                                    </button>
+                                  ) : (
+                                    <button
+                                      type="button"
+                                      className="btn-primary btn-sm"
+                                      disabled={Boolean(installingModelId)}
+                                      onClick={() =>
+                                        void handleInstallLocalModel(model.id)
+                                      }
+                                    >
+                                      {model.partialBytes > 0
+                                        ? "이어받기"
+                                        : anyLocalInstalled
+                                          ? "교체 설치"
+                                          : "설치"}
+                                    </button>
+                                  )}
+                                </div>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+
+                      {modelsStatus?.storageDir && (
+                        <span className="hint mono">
+                          저장 위치: {modelsStatus.storageDir}
+                        </span>
+                      )}
+                    </div>
+                  ) : (
+                    <div className="stack">
+                      <div className="card">
+                        <div className="api-card-head">
+                          <strong>API 전사 공급자</strong>
+                          <span
+                            className={`badge ${selectedSttKeyStatus.configured ? "ok" : "warn"}`}
+                          >
+                            {selectedSttKeyStatus.configured
+                              ? "키 등록됨"
+                              : "API 키 미등록"}
+                          </span>
+                        </div>
+
+                        <div className="provider-radio-group">
+                          {(
+                            [
+                              {
+                                id: "groq",
+                                label: "Groq",
+                                desc: "whisper-large-v3-turbo · $0.04/시간 (최소 10초 과금)",
+                              },
+                              {
+                                id: "openai",
+                                label: "OpenAI",
+                                desc: "gpt-transcribe / gpt-4o-mini-transcribe / whisper-1",
+                              },
+                              {
+                                id: "gemini",
+                                label: "Google Gemini",
+                                desc: "gemini-transcribe-1",
+                              },
+                            ] as {
+                              id: SttApiProviderId;
+                              label: string;
+                              desc: string;
+                            }[]
+                          ).map((p) => (
+                            <label
+                              key={p.id}
+                              className={`radio-option-card ${selectedSttProvider === p.id ? "selected" : ""}`}
+                            >
+                              <input
+                                type="radio"
+                                name="stt-api-provider"
+                                checked={selectedSttProvider === p.id}
+                                onChange={() =>
+                                  handleSelectSttApiProvider(p.id)
+                                }
+                              />
+                              <div className="radio-option-copy">
+                                <strong>{p.label}</strong>
+                                <span className="hint">{p.desc}</span>
+                              </div>
+                            </label>
+                          ))}
+                        </div>
+
+                        {selectedSttProvider === "openai" && (
+                          <div className="field-row">
+                            <label htmlFor="openai-stt-model">
+                              OpenAI 전사 모델
+                            </label>
+                            <select
+                              id="openai-stt-model"
+                              value={draft.sttApiModel}
+                              onChange={(e) =>
+                                updateDraft({
+                                  sttApiModel: e.target.value as SttApiModel,
+                                })
+                              }
+                            >
+                              <option value="openai/gpt-transcribe">
+                                gpt-transcribe (추천)
+                              </option>
+                              <option value="openai/gpt-4o-mini-transcribe">
+                                gpt-4o-mini-transcribe (2027-02-26 종료 예정)
+                              </option>
+                              <option value="openai/whisper-1">
+                                whisper-1 (2027-02-26 종료 예정)
+                              </option>
+                            </select>
+                          </div>
+                        )}
+
+                        <button
+                          type="button"
+                          className="btn-link"
+                          onClick={() => setActiveTab("api")}
+                        >
+                          API 연결에서 공용 키 등록 및 상태 확인 →
+                        </button>
+                      </div>
+                    </div>
+                  )}
                 </div>
               )}
 
@@ -624,29 +1165,220 @@ export default function SettingsApp() {
                         })
                       }
                     >
-                      <option value="raw">사용 안 함 (원문)</option>
-                      <option value="light">가벼운 교정</option>
-                      <option value="coding">코딩/기술 용어</option>
-                      <option value="formal">격식체</option>
+                      <option value="raw">원문 그대로 (교정 OFF · 기본)</option>
+                      <option value="light">가볍게 다듬기</option>
+                      <option value="coding">코딩 지시문</option>
+                      <option value="formal">이메일·문서체</option>
                     </select>
+                    <span className="hint">
+                      {draft.polishMode === "raw"
+                        ? "기본값입니다. 2단계 교정을 건너뛰고 전사 원문을 즉시 입력합니다. (로컬 전사와 함께 사용 시 완전 무료·오프라인)"
+                        : "전사 후 선택한 LLM이 문장을 다듬습니다. 교정 키가 없거나 오류가 나면 자동으로 원문을 입력합니다."}
+                    </span>
                   </div>
-                  <div className="field-row">
-                    <label htmlFor="polish-model">교정 모델</label>
-                    <select
-                      id="polish-model"
-                      value={draft.polisherModel}
-                      onChange={(e) =>
-                        updateDraft({
-                          polisherModel: e.target.value as PolisherModel,
-                        })
-                      }
-                    >
-                      <option value="gemini-3.8-flash">gemini-3.8-flash</option>
-                      <option value="gemini-3.5-flash-lite">
-                        gemini-3.5-flash-lite
-                      </option>
-                    </select>
-                  </div>
+
+                  {draft.polishMode !== "raw" && (
+                    <div className="card">
+                      <div className="api-card-head">
+                        <strong>교정 공급자 및 모델</strong>
+                        {selectedPolisherProvider !== "custom" ? (
+                          <span
+                            className={`badge ${selectedPolisherKeyStatus.configured ? "ok" : "warn"}`}
+                          >
+                            {selectedPolisherKeyStatus.configured
+                              ? "키 등록됨"
+                              : "API 키 미등록"}
+                          </span>
+                        ) : (
+                          <span className="badge ok">커스텀 호환</span>
+                        )}
+                      </div>
+
+                      <div className="field-row">
+                        <label htmlFor="polish-provider">교정 공급자</label>
+                        <select
+                          id="polish-provider"
+                          value={selectedPolisherProvider}
+                          onChange={(e) =>
+                            handleSelectPolisherProvider(
+                              e.target.value as PolisherProviderId,
+                            )
+                          }
+                        >
+                          <option value="gemini">Google Gemini</option>
+                          <option value="openai">
+                            OpenAI (기본 gpt-6-luna)
+                          </option>
+                          <option value="anthropic">Anthropic Claude</option>
+                          <option value="custom">커스텀 (OpenAI 호환)</option>
+                        </select>
+                      </div>
+
+                      {selectedPolisherProvider === "gemini" && (
+                        <div className="field-row">
+                          <label htmlFor="polish-model-gemini">
+                            Gemini 교정 모델
+                          </label>
+                          <select
+                            id="polish-model-gemini"
+                            value={draft.polisherModel}
+                            onChange={(e) =>
+                              updateDraft({
+                                polisherModel: e.target.value as PolisherModel,
+                              })
+                            }
+                          >
+                            <option value="gemini-3.8-flash">
+                              gemini-3.8-flash (추천 · LOW 추론)
+                            </option>
+                            <option value="gemini-3.5-flash-lite">
+                              gemini-3.5-flash-lite (초저지연 · 저비용)
+                            </option>
+                          </select>
+                        </div>
+                      )}
+
+                      {selectedPolisherProvider === "openai" && (
+                        <div className="field-row">
+                          <label htmlFor="polish-model-openai">
+                            OpenAI 교정 모델
+                          </label>
+                          <select
+                            id="polish-model-openai"
+                            value={draft.polisherModel}
+                            onChange={(e) =>
+                              updateDraft({
+                                polisherModel: e.target.value as PolisherModel,
+                              })
+                            }
+                          >
+                            <option value="openai/gpt-6-luna">
+                              gpt-6-luna (기본)
+                            </option>
+                          </select>
+                        </div>
+                      )}
+
+                      {selectedPolisherProvider === "anthropic" && (
+                        <div className="field-row">
+                          <label htmlFor="polish-model-anthropic">
+                            Anthropic Claude 모델
+                          </label>
+                          <select
+                            id="polish-model-anthropic"
+                            value={draft.polisherModel}
+                            onChange={(e) =>
+                              updateDraft({
+                                polisherModel: e.target.value as PolisherModel,
+                              })
+                            }
+                          >
+                            <option value="anthropic/claude-haiku-5-5">
+                              claude-haiku-5-5 (빠름 · 저비용)
+                            </option>
+                            <option value="anthropic/claude-sonnet-5-6">
+                              claude-sonnet-5-6 (고정확도)
+                            </option>
+                          </select>
+                        </div>
+                      )}
+
+                      {selectedPolisherProvider === "custom" ? (
+                        <div className="stack">
+                          <div className="field-row">
+                            <label htmlFor="custom-base-url">Base URL</label>
+                            <input
+                              id="custom-base-url"
+                              type="text"
+                              placeholder="http://localhost:11434/v1"
+                              value={draft.customPolisherBaseUrl}
+                              onChange={(e) =>
+                                updateDraft({
+                                  customPolisherBaseUrl: e.target.value,
+                                })
+                              }
+                            />
+                            <span className="hint">
+                              외부 서버는 <code>https://</code>만 허용되며,
+                              로컬(<code>localhost</code>,{" "}
+                              <code>127.0.0.1</code>) 및 Tailscale 서버는 HTTP를
+                              허용합니다.
+                            </span>
+                          </div>
+                          <div className="field-row">
+                            <label htmlFor="custom-model-name">모델명</label>
+                            <input
+                              id="custom-model-name"
+                              type="text"
+                              placeholder="qwen3:8b"
+                              value={draft.customPolisherModel}
+                              onChange={(e) =>
+                                updateDraft({
+                                  customPolisherModel: e.target.value,
+                                })
+                              }
+                            />
+                          </div>
+                          <div className="field-row">
+                            <label htmlFor="custom-api-key">
+                              API 키 (선택 · Ollama 로컬 등은 비워도 됨)
+                            </label>
+                            <div className="inline-row">
+                              <input
+                                id="custom-api-key"
+                                type="password"
+                                placeholder={
+                                  keyStatusFor("custom_polisher").configured
+                                    ? (keyStatusFor("custom_polisher").masked ??
+                                      "•••••••• (저장됨)")
+                                    : "비워 두면 키 없이 요청합니다"
+                                }
+                                value={keyInputs.custom_polisher}
+                                onChange={(e) =>
+                                  setKeyInputs((prev) => ({
+                                    ...prev,
+                                    custom_polisher: e.target.value,
+                                  }))
+                                }
+                              />
+                              <button
+                                type="button"
+                                className="btn-secondary"
+                                disabled={!keyInputs.custom_polisher.trim()}
+                                onClick={() =>
+                                  void handleSaveProviderKey("custom_polisher")
+                                }
+                              >
+                                저장
+                              </button>
+                              {keyStatusFor("custom_polisher").configured && (
+                                <button
+                                  type="button"
+                                  className="btn-danger"
+                                  onClick={() =>
+                                    void handleDeleteProviderKey(
+                                      "custom_polisher",
+                                    )
+                                  }
+                                >
+                                  삭제
+                                </button>
+                              )}
+                            </div>
+                          </div>
+                        </div>
+                      ) : (
+                        <button
+                          type="button"
+                          className="btn-link"
+                          onClick={() => setActiveTab("api")}
+                        >
+                          API 연결에서 공용 키 등록 및 상태 확인 →
+                        </button>
+                      )}
+                    </div>
+                  )}
+
                   <AppRulesPanel
                     enabled={draft.appRulesEnabled}
                     rules={draft.appRules}
@@ -661,81 +1393,158 @@ export default function SettingsApp() {
               {activeTab === "api" && (
                 <div className="panel-group">
                   <h2>API 연결</h2>
-                  <div className="api-card">
-                    <div className="api-card-head">
-                      <strong>Google Gemini API</strong>
-                      <span
-                        className={`badge ${snapshot.apiKeyConfigured ? "ok" : "warn"}`}
-                      >
-                        {snapshot.apiKeyConfigured ? "키 저장됨" : "미설정"}
-                      </span>
+                  <p className="hint">
+                    무료 로컬 음성 인식만 사용한다면 API 키를 등록할 필요가
+                    없습니다. API 전사나 문장 교정을 켤 때만 필요한 공급자 키를
+                    입력하세요. 키는 Windows 자격 증명 관리자에 암호화 저장됩니다.
+                  </p>
+
+                  {SHARED_PROVIDER_CARDS.map((card) => {
+                    const st = keyStatusFor(card.slot);
+                    const inputVal = keyInputs[card.slot] ?? "";
+                    return (
+                      <div key={card.slot} className="api-card">
+                        <div className="api-card-head">
+                          <div>
+                            <strong>{card.title}</strong>
+                            <span className="api-card-role">
+                              {" "}
+                              — {card.role}
+                            </span>
+                          </div>
+                          <span
+                            className={`badge ${st.configured ? "ok" : "warn"}`}
+                          >
+                            {st.configured ? "키 저장됨" : "미설정"}
+                          </span>
+                        </div>
+                        <div className="inline-row">
+                          <input
+                            type="password"
+                            placeholder={
+                              st.configured
+                                ? st.masked ?? "•••••••••••• (저장됨)"
+                                : card.placeholder
+                            }
+                            value={inputVal}
+                            onChange={(e) =>
+                              setKeyInputs((prev) => ({
+                                ...prev,
+                                [card.slot]: e.target.value,
+                              }))
+                            }
+                          />
+                          <button
+                            type="button"
+                            className="btn-secondary"
+                            disabled={!inputVal.trim()}
+                            onClick={() => void handleSaveProviderKey(card.slot)}
+                          >
+                            저장
+                          </button>
+                          {st.configured && (
+                            <button
+                              type="button"
+                              className="btn-danger"
+                              onClick={() =>
+                                void handleDeleteProviderKey(card.slot)
+                              }
+                            >
+                              삭제
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
+
+                  <div className="card">
+                    <h3>예산 및 호출 상한 안전장치</h3>
+                    <span className="hint">
+                      로컬 무료 전사(원문 그대로)는 예산·호출 상한과 무관하게
+                      계속 동작합니다.
+                    </span>
+                    <div className="two-col-grid">
+                      <div className="field-row">
+                        <label htmlFor="budget-limit">월 예산 한도 (USD)</label>
+                        <input
+                          id="budget-limit"
+                          type="number"
+                          min={1}
+                          max={500}
+                          step={1}
+                          value={draft.monthlyBudgetUsd}
+                          onChange={(e) =>
+                            updateDraft({
+                              monthlyBudgetUsd: Math.min(
+                                500,
+                                Math.max(1, Number(e.target.value) || 10),
+                              ),
+                            })
+                          }
+                        />
+                      </div>
+                      <div className="field-row">
+                        <label htmlFor="budget-warn">예산 경고 비율 (%)</label>
+                        <input
+                          id="budget-warn"
+                          type="number"
+                          min={10}
+                          max={99}
+                          value={draft.budgetWarnPercent}
+                          onChange={(e) =>
+                            updateDraft({
+                              budgetWarnPercent: Math.min(
+                                99,
+                                Math.max(10, Number(e.target.value) || 80),
+                              ),
+                            })
+                          }
+                        />
+                      </div>
+                      <div className="field-row">
+                        <label htmlFor="calls-per-min">
+                          분당 호출 상한 (1~60)
+                        </label>
+                        <input
+                          id="calls-per-min"
+                          type="number"
+                          min={1}
+                          max={60}
+                          value={draft.callsPerMinuteLimit}
+                          onChange={(e) =>
+                            updateDraft({
+                              callsPerMinuteLimit: Math.min(
+                                60,
+                                Math.max(1, Number(e.target.value) || 10),
+                              ),
+                            })
+                          }
+                        />
+                      </div>
+                      <div className="field-row">
+                        <label htmlFor="calls-per-day">
+                          일일 호출 상한 (1~5000)
+                        </label>
+                        <input
+                          id="calls-per-day"
+                          type="number"
+                          min={1}
+                          max={5000}
+                          value={draft.callsPerDayLimit}
+                          onChange={(e) =>
+                            updateDraft({
+                              callsPerDayLimit: Math.min(
+                                5000,
+                                Math.max(1, Number(e.target.value) || 200),
+                              ),
+                            })
+                          }
+                        />
+                      </div>
                     </div>
-                    <div className="inline-row">
-                      <input
-                        type="password"
-                        placeholder={
-                          snapshot.apiKeyConfigured
-                            ? snapshot.apiKeyMasked ?? "•••••••••••• (저장됨)"
-                            : "Gemini API 키 입력"
-                        }
-                        value={apiKeyInput}
-                        onChange={(e) => setApiKeyInput(e.target.value)}
-                      />
-                      <button
-                        type="button"
-                        className="btn-secondary"
-                        onClick={() => void handleSaveApiKey()}
-                      >
-                        저장
-                      </button>
-                      {snapshot.apiKeyConfigured && (
-                        <button
-                          type="button"
-                          className="btn-danger"
-                          onClick={() => void handleDeleteApiKey()}
-                        >
-                          삭제
-                        </button>
-                      )}
-                    </div>
                   </div>
-                  <div className="field-row">
-                    <label htmlFor="budget-limit">월 예산 한도 (USD)</label>
-                    <input
-                      id="budget-limit"
-                      type="number"
-                      min={1}
-                      max={1000}
-                      step={1}
-                      value={draft.monthlyBudgetUsd}
-                      onChange={(e) =>
-                        updateDraft({
-                          monthlyBudgetUsd: Math.max(
-                            1,
-                            Number(e.target.value) || 10,
-                          ),
-                        })
-                      }
-                    />
-                  </div>
-                  <div className="field-row">
-                    <label htmlFor="budget-warn">예산 경고 비율 (%)</label>
-                    <input
-                      id="budget-warn"
-                      type="number"
-                      min={10}
-                      max={100}
-                      value={draft.budgetWarnPercent}
-                      onChange={(e) =>
-                        updateDraft({
-                          budgetWarnPercent: Math.min(
-                            100,
-                            Math.max(10, Number(e.target.value) || 80),
-                          ),
-                        })
-                      }
-                    />
-                  </div>
+
                   {snapshot.dashboardError && (
                     <div className="warning-banner">
                       <span>{snapshot.dashboardError}</span>
@@ -837,7 +1646,7 @@ export default function SettingsApp() {
 
               {activeTab === "sync" && (
                 <div className="panel-group">
-                  <h2>동기화</h2>
+                  <h2>기기 동기화 (선택)</h2>
                   <SyncPanel
                     config={draft}
                     syncStatus={syncStatus}
@@ -854,7 +1663,8 @@ export default function SettingsApp() {
                       setSyncStatus(s);
                     }}
                     onCopyPairingCode={async () => {
-                      await invoke("copy_pairing_code");
+                      const msg = await invoke<string>("copy_pairing_code");
+                      setNotice(msg);
                     }}
                   />
                 </div>
@@ -871,11 +1681,34 @@ export default function SettingsApp() {
                     />
                     <div>
                       <strong>Voiscribe</strong>
-                      <p className="muted">
-                        버전 0.1.0 · Windows & Android 음성 입력 도구
+                      <p className="muted about-version">
+                        버전 v2.0.0 · Windows &amp; Android 무료·오프라인 우선
+                        음성 입력 도구
                       </p>
                     </div>
                   </div>
+
+                  <section className="card">
+                    <h3>오픈소스 라이선스 및 출처 고지</h3>
+                    <p className="hint">
+                      Voiscribe 로컬 음성 인식 기능은 아래 오픈소스 엔진·모델·데이터를
+                      사용합니다.
+                    </p>
+                    <ul className="license-list">
+                      {STATIC_OPEN_SOURCE_NOTICES.map((item) => (
+                        <li key={item.name} className="license-item">
+                          <div className="license-head">
+                            <strong>{item.name}</strong>
+                            <span className="chip">{item.license}</span>
+                          </div>
+                          <span className="hint">{item.notice}</span>
+                          <span className="hint mono license-url">
+                            {item.url}
+                          </span>
+                        </li>
+                      ))}
+                    </ul>
+                  </section>
                 </div>
               )}
             </>
