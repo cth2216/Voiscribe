@@ -18,11 +18,13 @@ class CallRateGuard(
     fun acquire(maxPerMinute: Int, maxPerDay: Int) {
         val at = now()
         fun day(ms: Long) = Instant.ofEpochMilli(ms).atZone(zone()).toLocalDate()
-        // An unreadable counter restarts from zero; the monthly budget ledger still fails closed.
-        val calls = runCatching { Json.decodeFromString<List<Long>>(file.readText()) }
-            .getOrDefault(emptyList())
-            .filter { at - it < MINUTE_MS || day(it) == day(at) }
-        if (calls.count { at - it < MINUTE_MS } >= maxPerMinute) {
+        val saved = try {
+            if (file.exists()) Json.decodeFromString<List<Long>>(file.readText()) else emptyList()
+        } catch (_: Exception) {
+            throw BudgetExceededException(null, "API 호출 기록을 읽지 못해 호출을 차단했습니다.")
+        }
+        val calls = saved.filter { it > at - MINUTE_MS || day(it) == day(at) }
+        if (calls.count { it > at - MINUTE_MS } >= maxPerMinute) {
             throw BudgetExceededException(null, "분당 API 호출 상한(${maxPerMinute}회)에 도달했습니다. 잠시 후 다시 시도해 주세요.")
         }
         if (calls.count { day(it) == day(at) } >= maxPerDay) {

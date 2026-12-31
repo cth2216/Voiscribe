@@ -36,6 +36,8 @@ impl AnthropicPolisherProvider {
     ) -> Result<Self, ProviderError> {
         Ok(Self {
             client: Client::builder()
+                .retry(reqwest::retry::never())
+                .redirect(reqwest::redirect::Policy::none())
                 .timeout(Duration::from_secs(POLISHER_TIMEOUT_SECS))
                 .build()
                 .map_err(|_| ProviderError::Network(friendly_network_error(false)))?,

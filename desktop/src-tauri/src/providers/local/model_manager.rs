@@ -343,6 +343,23 @@ impl LocalModelManager {
         let mut done_bytes = 0;
         for file in &model.files {
             let target = staging.join(&file.file_name);
+            // A previous interrupted installation may have left stale files in staging.
+            if target.exists() {
+                let path = target.clone();
+                let expected = (file.installed_size_bytes, file.installed_sha256.clone());
+                tokio::task::spawn_blocking(move || {
+                    let mut input = File::open(&path)?;
+                    let actual = copy_hashed(&mut input, &mut std::io::sink(), expected.0)?;
+                    drop(input);
+                    if actual != expected {
+                        fs::remove_file(path)?;
+                    }
+                    Ok::<_, std::io::Error>(())
+                })
+                .await
+                .map_err(|_| integrity_error())?
+                .map_err(io_error)?;
+            }
             if !target.exists() {
                 let part = part_path(&staging, file);
                 download(&client, file, &part, cancelled.clone(), |bytes| {
@@ -669,6 +686,18 @@ mod tests {
         let last = events.last().unwrap();
         assert_eq!(last.phase, InstallPhase::Completed);
         assert_eq!(last.downloaded_bytes, last.total_bytes);
+    }
+
+    #[tokio::test]
+    async fn replaces_corrupt_staged_files_even_when_size_matches() {
+        let (base, _) = spawn_mock_server(|r, _| respond(&r.path, None)).await;
+        let dir = tempdir().unwrap();
+        let mgr = LocalModelManager::new(dir.path().join("models"));
+        let model = test_model(&base, "m", MODEL, VAD);
+        fs::create_dir_all(mgr.staging_dir("m")).unwrap();
+        fs::write(mgr.staging_dir("m").join("model.bin"), vec![0; MODEL.len()]).unwrap();
+        mgr.install_model(&model, |_| {}).await.unwrap();
+        assert_eq!(fs::read(mgr.model_dir("m").join("model.bin")).unwrap(), MODEL);
     }
 
     #[tokio::test]

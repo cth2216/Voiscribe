@@ -66,6 +66,7 @@ class MultiApiAndBudgetTest {
                 Captured(exchange.requestURI.path, exchange.requestHeaders, String(exchange.requestBody.readBytes())),
             )
             val bytes = reply.toByteArray()
+            if (status == 503) exchange.responseHeaders.add("Retry-After", "0")
             exchange.sendResponseHeaders(status, bytes.size.toLong())
             exchange.responseBody.use { it.write(bytes) }
         }
@@ -106,6 +107,14 @@ class MultiApiAndBudgetTest {
         assertEquals("조각 조각 조각", result.rawText)
         assertEquals(3, captured.size)
         assertNull(Wav.split(ByteArray(200), 144))
+    }
+
+    @Test
+    fun immediateRetryAfterIsNotReplayed() = runBlocking {
+        status = 503
+        val provider = OpenAiCompatibleSttProvider(SttApiProvider.GROQ, "gsk_test", baseUrl = base)
+        assertTrue(runCatching { provider.transcribe(SttRequest(byteArrayOf(1), "audio/m4a")) }.isFailure)
+        assertEquals(1, captured.size)
     }
 
     @Test
@@ -151,7 +160,7 @@ class MultiApiAndBudgetTest {
     fun customUrlPolicy() {
         listOf("https://api.example.com/v1", "http://localhost:11434", "http://127.0.0.1:8080", "http://100.64.0.1", "http://100.127.255.255")
             .forEach { CustomEndpoint.parse(it) }
-        listOf("http://api.example.com", "http://192.168.0.2", "http://100.128.0.1", "http://100.64.0.1.evil.com", "http://user:pw@localhost", "nonsense")
+        listOf("http://localhost.evil.com", "http://[::1]", "http://100.064.0.1", "http://api.example.com", "http://192.168.0.2", "http://100.128.0.1", "http://100.64.0.1.evil.com", "http://user:pw@localhost", "nonsense")
             .forEach { assertThrows(it, ProviderException.Invalid::class.java) { CustomEndpoint.parse(it) } }
     }
 
@@ -236,6 +245,8 @@ class MultiApiAndBudgetTest {
         assertThrows(BudgetExceededException::class.java) { guard().acquire(2, 3) }
         now += 86_400_000
         guard().acquire(2, 3)
+        file.writeText("broken")
+        assertThrows(BudgetExceededException::class.java) { guard().acquire(2, 3) }
     }
 
     @Test

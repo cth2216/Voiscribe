@@ -12,7 +12,9 @@ import okhttp3.Call
 import okhttp3.Callback
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.RequestBody
 import okhttp3.Response
+import okio.BufferedSink
 
 object ApiLimits {
     const val STT_TIMEOUT_SEC = 60L
@@ -23,7 +25,8 @@ object ApiLimits {
 
 /** Single-attempt HTTP for key-bearing API calls: no retries, no redirects, bounded time and size. */
 internal object ApiHttp {
-    fun client(timeoutSec: Long): OkHttpClient = OkHttpClient.Builder()
+    fun client(timeoutSec: Long, direct: Boolean = false): OkHttpClient = OkHttpClient.Builder()
+        .apply { if (direct) proxy(java.net.Proxy.NO_PROXY) }
         .connectTimeout(minOf(timeoutSec, 15L), TimeUnit.SECONDS)
         .readTimeout(timeoutSec, TimeUnit.SECONDS)
         .writeTimeout(timeoutSec, TimeUnit.SECONDS)
@@ -31,6 +34,20 @@ internal object ApiHttp {
         .retryOnConnectionFailure(false)
         .followRedirects(false)
         .followSslRedirects(false)
+        // OkHttp can otherwise replay a POST on 503 with Retry-After: 0.
+        .addInterceptor { chain ->
+            val request = chain.request()
+            val body = request.body
+            if (body == null) chain.proceed(request) else {
+                val once = object : RequestBody() {
+                    override fun contentType() = body.contentType()
+                    override fun contentLength() = body.contentLength()
+                    override fun writeTo(sink: BufferedSink) = body.writeTo(sink)
+                    override fun isOneShot() = true
+                }
+                chain.proceed(request.newBuilder().method(request.method, once).build())
+            }
+        }
         .build()
 
     /** Runs [request] once and returns the parsed JSON body. Cancelling the coroutine cancels the call. */

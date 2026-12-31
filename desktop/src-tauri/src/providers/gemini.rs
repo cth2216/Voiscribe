@@ -142,6 +142,8 @@ impl GeminiSttProvider {
             return Err(ProviderError::MissingApiKey);
         }
         let client = Client::builder()
+            .retry(reqwest::retry::never())
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(STT_TIMEOUT_SECS))
             .build()
             .map_err(|_| ProviderError::Network(friendly_network_error(false)))?;
@@ -224,10 +226,14 @@ impl GeminiSttProvider {
             .headers()
             .get("x-goog-upload-url")
             .and_then(|v| v.to_str().ok())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
+            .and_then(|value| reqwest::Url::parse(value.trim()).ok())
+            .filter(|url| {
+                url.origin() == start_resp.url().origin()
+                    && url.username().is_empty()
+                    && url.password().is_none()
+            })
         {
-            Some(u) => u.to_string(),
+            Some(u) => u,
             None => return (None, Err(ProviderError::ParseError)),
         };
 
@@ -243,7 +249,7 @@ impl GeminiSttProvider {
         let finalize_and_read_fut = async {
             let finalize_resp = self
                 .client
-                .post(&upload_url)
+                .post(upload_url)
                 .header("x-goog-api-key", self.api_key.as_str())
                 .header("X-Goog-Upload-Offset", "0")
                 .header("X-Goog-Upload-Command", "upload, finalize")
@@ -466,6 +472,8 @@ impl GeminiPolisherProvider {
             return Err(ProviderError::MissingApiKey);
         }
         let client = Client::builder()
+            .retry(reqwest::retry::never())
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(timeout)
             .build()
             .map_err(|_| ProviderError::Network(friendly_network_error(false)))?;

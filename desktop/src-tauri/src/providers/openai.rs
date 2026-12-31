@@ -8,7 +8,6 @@ use zeroize::Zeroizing;
 
 use crate::audio::{encode_wav_16khz_mono, split_at_silence};
 use crate::storage::{CredentialSlot, PolisherModel, SttApiModel};
-use crate::sync::is_allowed_sync_ip;
 
 use super::common::{
     build_polish_prompts, extract_usage_metadata, map_reqwest_error, read_bounded_json,
@@ -55,6 +54,8 @@ impl OpenAiCompatibleSttProvider {
     ) -> Result<Self, ProviderError> {
         Ok(Self {
             client: Client::builder()
+                .retry(reqwest::retry::never())
+                .redirect(reqwest::redirect::Policy::none())
                 .timeout(Duration::from_secs(STT_TIMEOUT_SECS))
                 .build()
                 .map_err(|_| ProviderError::Network(friendly_network_error(false)))?,
@@ -174,7 +175,7 @@ fn is_local_host(url: &Url) -> bool {
         Some(host) if host.eq_ignore_ascii_case("localhost") => true,
         Some(host) => host
             .parse::<std::net::Ipv4Addr>()
-            .is_ok_and(|ip| is_allowed_sync_ip(ip.into())),
+            .is_ok_and(|ip| matches!(ip.octets(), [127, 0, 0, 1] | [100, 64..=127, _, _])),
         None => false,
     }
 }
@@ -227,6 +228,8 @@ impl OpenAiCompatiblePolisherProvider {
         let model = PolisherModel::OpenAiGpt6Luna.as_str();
         Ok(Self {
             client: Client::builder()
+                .retry(reqwest::retry::never())
+                .redirect(reqwest::redirect::Policy::none())
                 .timeout(Duration::from_secs(POLISHER_TIMEOUT_SECS))
                 .build()
                 .map_err(|_| ProviderError::Network(friendly_network_error(false)))?,
@@ -250,8 +253,9 @@ impl OpenAiCompatiblePolisherProvider {
         let url = validate_custom_base_url(base_url).map_err(ProviderError::Setup)?;
         // A redirect or proxy could carry the transcript past the address the user approved.
         let mut builder = Client::builder()
-            .timeout(Duration::from_secs(CUSTOM_POLISHER_TIMEOUT_SECS))
-            .redirect(reqwest::redirect::Policy::none());
+            .retry(reqwest::retry::never())
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(CUSTOM_POLISHER_TIMEOUT_SECS));
         if is_local_host(&url) {
             builder = builder.no_proxy();
         }
@@ -573,6 +577,8 @@ mod tests {
             "http://192.168.0.10:11434/v1",
             "http://100.128.0.1/v1",
             "http://100.63.0.1/v1",
+            "http://127.0.0.2/v1",
+            "http://[::1]/v1",
             "http://localhost.example.com/v1",
             "http://127.0.0.1@example.com/v1",
             "http://127.0.0.1.example.com/v1",

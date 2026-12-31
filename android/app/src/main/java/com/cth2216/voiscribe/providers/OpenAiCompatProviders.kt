@@ -132,7 +132,9 @@ object CustomEndpoint {
     /** localhost, 127.0.0.1 or a Tailscale CGNAT (100.64.0.0/10) address literal. */
     fun isPrivateHost(host: String): Boolean {
         if (host == "localhost" || host == "127.0.0.1") return true
-        val octets = IPV4.matchEntire(host)?.groupValues?.drop(1)?.map { it.toInt() } ?: return false
+        val parts = IPV4.matchEntire(host)?.groupValues?.drop(1) ?: return false
+        if (parts.any { it.length > 1 && it.startsWith('0') }) return false
+        val octets = parts.map { it.toInt() }
         return octets.all { it <= 255 } && octets[0] == 100 && octets[1] in 64..127
     }
 
@@ -167,6 +169,7 @@ class OpenAiCompatiblePolisherProvider(
     private val providerName: String = "OpenAI",
     private val client: OkHttpClient = ApiHttp.client(
         if (isFree) ApiLimits.LOCAL_POLISHER_TIMEOUT_SEC else ApiLimits.POLISHER_TIMEOUT_SEC,
+        direct = isFree,
     ),
 ) : PolisherProvider {
     private val url = "${baseUrl.trimEnd('/')}/chat/completions"

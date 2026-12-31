@@ -5,9 +5,8 @@ import com.cth2216.voiscribe.storage.PolishMode
 import com.cth2216.voiscribe.storage.PolisherModel
 import java.io.ByteArrayOutputStream
 import java.io.IOException
-import java.net.SocketTimeoutException
+import java.io.InterruptedIOException
 import java.util.Base64
-import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
@@ -28,6 +27,7 @@ import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
 import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
@@ -240,7 +240,7 @@ internal object GeminiProtocolHelpers {
     }
 
     fun mapIoException(e: IOException): ProviderException =
-        if (e is SocketTimeoutException) {
+        if (e is InterruptedIOException) {
             ProviderException.Timeout(SecretRedactor.friendlyNetworkError(true))
         } else {
             ProviderException.Network(SecretRedactor.friendlyNetworkError(false))
@@ -252,12 +252,7 @@ class GeminiSttProvider(
     baseUrl: String = GeminiConstants.DEFAULT_BASE_URL,
     private val inlineLimitBytes: Int = GeminiConstants.DEFAULT_INLINE_LIMIT_BYTES,
     private val maxResponseBytes: Int = GeminiConstants.DEFAULT_MAX_RESPONSE_BYTES,
-    private val client: OkHttpClient = OkHttpClient.Builder()
-        .connectTimeout(15, TimeUnit.SECONDS)
-        .readTimeout(GeminiConstants.STT_TIMEOUT_SEC, TimeUnit.SECONDS)
-        .writeTimeout(GeminiConstants.STT_TIMEOUT_SEC, TimeUnit.SECONDS)
-        .retryOnConnectionFailure(false)
-        .build(),
+    private val client: OkHttpClient = ApiHttp.client(GeminiConstants.STT_TIMEOUT_SEC),
 ) : SttProvider {
 
     private val normalizedBaseUrl = baseUrl.trimEnd('/')
@@ -347,7 +342,11 @@ class GeminiSttProvider(
                 if (!resp.isSuccessful) {
                     throw ProviderException.Http(resp.code, SecretRedactor.friendlyHttpError(resp.code))
                 }
-                resp.header("x-goog-upload-url")?.trim()?.takeIf { it.isNotEmpty() }
+                resp.header("x-goog-upload-url")?.toHttpUrlOrNull()?.takeIf {
+                    val origin = startReq.url
+                    it.scheme == origin.scheme && it.host == origin.host && it.port == origin.port &&
+                        it.username.isEmpty() && it.password.isEmpty()
+                }
                     ?: throw ProviderException.ParseError()
             }
         } catch (e: IOException) {
@@ -457,12 +456,7 @@ class GeminiPolisherProvider(
     private val apiKey: String,
     baseUrl: String = GeminiConstants.DEFAULT_BASE_URL,
     private val maxResponseBytes: Int = GeminiConstants.DEFAULT_MAX_RESPONSE_BYTES,
-    private val client: OkHttpClient = OkHttpClient.Builder()
-        .connectTimeout(10, TimeUnit.SECONDS)
-        .readTimeout(GeminiConstants.POLISHER_TIMEOUT_SEC, TimeUnit.SECONDS)
-        .writeTimeout(GeminiConstants.POLISHER_TIMEOUT_SEC, TimeUnit.SECONDS)
-        .retryOnConnectionFailure(false)
-        .build(),
+    private val client: OkHttpClient = ApiHttp.client(GeminiConstants.POLISHER_TIMEOUT_SEC),
 ) : PolisherProvider {
 
     private val normalizedBaseUrl = baseUrl.trimEnd('/')

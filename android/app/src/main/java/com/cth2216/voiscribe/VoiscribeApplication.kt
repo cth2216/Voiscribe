@@ -56,7 +56,7 @@ class VoiscribeAppContainer(context: Context) {
     val localSttRuntime = LocalSttRuntime()
     val localModels = LocalModelManager(
         rootDir = File(appContext.filesDir, "models"),
-        beforeSwap = { localSttRuntime.unload() },
+        beforeSwap = { localSttRuntime.unloadNow() },
         onInstalled = { settingsRepository.updateLocalModelId(it) },
         isMetered = {
             appContext.getSystemService(android.net.ConnectivityManager::class.java)?.isActiveNetworkMetered != false
@@ -130,6 +130,9 @@ class VoiscribeAppContainer(context: Context) {
             return Result.failure(IllegalStateException(msg))
         }
         val settings = settingsRepository.current()
+        if (!settings.syncEnabled) {
+            return Result.failure(IllegalStateException("동기화가 꺼져 있습니다."))
+        }
         val deviceId = settingsRepository.ensureDeviceId()
         _syncState.value = SyncUiState.Syncing
 

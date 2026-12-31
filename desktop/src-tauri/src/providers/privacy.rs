@@ -8,6 +8,13 @@ pub fn redact_secrets(input: &str, known_secret: Option<&str>) -> String {
         }
     }
 
+    static BEARER: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let bearer =
+        BEARER.get_or_init(|| regex::Regex::new(r"(?i)\b(Bearer[ \t]+)[a-z0-9._~+/=-]+").unwrap());
+    out = bearer
+        .replace_all(&out, "${1}[REDACTED_TOKEN]")
+        .into_owned();
+
     // Mask Google API key patterns (AIza...)
     out = redact_prefix_token(&out, "AIza", "[REDACTED_KEY]");
     // Mask OpenAI / Anthropic (sk-, sk-proj-, sk-ant-) and Groq (gsk_) key patterns
@@ -130,6 +137,14 @@ mod tests {
             assert_eq!(cleaned, "bad key '[REDACTED_KEY]' rejected");
         }
         assert_eq!(redact_secrets("task-list", None), "task-list");
+    }
+
+    #[test]
+    fn redacts_bearer_without_known_secret() {
+        assert_eq!(
+            redact_secrets("Authorization: bEaReR\tabc.~+/=-123", None),
+            "Authorization: bEaReR\t[REDACTED_TOKEN]"
+        );
     }
 
     #[test]

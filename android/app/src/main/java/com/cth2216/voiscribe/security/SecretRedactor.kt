@@ -7,7 +7,7 @@ package com.cth2216.voiscribe.security
 object SecretRedactor {
     private val AIZA_REGEX = Regex("""AIza[A-Za-z0-9_\-]{8,}""")
     private val PREFIXED_KEY_REGEX = Regex("""\b(?:sk-(?:proj-|ant-)?|gsk_)[A-Za-z0-9_\-]{8,}""")
-    private val BEARER_REGEX = Regex("""(?i)(Bearer\s+)[A-Za-z0-9._\-+/=]{8,}""")
+    private val BEARER_REGEX = Regex("""(?i)(Bearer\s+)[A-Za-z0-9._~\-+/=]+""")
     private val QUERY_KEY_REGEX = Regex("""([?&](?:key|token|api_key)=)[^&\s"'<>]+""", RegexOption.IGNORE_CASE)
     private val HEX_64_TOKEN_REGEX = Regex("""\b[0-9a-fA-F]{64}\b""")
 

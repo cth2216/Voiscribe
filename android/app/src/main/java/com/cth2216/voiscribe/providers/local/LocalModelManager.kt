@@ -125,7 +125,7 @@ class LocalModelManager(
     fun model(modelId: String): LocalModel =
         manifest.models.firstOrNull { it.id == modelId } ?: error("Unknown model: $modelId")
 
-    fun modelDir(modelId: String): File = File(rootDir, modelId)
+    fun modelDir(modelId: String): File = File(rootDir, model(modelId).id)
 
     fun isInstalled(modelId: String): Boolean {
         val model = manifest.models.firstOrNull { it.id == modelId } ?: return false

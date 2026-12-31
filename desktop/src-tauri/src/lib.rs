@@ -1120,6 +1120,8 @@ async fn graceful_shutdown_and_flush(app: &AppHandle) {
         return;
     };
     let Ok(client) = reqwest::Client::builder()
+        .retry(reqwest::retry::never())
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(std::time::Duration::from_secs(5))
         .build()
     else {
@@ -1516,11 +1518,15 @@ fn get_usage_dashboard(state: State<'_, AppState>) -> Result<UsageDashboardStats
 }
 
 #[tauri::command]
-fn list_history(state: State<'_, AppState>) -> Result<Vec<HistoryItem>, String> {
-    state
+fn list_history(state: State<'_, AppState>, limit: Option<usize>) -> Result<Vec<HistoryItem>, String> {
+    let mut items = state
         .usage_history_store
         .list_history_items()
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    if let Some(limit) = limit {
+        items.truncate(limit);
+    }
+    Ok(items)
 }
 
 #[tauri::command]

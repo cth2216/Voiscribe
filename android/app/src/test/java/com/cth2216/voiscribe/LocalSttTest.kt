@@ -116,6 +116,12 @@ class LocalSttTest {
     }
 
     @Test
+    fun unknownModelCannotResolveOutsideRoot() {
+        val manager = manager(model("a"))
+        assertTrue(runCatching { manager.modelDir("../other") }.isFailure)
+    }
+
+    @Test
     fun hashMismatchKeepsPreviousModel() = runBlocking {
         val manager = manager(model("a"), model("bad", sha256 = "0".repeat(64)))
         assertTrue(manager.install("a"))
