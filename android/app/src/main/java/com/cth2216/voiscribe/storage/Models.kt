@@ -28,11 +28,50 @@ enum class PolishMode(
     }
 }
 
+enum class PolisherProviderKind { GEMINI, OPENAI, ANTHROPIC, CUSTOM }
+
+enum class SttApiProvider(val id: String, val label: String) {
+    GEMINI("gemini", "Google Gemini"),
+    GROQ("groq", "Groq"),
+    OPENAI("openai", "OpenAI");
+
+    companion object {
+        fun fromId(id: String?): SttApiProvider? = entries.firstOrNull { it.id == id }
+    }
+}
+
+enum class OpenAiSttModel(val modelId: String) {
+    GPT_TRANSCRIBE("gpt-transcribe"),
+    GPT_4O_MINI_TRANSCRIBE("gpt-4o-mini-transcribe"),
+    WHISPER_1("whisper-1");
+
+    companion object {
+        fun fromId(id: String?): OpenAiSttModel = entries.firstOrNull { it.modelId == id } ?: GPT_TRANSCRIBE
+    }
+}
+
+sealed class SttBackend {
+    data object Local : SttBackend()
+    data class Api(val provider: SttApiProvider) : SttBackend()
+
+    val id: String
+        get() = when (this) {
+            Local -> "local"
+            is Api -> "api:${provider.id}"
+        }
+
+    companion object {
+        fun fromId(id: String?): SttBackend =
+            SttApiProvider.fromId(id?.removePrefix("api:"))?.let { Api(it) } ?: Local
+    }
+}
+
 @Serializable
 enum class PolisherModel(
     val modelId: String,
     val label: String,
     val description: String,
+    val provider: PolisherProviderKind = PolisherProviderKind.GEMINI,
 ) {
     @SerialName("gemini-3.8-flash")
     GEMINI_3_8_FLASH(
@@ -46,7 +85,22 @@ enum class PolisherModel(
         "gemini-3.5-flash-lite",
         "Gemini 3.5 Flash-Lite (초저지연 · 저비용)",
         "빠른 응답과 최소 비용으로 가볍게 교정",
-    );
+    ),
+
+    @SerialName("gpt-6-luna")
+    GPT_6_LUNA("gpt-6-luna", "OpenAI GPT-6 Luna", "OpenAI 기본 교정 모델", PolisherProviderKind.OPENAI),
+
+    @SerialName("gpt-4o-mini")
+    GPT_4O_MINI("gpt-4o-mini", "OpenAI GPT-4o mini", "호환용 (2027-01-14 종료 예정)", PolisherProviderKind.OPENAI),
+
+    @SerialName("claude-haiku-5-5")
+    CLAUDE_HAIKU("claude-haiku-5-5", "Claude Haiku", "빠르고 저렴한 Anthropic 교정", PolisherProviderKind.ANTHROPIC),
+
+    @SerialName("claude-sonnet-5-6")
+    CLAUDE_SONNET("claude-sonnet-5-6", "Claude Sonnet", "정확도 높은 Anthropic 교정", PolisherProviderKind.ANTHROPIC),
+
+    @SerialName("custom")
+    CUSTOM("custom", "커스텀 (OpenAI 호환)", "직접 지정한 Base URL·모델 (Ollama 등)", PolisherProviderKind.CUSTOM);
 
     companion object {
         fun fromId(id: String?): PolisherModel =
@@ -170,7 +224,15 @@ data class BudgetLedger(
 data class AppSettings(
     val deviceId: String = "",
     val selectedModel: PolisherModel = PolisherModel.GEMINI_3_8_FLASH,
-    val polishMode: PolishMode = PolishMode.LIGHT,
+    val polishMode: PolishMode = PolishMode.RAW,
+    val sttBackend: SttBackend = SttBackend.Local,
+    val localModelId: String = "tinyasr-ko",
+    val openAiSttModel: OpenAiSttModel = OpenAiSttModel.GPT_TRANSCRIBE,
+    val customPolisherBaseUrl: String = "",
+    val customPolisherModel: String = "",
+    val syncEnabled: Boolean = false,
+    val maxCallsPerMinute: Int = 10,
+    val maxCallsPerDay: Int = 200,
     val overlayDisplayMode: OverlayDisplayMode = OverlayDisplayMode.AUTO_FOCUS,
     val clipboardOnlyMode: Boolean = false,
     val maxRecordingSec: Int = 180,

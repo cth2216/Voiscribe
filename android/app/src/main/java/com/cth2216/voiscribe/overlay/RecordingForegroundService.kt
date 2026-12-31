@@ -104,5 +104,17 @@ class RecordingForegroundService : Service() {
     companion object {
         const val CHANNEL_ID = "voiscribe_recording_channel"
         const val NOTIFICATION_ID = 4102
+
+        /** Swaps the "recording" text while on-device inference keeps the service alive. */
+        fun showProcessing(context: android.content.Context) {
+            val manager = context.getSystemService(NotificationManager::class.java) ?: return
+            val notification = NotificationCompat.Builder(context, CHANNEL_ID)
+                .setSmallIcon(R.drawable.ic_mic_tile)
+                .setContentTitle("Voiscribe 음성 인식 중")
+                .setContentText("플로팅 아이콘을 길게 누르면 취소합니다.")
+                .setOngoing(true)
+                .build()
+            runCatching { manager.notify(NOTIFICATION_ID, notification) }
+        }
     }
 }

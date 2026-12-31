@@ -45,20 +45,34 @@ data class PolishResult(
 )
 
 sealed class ProviderException(override val message: String) : Exception(message) {
-    class MissingApiKey : ProviderException("Gemini API 키가 설정되지 않았습니다. 설정에서 API 키를 입력해 주세요.")
+    class MissingApiKey(provider: String = "Gemini") :
+        ProviderException("$provider API 키가 설정되지 않았습니다. 설정에서 API 키를 입력해 주세요.")
     class Http(val status: Int, message: String) : ProviderException(message)
     class Network(message: String) : ProviderException(message)
     class Timeout(message: String) : ProviderException(message)
     class ResponseTooLarge : ProviderException("서버 응답 크기가 안전 상한(10MiB)을 초과했습니다.")
-    class ParseError : ProviderException("Gemini 응답을 해석할 수 없습니다.")
+    class ParseError : ProviderException("서버 응답을 해석할 수 없습니다.")
+    class Invalid(message: String) : ProviderException(message)
     class EmptyResponse : ProviderException("음성 인식 결과가 비어 있습니다.")
     class Cancelled : ProviderException("요청이 취소되었습니다.")
 }
 
 interface SttProvider {
+    /** Key in pricing.v1.json; `local/...` marks a free on-device engine. */
+    val pricingModelId: String get() = GeminiConstants.STT_MODEL_ID
+
+    /** True when audio never leaves the device: no budget check and no call-limit slot. */
+    val isFree: Boolean get() = false
+
     suspend fun transcribe(request: SttRequest): SttResult
 }
 
 interface PolisherProvider {
+    /** Null means "the Gemini model selected in settings". */
+    val pricingModelId: String? get() = null
+
+    /** True for a user-hosted model on localhost / Tailscale. */
+    val isFree: Boolean get() = false
+
     suspend fun polish(request: PolishRequest): PolishResult
 }

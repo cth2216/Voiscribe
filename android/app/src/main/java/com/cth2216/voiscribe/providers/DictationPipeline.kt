@@ -3,6 +3,7 @@ package com.cth2216.voiscribe.providers
 import com.cth2216.voiscribe.budget.BudgetExceededException
 import com.cth2216.voiscribe.budget.BudgetGuard
 import com.cth2216.voiscribe.budget.BudgetStatus
+import com.cth2216.voiscribe.budget.CallRateGuard
 import com.cth2216.voiscribe.budget.PricingTable
 import com.cth2216.voiscribe.storage.AppSettings
 import com.cth2216.voiscribe.storage.DictionaryStore
@@ -31,9 +32,10 @@ data class DictationPipelineResult(
  */
 class DictationPipeline(
     private val sttProvider: SttProvider,
-    private val polisherProvider: PolisherProvider,
+    private val polisherProvider: PolisherProvider?,
     private val dictionaryStore: DictionaryStore,
     private val usageHistoryStore: UsageHistoryStore,
+    private val callRateGuard: CallRateGuard? = null,
 ) {
     suspend fun execute(
         audioBytes: ByteArray,
@@ -44,13 +46,29 @@ class DictationPipeline(
         monthKey: String = UsageHistoryStore.currentMonthKey(),
         pricingDate: LocalDate = LocalDate.now(),
     ): DictationPipelineResult {
+        val polisher = polisherProvider.takeUnless { settings.polishMode.skipPolisher }
+        // A run that cannot cost money (on-device STT, then no or self-hosted polisher) is never blocked
+        // by the budget, not even by a corrupt ledger.
+        val freeRun = sttProvider.isFree && (polisher == null || polisher.isFree)
+
         // 1. Pre-STT fail-closed budget check (zero network calls if exceeded or corrupt)
-        val preBudget = BudgetGuard.checkStoreBudgetFailClosed(
-            store = usageHistoryStore,
-            monthKey = monthKey,
-            monthlyLimitUsd = settings.monthlyBudgetLimitUsd,
-            warnPercent = settings.budgetWarnPercent,
-        )
+        val preBudget = if (sttProvider.isFree) {
+            null
+        } else {
+            BudgetGuard.checkStoreBudgetFailClosed(
+                store = usageHistoryStore,
+                monthKey = monthKey,
+                monthlyLimitUsd = settings.monthlyBudgetLimitUsd,
+                warnPercent = settings.budgetWarnPercent,
+            )
+        }
+        if (!sttProvider.isFree) {
+            callRateGuard?.acquire(settings.maxCallsPerMinute, settings.maxCallsPerDay)
+        }
+        // Free runs must still deliver text when the bookkeeping files are damaged.
+        fun book(block: () -> Unit) {
+            if (freeRun) runCatching(block) else block()
+        }
 
         val eventId = UUID.randomUUID().toString()
         val provisionalKey = "$eventId:stt"
@@ -65,33 +83,42 @@ class DictationPipeline(
             ),
         )
 
+        // Token-billed models price the first term, duration-billed models the second; the other is 0.
         val sttCostUsd = PricingTable.estimateCostUsd(
-            modelId = GeminiConstants.STT_MODEL_ID,
+            modelId = sttProvider.pricingModelId,
             inputTokens = sttResult.usage.inputTokens,
             outputTokens = sttResult.usage.outputTokens,
             date = pricingDate,
-        )
+        ) + PricingTable.estimateAudioCostUsd(sttProvider.pricingModelId, audioDurationSec, pricingDate)
 
         // Record provisional STT cost in persistent ledger immediately
-        usageHistoryStore.upsertLedgerCost(provisionalKey, monthKey, sttCostUsd)
+        book { usageHistoryStore.upsertLedgerCost(provisionalKey, monthKey, sttCostUsd) }
 
         var polishText = sttResult.rawText
         var polishUsage = TokenUsage()
         var polishLatencyMs = 0L
         var polishCostUsd = 0.0
         var usedFallback = false
-        var warningMsg: String? = preBudget.message
+        var warningMsg: String? = preBudget?.message
         var statusStr = "ok"
+        var usedModel = sttProvider.pricingModelId
 
-        if (!settings.polishMode.skipPolisher) {
-            // 2. Post-STT / Pre-Polisher fail-closed budget check
+        if (!settings.polishMode.skipPolisher && polisher == null) {
+            usedFallback = true
+            statusStr = "polish_fallback"
+            warningMsg = "교정 설정(API 키·주소)이 없어 원문으로 입력됨"
+        } else if (polisher != null) {
+            // 2. Post-STT / Pre-Polisher fail-closed budget and call-limit check
             val postSttBudget = runCatching {
-                BudgetGuard.checkStoreBudgetFailClosed(
-                    store = usageHistoryStore,
-                    monthKey = monthKey,
-                    monthlyLimitUsd = settings.monthlyBudgetLimitUsd,
-                    warnPercent = settings.budgetWarnPercent,
-                )
+                if (!polisher.isFree) {
+                    BudgetGuard.checkStoreBudgetFailClosed(
+                        store = usageHistoryStore,
+                        monthKey = monthKey,
+                        monthlyLimitUsd = settings.monthlyBudgetLimitUsd,
+                        warnPercent = settings.budgetWarnPercent,
+                    )
+                    callRateGuard?.acquire(settings.maxCallsPerMinute, settings.maxCallsPerDay)
+                }
             }
             if (postSttBudget.isFailure) {
                 usedFallback = true
@@ -101,7 +128,7 @@ class DictationPipeline(
             } else {
                 val polisherVocab = dictionaryStore.polisherVocabulary()
                 try {
-                    val polishResult = polisherProvider.polish(
+                    val polishResult = polisher.polish(
                         PolishRequest(
                             rawText = sttResult.rawText,
                             mode = settings.polishMode,
@@ -113,8 +140,9 @@ class DictationPipeline(
                     polishText = polishResult.polishedText
                     polishUsage = polishResult.usage
                     polishLatencyMs = polishResult.latencyMs
+                    usedModel = polisher.pricingModelId ?: settings.selectedModel.modelId
                     polishCostUsd = PricingTable.estimateCostUsd(
-                        modelId = settings.selectedModel.modelId,
+                        modelId = usedModel,
                         inputTokens = polishResult.usage.inputTokens,
                         outputTokens = polishResult.usage.outputTokens,
                         date = pricingDate,
@@ -133,12 +161,14 @@ class DictationPipeline(
         val totalCostKrw = PricingTable.estimateKrw(totalCostUsd)
         val (wordCount, charCount) = BudgetGuard.countWordsAndChars(polishText)
 
-        usageHistoryStore.finalizeLedgerCost(
-            provisionalKey = provisionalKey,
-            finalEventId = eventId,
-            monthKey = monthKey,
-            totalCostUsd = totalCostUsd,
-        )
+        book {
+            usageHistoryStore.finalizeLedgerCost(
+                provisionalKey = provisionalKey,
+                finalEventId = eventId,
+                monthKey = monthKey,
+                totalCostUsd = totalCostUsd,
+            )
+        }
 
         val deviceId = settings.deviceId.ifBlank { "android-local" }
         val usageEvent = UsageEvent(
@@ -149,7 +179,7 @@ class DictationPipeline(
             platform = "android",
             targetApp = targetApp,
             mode = settings.polishMode.id,
-            model = settings.selectedModel.modelId,
+            model = usedModel,
             wordCount = wordCount,
             charCount = charCount,
             audioDurationSec = audioDurationSec.coerceAtLeast(0.0),
@@ -170,7 +200,7 @@ class DictationPipeline(
             platform = "android",
             targetApp = targetApp,
             mode = settings.polishMode.id,
-            model = settings.selectedModel.modelId,
+            model = usedModel,
             rawText = sttResult.rawText,
             polishedText = polishText,
             wordCount = wordCount,
@@ -185,11 +215,13 @@ class DictationPipeline(
             status = statusStr,
         )
 
-        usageHistoryStore.recordDictation(
-            event = usageEvent,
-            historyItem = historyItem,
-            saveHistory = settings.saveHistory,
-        )
+        book {
+            usageHistoryStore.recordDictation(
+                event = usageEvent,
+                historyItem = historyItem,
+                saveHistory = settings.saveHistory,
+            )
+        }
 
         val postBudget = runCatching {
             val spent = usageHistoryStore.monthlyBudgetSpentUsd(monthKey)

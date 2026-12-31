@@ -12,6 +12,7 @@ import android.widget.Toast
 import androidx.core.content.ContextCompat
 import com.cth2216.voiscribe.VoiscribeAppContainer
 import com.cth2216.voiscribe.audio.AudioRecorderManager
+import com.cth2216.voiscribe.audio.PcmCapture
 import com.cth2216.voiscribe.audio.RecordingOutcome
 import com.cth2216.voiscribe.budget.BudgetExceededException
 import com.cth2216.voiscribe.injector.AccessibilityNodeInfoAdapter
@@ -19,16 +20,20 @@ import com.cth2216.voiscribe.injector.AccessibilityTextInjector
 import com.cth2216.voiscribe.injector.AndroidClipboardAdapter
 import com.cth2216.voiscribe.injector.resolveVerifiedTargetNode
 import com.cth2216.voiscribe.providers.DictationPipeline
-import com.cth2216.voiscribe.providers.GeminiPolisherProvider
-import com.cth2216.voiscribe.providers.GeminiSttProvider
 import com.cth2216.voiscribe.providers.ProviderException
+import com.cth2216.voiscribe.providers.ProviderFactory
+import com.cth2216.voiscribe.storage.SttBackend
 import com.cth2216.voiscribe.security.SensitiveFieldGuard
+import com.cth2216.voiscribe.storage.AppSettings
 import com.cth2216.voiscribe.storage.OverlayDisplayMode
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -69,6 +74,8 @@ object OverlayCoordinator {
     private var resetStatusJob: Job? = null
     private var clipboardClearJob: Job? = null
     private var recorder: AudioRecorderManager? = null
+    private var processingJob: Job? = null
+    private var recordingSettings: AppSettings? = null
 
     @Volatile
     private var recordingStartTarget: FocusTargetSnapshot? = null
@@ -198,9 +205,22 @@ object OverlayCoordinator {
     }
 
     fun onOverlayLongPress(context: Context) {
-        if (_phase.value is DictationPhase.Recording) {
-            cancelRecording(context)
+        when (_phase.value) {
+            is DictationPhase.Recording -> cancelRecording(context)
+            is DictationPhase.Processing -> cancelProcessing(context)
+            else -> Unit
         }
+    }
+
+    fun cancelProcessing(context: Context) {
+        if (_phase.value !is DictationPhase.Processing) return
+        val appContext = context.applicationContext
+        processingJob?.cancel()
+        processingJob = null
+        stopMicForegroundService(appContext)
+        _phase.value = DictationPhase.Idle
+        showToast(appContext, "변환이 취소되었습니다.")
+        recheckSensitiveHideAfterIdle(appContext)
     }
 
     fun onForegroundServiceFailed(context: Context, message: String, sessionId: Long? = null) {
@@ -238,12 +258,13 @@ object OverlayCoordinator {
         }
 
         scope.launch {
-            val apiKey = container.secretVault.getGeminiApiKey()
-            if (apiKey.isNullOrBlank()) {
-                showTemporaryError(appContext, "설정에서 Gemini API 키를 먼저 입력해 주세요.")
+            val settings = container.settingsRepository.current()
+            val notReady = ProviderFactory.sttNotReadyReason(settings, container.secretVault, container.localModels)
+            if (notReady != null) {
+                showTemporaryError(appContext, notReady)
                 return@launch
             }
-            val settings = container.settingsRepository.current()
+            if (isBusy) return@launch
             if (_isSensitiveFocusActive.value ||
                 SensitiveFieldGuard.isBlockedPackage(_lastFocusedPackage.value, settings.blockedPackages)
             ) {
@@ -253,6 +274,7 @@ object OverlayCoordinator {
             }
 
             recordingStartTarget = VoiscribeAccessibilityService.currentFocusTarget()
+            recordingSettings = settings
             val mgr = recorder ?: AudioRecorderManager(appContext).also { recorder = it }
 
             val sessionId = ++activeRecordingSessionId
@@ -265,6 +287,7 @@ object OverlayCoordinator {
             val started = mgr.start(
                 scope = scope,
                 sessionId = sessionId,
+                rawPcm = settings.sttBackend == SttBackend.Local,
                 maxRecordingSec = settings.maxRecordingSec,
                 vadAutoStopEnabled = settings.vadAutoStopEnabled,
                 vadSilenceSecs = settings.vadSilenceSecs,
@@ -307,7 +330,13 @@ object OverlayCoordinator {
         val mgr = recorder ?: return
 
         val outcome = mgr.stopAndRead()
-        stopMicForegroundService(appContext)
+        // On-device inference keeps the foreground service so the OS does not kill the process mid-run.
+        val keepService = outcome is RecordingOutcome.Recorded && outcome.mimeType == PcmCapture.MIME_TYPE
+        if (keepService) {
+            RecordingForegroundService.showProcessing(appContext)
+        } else {
+            stopMicForegroundService(appContext)
+        }
 
         when (outcome) {
             is RecordingOutcome.SkippedSilent -> {
@@ -338,26 +367,39 @@ object OverlayCoordinator {
         val container = VoiscribeAppContainer.get(appContext)
         _phase.value = DictationPhase.Processing("음성 인식 및 교정 중...")
 
-        scope.launch(Dispatchers.IO) {
+        val capturedSettings = recordingSettings
+        processingJob = scope.launch(Dispatchers.IO) {
             try {
-                val apiKey = container.secretVault.getGeminiApiKey()
-                    ?: throw ProviderException.MissingApiKey()
-                val settings = container.settingsRepository.current()
-                val pipeline = DictationPipeline(
-                    sttProvider = GeminiSttProvider(apiKey),
-                    polisherProvider = GeminiPolisherProvider(apiKey),
-                    dictionaryStore = container.dictionaryStore,
-                    usageHistoryStore = container.usageHistoryStore,
-                )
+                val settings = capturedSettings ?: container.settingsRepository.current()
+                // Release the service while still Processing, so it cannot stop a newer recording's.
+                val result = try {
+                    val pipeline = DictationPipeline(
+                        sttProvider = ProviderFactory.stt(
+                            settings,
+                            container.secretVault,
+                            container.localModels,
+                            container.localSttRuntime,
+                        ),
+                        polisherProvider = ProviderFactory.polisher(settings, container.secretVault),
+                        dictionaryStore = container.dictionaryStore,
+                        usageHistoryStore = container.usageHistoryStore,
+                        callRateGuard = container.callRateGuard,
+                    )
 
-                val result = pipeline.execute(
-                    audioBytes = audioBytes,
-                    mimeType = mimeType,
-                    audioDurationSec = durationSec,
-                    settings = settings,
-                    targetApp = capturedTarget?.packageName ?: _lastFocusedPackage.value,
-                )
+                    pipeline.execute(
+                        audioBytes = audioBytes,
+                        mimeType = mimeType,
+                        audioDurationSec = durationSec,
+                        settings = settings,
+                        targetApp = capturedTarget?.packageName ?: _lastFocusedPackage.value,
+                    )
+                } finally {
+                    audioBytes.fill(0)
+                    // A cancelled run already stopped the service; a newer recording may own it now.
+                    if (isActive) stopMicForegroundService(appContext)
+                }
 
+                ensureActive()
                 // Immediately notify UI (dashboard + history) even when unpaired/offline
                 container.notifyDataChanged()
 
@@ -419,6 +461,8 @@ object OverlayCoordinator {
                     _phase.value = DictationPhase.Idle
                     recheckSensitiveHideAfterIdle(appContext)
                 }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: BudgetExceededException) {
                 showTemporaryError(appContext, e.message ?: "월간 예산 한도에 도달했습니다.")
                 recheckSensitiveHideAfterIdle(appContext)

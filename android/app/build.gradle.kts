@@ -1,5 +1,6 @@
 import java.io.File
 import java.util.Properties
+import org.gradle.kotlin.dsl.support.serviceOf
 
 plugins {
     id("com.android.application")
@@ -54,19 +55,85 @@ fun loadOptionalReleaseSigning(): Map<String, String>? {
 
 val releaseSigningProps = loadOptionalReleaseSigning()
 
+// Native STT engines, pinned by the shared model manifest.
+@Suppress("UNCHECKED_CAST")
+val engines = (groovy.json.JsonSlurper().parse(file("../../shared/schema/local_models.v1.json"))
+    as Map<String, Any>)["engines"] as Map<String, Map<String, String>>
+val tinyasrCommit = engines.getValue("tinyasr").getValue("commit")
+val whisperCommit = engines.getValue("whisper").getValue("commit")
+
+val tinyasrDir = layout.buildDirectory.dir("tinyasr/$tinyasrCommit").get().asFile
+val tinyasrLib = File(tinyasrDir, "target/aarch64-linux-android/release/libtinyasr.a")
+
+val fetchTinyasr = tasks.register("fetchTinyasr") {
+    val source = tinyasrDir
+    val url = engines.getValue("tinyasr").getValue("sourceUrl")
+    val commit = tinyasrCommit
+    val exec = serviceOf<ExecOperations>()
+    onlyIf { !File(source, "Cargo.toml").isFile }
+    doLast {
+        source.mkdirs()
+        fun git(vararg args: String) = exec.exec {
+            workingDir = source
+            commandLine(listOf("git") + args)
+        }
+        git("init", "-q")
+        git("remote", "add", "origin", url)
+        git("fetch", "-q", "--depth", "1", "--filter=blob:none", "origin", commit)
+        // Skip the repository's ~1 GB of bundled models.
+        git("sparse-checkout", "set", "--no-cone", "/*", "!/models/", "!/web/")
+        git("checkout", "-q", "FETCH_HEAD")
+    }
+}
+
+val buildTinyasr = tasks.register<Exec>("buildTinyasr") {
+    dependsOn(fetchTinyasr)
+    workingDir = tinyasrDir
+    commandLine("cargo", "build", "--release", "--target", "aarch64-linux-android", "--features", "c-api", "--lib")
+    environment("CARGO_TARGET_DIR", File(tinyasrDir, "target").absolutePath)
+    // Cargo does its own up-to-date check.
+}
+
+tasks.configureEach {
+    if (name.startsWith("configureCMake") || name.startsWith("buildCMake")) dependsOn(buildTinyasr)
+}
+
 android {
     namespace = "com.cth2216.voiscribe"
     compileSdk = 35
+    ndkVersion = "28.2.13676358"
 
     defaultConfig {
         applicationId = "com.cth2216.voiscribe"
         minSdk = 26
         targetSdk = 35
-        versionCode = 1
-        versionName = "0.3.0"
+        versionCode = 2
+        versionName = "2.0.0"
         base.archivesName.set("Voiscribe-$versionName")
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+
+        ndk { abiFilters += "arm64-v8a" }
+        externalNativeBuild {
+            cmake {
+                arguments += listOf(
+                    // Debug APKs too: unoptimised ggml is unusably slow.
+                    "-DCMAKE_BUILD_TYPE=Release",
+                    "-DWHISPER_COMMIT=$whisperCommit",
+                    "-DTINYASR_INCLUDE_DIR=${File(tinyasrDir, "include").invariantSeparatorsPath}",
+                    "-DTINYASR_LIBRARY=${tinyasrLib.invariantSeparatorsPath}",
+                )
+            }
+        }
+    }
+
+    externalNativeBuild {
+        cmake {
+            path = file("src/main/cpp/CMakeLists.txt")
+            version = "3.31.6"
+            // Short path: the whisper.cpp object tree overflows Windows' 260 characters otherwise.
+            buildStagingDirectory = rootProject.file(".cxx")
+        }
     }
 
     signingConfigs {
