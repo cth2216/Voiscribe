@@ -20,6 +20,7 @@ object ApiLimits {
     const val STT_TIMEOUT_SEC = 60L
     const val POLISHER_TIMEOUT_SEC = 15L
     const val LOCAL_POLISHER_TIMEOUT_SEC = 30L
+    const val MODEL_LIST_TIMEOUT_SEC = 10L
     const val MAX_RESPONSE_BYTES = 10 * 1024 * 1024
 }
 
@@ -47,6 +48,10 @@ internal object ApiHttp {
                 }
                 chain.proceed(request.newBuilder().method(request.method, once).build())
             }
+        }
+        // The one-shot body cannot stop that replay for a GET, so OkHttp must not see the header.
+        .addNetworkInterceptor { chain ->
+            chain.proceed(chain.request()).newBuilder().removeHeader("Retry-After").build()
         }
         .build()
 

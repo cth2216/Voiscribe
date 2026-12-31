@@ -25,6 +25,7 @@ pub const GROQ_BASE_URL: &str = "https://api.groq.com/openai/v1";
 const MAX_UPLOAD_BYTES: usize = 24_000_000;
 const WAV_HEADER_BYTES: usize = 44;
 const CUSTOM_POLISHER_TIMEOUT_SECS: u64 = 30;
+const MODEL_LIST_TIMEOUT_SECS: u64 = 10;
 /// Whisper prompts are capped at 224 tokens, and Korean needs up to about one token per character.
 const MAX_PROMPT_CHARS: usize = 200;
 const MAX_KEYWORDS: usize = 100;
@@ -208,6 +209,55 @@ pub fn is_local_base_url(raw: &str) -> bool {
     validate_custom_base_url(raw).is_ok_and(|url| is_local_host(&url))
 }
 
+fn custom_client(url: &Url, timeout_secs: u64) -> Result<Client, ProviderError> {
+    // A redirect or proxy could carry the transcript or key past the address the user approved.
+    let mut builder = Client::builder()
+        .retry(reqwest::retry::never())
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(timeout_secs));
+    if is_local_host(url) {
+        builder = builder.no_proxy();
+    }
+    builder
+        .build()
+        .map_err(|_| ProviderError::Network(friendly_network_error(false)))
+}
+
+/// Sorted, distinct model IDs from `GET {base_url}/models`.
+pub async fn list_custom_models(
+    base_url: &str,
+    api_key: Option<Zeroizing<String>>,
+) -> Result<Vec<String>, ProviderError> {
+    let url = validate_custom_base_url(base_url).map_err(ProviderError::Setup)?;
+    let mut http = custom_client(&url, MODEL_LIST_TIMEOUT_SECS)?
+        .get(format!("{}/models", url.as_str().trim_end_matches('/')));
+    if let Some(key) = &api_key {
+        http = http.bearer_auth(key.as_str());
+    }
+    let resp = http.send().await.map_err(map_reqwest_error)?;
+    let status = resp.status().as_u16();
+    if !resp.status().is_success() {
+        let message = if status == 404 {
+            "모델 목록 주소를 찾을 수 없습니다. Base URL이 /v1로 끝나는지 확인하거나 모델명을 직접 입력해 주세요.".to_string()
+        } else {
+            friendly_provider_http_error(CredentialSlot::CustomPolisher.label(), status)
+        };
+        return Err(ProviderError::Http { status, message });
+    }
+    let body = read_bounded_json(resp, DEFAULT_MAX_RESPONSE_BYTES).await?;
+    let mut models: Vec<String> = body["data"]
+        .as_array()
+        .ok_or(ProviderError::ParseError)?
+        .iter()
+        .filter_map(|model| model["id"].as_str())
+        .map(|id| id.trim().to_string())
+        .filter(|id| !id.is_empty())
+        .collect();
+    models.sort();
+    models.dedup();
+    Ok(models)
+}
+
 pub struct OpenAiCompatiblePolisherProvider {
     client: Client,
     base_url: String,
@@ -251,18 +301,8 @@ impl OpenAiCompatiblePolisherProvider {
             ));
         }
         let url = validate_custom_base_url(base_url).map_err(ProviderError::Setup)?;
-        // A redirect or proxy could carry the transcript past the address the user approved.
-        let mut builder = Client::builder()
-            .retry(reqwest::retry::never())
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(CUSTOM_POLISHER_TIMEOUT_SECS));
-        if is_local_host(&url) {
-            builder = builder.no_proxy();
-        }
         Ok(Self {
-            client: builder
-                .build()
-                .map_err(|_| ProviderError::Network(friendly_network_error(false)))?,
+            client: custom_client(&url, CUSTOM_POLISHER_TIMEOUT_SECS)?,
             base_url: url.as_str().trim_end_matches('/').to_string(),
             api_key,
             model: model.trim().to_string(),
@@ -542,6 +582,69 @@ mod tests {
         let body: Value = serde_json::from_str(&reqs[0].body).unwrap();
         assert_eq!(body.as_object().unwrap().len(), 2);
         assert_eq!(body["model"], "qwen3:8b");
+    }
+
+    #[tokio::test]
+    async fn custom_models_are_sorted_and_the_key_is_optional() {
+        let (base_url, reqs) = spawn_mock_server(|_, _| {
+            MockResponse::json(
+                200,
+                json!({ "data": [{ "id": "qwen3:8b" }, { "id": "gemma3" }, { "id": "qwen3:8b" }, { "id": " " }, {}] })
+                    .to_string(),
+            )
+        })
+        .await;
+        let url = format!("{base_url}/v1/");
+        assert_eq!(list_custom_models(&url, None).await.unwrap(), ["gemma3", "qwen3:8b"]);
+        list_custom_models(&url, Some(key("sk-test"))).await.unwrap();
+        let reqs = reqs.lock().unwrap();
+        assert_eq!((reqs[0].method.as_str(), reqs[0].path.as_str()), ("GET", "/v1/models"));
+        assert!(!reqs[0].headers.contains_key("authorization"));
+        assert_eq!(reqs[1].headers["authorization"], "Bearer sk-test");
+    }
+
+    #[tokio::test]
+    async fn custom_models_never_follow_redirects_retry_or_leak() {
+        let (base_url, reqs) = spawn_mock_server(|req, base| {
+            let status = if req.path.starts_with("/moved") { 302 } else { 503 };
+            let mut resp = MockResponse::json(status, "sk-secret".into());
+            resp.headers.push(("Location".into(), format!("{base}/other")));
+            resp.headers.push(("Retry-After".into(), "0".into()));
+            resp
+        })
+        .await;
+        for path in ["moved", "down"] {
+            let err = list_custom_models(&format!("{base_url}/{path}"), Some(key("sk-secret")))
+                .await
+                .unwrap_err();
+            assert!(!err.to_string().contains("sk-secret"));
+        }
+        assert_eq!(reqs.lock().unwrap().len(), 2);
+        assert!(matches!(
+            list_custom_models("http://llm.example.com/v1", None).await,
+            Err(ProviderError::Setup(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn custom_models_reject_unexpected_or_oversized_bodies() {
+        let (base_url, _) = spawn_mock_server(|req, _| {
+            let body = if req.path.starts_with("/big") {
+                " ".repeat(DEFAULT_MAX_RESPONSE_BYTES + 1)
+            } else {
+                json!({ "models": [] }).to_string()
+            };
+            MockResponse::json(200, body)
+        })
+        .await;
+        assert!(matches!(
+            list_custom_models(&format!("{base_url}/v1"), None).await,
+            Err(ProviderError::ParseError)
+        ));
+        assert!(matches!(
+            list_custom_models(&format!("{base_url}/big"), None).await,
+            Err(ProviderError::ResponseTooLarge)
+        ));
     }
 
     #[tokio::test]

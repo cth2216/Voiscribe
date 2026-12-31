@@ -18,7 +18,7 @@ pub use gemini::{
     DEFAULT_GEMINI_BASE_URL, SHUTDOWN_DRAIN_TIMEOUT_SECS,
 };
 pub use openai::{
-    is_local_base_url, validate_custom_base_url, OpenAiCompatiblePolisherProvider,
+    is_local_base_url, list_custom_models, validate_custom_base_url, OpenAiCompatiblePolisherProvider,
     OpenAiCompatibleSttProvider,
 };
 pub use orchestrator::{DictationOutput, DictationPipeline};

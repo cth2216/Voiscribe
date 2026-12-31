@@ -9,6 +9,7 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -28,6 +29,8 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -1053,13 +1056,6 @@ private fun PolishingSettingsSection(
 ) {
     val activeProvider = state.settings.selectedModel.provider
     val providerKeyConfigured = keySlotForPolisherProvider(activeProvider) in state.maskedApiKeys
-    var customBaseUrl by remember(state.settings.customPolisherBaseUrl) {
-        mutableStateOf(state.settings.customPolisherBaseUrl)
-    }
-    var customModelName by remember(state.settings.customPolisherModel) {
-        mutableStateOf(state.settings.customPolisherModel)
-    }
-    var customApiKeyInput by remember { mutableStateOf("") }
 
     Column(
         modifier = Modifier
@@ -1143,69 +1139,7 @@ private fun PolishingSettingsSection(
                     HorizontalDivider()
 
                     if (activeProvider == PolisherProviderKind.CUSTOM) {
-                        Text("커스텀 OpenAI 호환 서버", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
-                        OutlinedTextField(
-                            value = customBaseUrl,
-                            onValueChange = { customBaseUrl = it },
-                            label = { Text("Base URL (예: http://100.x.x.x:11434/v1)") },
-                            modifier = Modifier.fillMaxWidth(),
-                            singleLine = true,
-                        )
-                        OutlinedTextField(
-                            value = customModelName,
-                            onValueChange = { customModelName = it },
-                            label = { Text("모델명 (예: qwen3:8b)") },
-                            modifier = Modifier.fillMaxWidth(),
-                            singleLine = true,
-                        )
-                        Text(
-                            text = "외부 서버는 https://만 허용되며, 로컬(localhost/127.0.0.1) 및 Tailscale 서버는 HTTP를 허용합니다.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                        Button(
-                            onClick = { vm.updateCustomPolisher(customBaseUrl, customModelName) },
-                        ) {
-                            Text("커스텀 서버 저장")
-                        }
-
-                        HorizontalDivider()
-                        val customKeyMasked = state.maskedApiKeys[ApiKeySlot.CUSTOM_POLISHER]
-                        Text(
-                            text = "API 키 (선택 · Ollama 로컬 등은 비워도 됨)",
-                            style = MaterialTheme.typography.titleSmall,
-                        )
-                        Text(
-                            text = if (customKeyMasked != null) "저장됨 ($customKeyMasked)" else "미설정 (키 없이 요청)",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                        OutlinedTextField(
-                            value = customApiKeyInput,
-                            onValueChange = { customApiKeyInput = it },
-                            label = { Text("커스텀 서버 API 키 (선택)") },
-                            visualTransformation = PasswordVisualTransformation(),
-                            modifier = Modifier.fillMaxWidth(),
-                            singleLine = true,
-                        )
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Button(
-                                onClick = {
-                                    vm.saveProviderApiKey(ApiKeySlot.CUSTOM_POLISHER, customApiKeyInput)
-                                    customApiKeyInput = ""
-                                },
-                                enabled = customApiKeyInput.isNotBlank(),
-                            ) {
-                                Text("키 저장")
-                            }
-                            if (customKeyMasked != null) {
-                                OutlinedButton(
-                                    onClick = { vm.saveProviderApiKey(ApiKeySlot.CUSTOM_POLISHER, "") },
-                                ) {
-                                    Text("키 삭제")
-                                }
-                            }
-                        }
+                        CustomEndpointFields(state, vm)
                     } else {
                         Text("교정 모델", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
                         PolisherModel.entries
@@ -1238,6 +1172,123 @@ private fun PolishingSettingsSection(
                     }
                 }
             }
+        }
+    }
+}
+
+/** Address, optional key, connection test and model choice for the custom server; shared by two settings pages. */
+@Composable
+private fun CustomEndpointFields(state: MainUiSnapshot, vm: MainViewModel) {
+    val connection by vm.customConnection.collectAsState()
+    val savedUrl = state.settings.customPolisherBaseUrl
+    val savedModel = state.settings.customPolisherModel
+    val maskedKey = state.maskedApiKeys[ApiKeySlot.CUSTOM_POLISHER]
+    var baseUrl by remember(savedUrl) { mutableStateOf(savedUrl) }
+    var keyInput by remember(maskedKey) { mutableStateOf("") }
+    var menuOpen by remember { mutableStateOf(false) }
+    var manualEntry by remember { mutableStateOf(false) }
+    var manualModel by remember(savedModel) { mutableStateOf(savedModel) }
+    val current = connection.takeIf { it.baseUrl == baseUrl.trim() }
+    val models = current?.models.orEmpty()
+
+    Text("커스텀 (OpenAI 호환)", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+    Text(
+        text = "문장 교정 · Ollama, LM Studio 등. 외부 서버는 https://만 허용되며, 로컬(localhost/127.0.0.1) 및 Tailscale 서버는 HTTP를 허용합니다.",
+        style = MaterialTheme.typography.bodySmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+    )
+    OutlinedTextField(
+        value = baseUrl,
+        onValueChange = { baseUrl = it },
+        label = { Text("Base URL (예: http://100.x.x.x:11434/v1)") },
+        enabled = !connection.busy,
+        modifier = Modifier.fillMaxWidth(),
+        singleLine = true,
+    )
+    OutlinedTextField(
+        value = keyInput,
+        onValueChange = { keyInput = it },
+        label = { Text("API 키 (선택 · Ollama 등 로컬 서버는 비워도 됨)") },
+        supportingText = { Text(if (maskedKey != null) "저장됨 ($maskedKey)" else "미설정 (키 없이 요청)") },
+        enabled = !connection.busy,
+        visualTransformation = PasswordVisualTransformation(),
+        modifier = Modifier.fillMaxWidth(),
+        singleLine = true,
+    )
+    Button(
+        onClick = { vm.saveCustomConnection(baseUrl, keyInput, loadModels = true) },
+        enabled = !connection.busy && baseUrl.isNotBlank(),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Text(if (connection.busy) "연결 확인 중…" else "연결 테스트 · 모델 불러오기")
+    }
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        OutlinedButton(
+            onClick = { vm.saveCustomConnection(baseUrl, keyInput, loadModels = false) },
+            enabled = !connection.busy && (baseUrl.trim() != savedUrl || keyInput.isNotBlank()),
+        ) {
+            Text("저장만 하기")
+        }
+        if (maskedKey != null) {
+            OutlinedButton(
+                onClick = { vm.saveProviderApiKey(ApiKeySlot.CUSTOM_POLISHER, "") },
+                enabled = !connection.busy,
+                colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error),
+            ) {
+                Text("키 삭제")
+            }
+        }
+    }
+    current?.message?.let { message ->
+        Text(
+            text = message,
+            style = MaterialTheme.typography.bodySmall,
+            color = if (current.isError) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,
+        )
+    }
+
+    HorizontalDivider()
+    Text("교정 모델", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+    if (models.isEmpty()) {
+        Text(
+            text = if (savedModel.isBlank()) "연결 테스트를 하면 여기에서 모델을 고를 수 있습니다." else "선택됨: $savedModel",
+            style = MaterialTheme.typography.bodyMedium,
+        )
+    } else {
+        Box {
+            OutlinedButton(onClick = { menuOpen = true }, modifier = Modifier.fillMaxWidth()) {
+                Text("${savedModel.ifBlank { "모델 선택" }} ▾", maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+            DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
+                models.forEach { model ->
+                    DropdownMenuItem(
+                        text = { Text(model) },
+                        leadingIcon = { RadioButton(selected = model == savedModel, onClick = null) },
+                        onClick = {
+                            menuOpen = false
+                            vm.selectCustomModel(model)
+                        },
+                    )
+                }
+            }
+        }
+    }
+    TextButton(onClick = { manualEntry = !manualEntry }) {
+        Text(if (manualEntry) "직접 입력 닫기" else "목록에 없나요? 모델명 직접 입력")
+    }
+    if (manualEntry) {
+        OutlinedTextField(
+            value = manualModel,
+            onValueChange = { manualModel = it },
+            label = { Text("모델명 (예: qwen3:8b)") },
+            modifier = Modifier.fillMaxWidth(),
+            singleLine = true,
+        )
+        Button(
+            onClick = { vm.selectCustomModel(manualModel) },
+            enabled = manualModel.isNotBlank() && manualModel.trim() != savedModel,
+        ) {
+            Text("모델명 저장")
         }
     }
 }
@@ -1329,6 +1380,12 @@ private fun ApiConnectionSettingsSection(
                         }
                     }
                 }
+            }
+        }
+
+        Card(modifier = Modifier.fillMaxWidth()) {
+            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                CustomEndpointFields(state, vm)
             }
         }
 

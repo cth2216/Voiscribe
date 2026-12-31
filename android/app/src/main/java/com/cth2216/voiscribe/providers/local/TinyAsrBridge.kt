@@ -2,6 +2,8 @@ package com.cth2216.voiscribe.providers.local
 
 import java.io.File
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -50,12 +52,21 @@ class TinyAsrBridge(asrPath: String, vadPath: String) : LocalSttEngine {
     private external fun nativeFree(handle: Long)
 
     companion object {
-        /** tinyasr emits one JSON array of `{text,start,end}` per line. */
-        fun parseSegments(lines: String): String =
+        /**
+         * tinyasr emits one JSON array of `{text,start,end,join?}` per line. `join: true` marks a piece written
+         * without a space before it, which is how Korean syllables of one word arrive.
+         */
+        fun parseSegments(lines: String): String = buildString {
             lines.lineSequence()
                 .filter { it.isNotBlank() }
                 .flatMap { Json.parseToJsonElement(it).jsonArray }
-                .mapNotNull { it.jsonObject["text"]?.jsonPrimitive?.content?.trim()?.takeIf(String::isNotEmpty) }
-                .joinToString(" ")
+                .map { it.jsonObject }
+                .forEach { word ->
+                    val text = word["text"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                    if (text.isEmpty()) return@forEach
+                    if (isNotEmpty() && word["join"]?.jsonPrimitive?.booleanOrNull != true) append(' ')
+                    append(text)
+                }
+        }
     }
 }

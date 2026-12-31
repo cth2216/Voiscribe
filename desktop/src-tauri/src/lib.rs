@@ -1243,6 +1243,18 @@ fn get_api_key_statuses(state: State<'_, AppState>) -> Result<Vec<ApiKeyStatus>,
     state.api_key_statuses()
 }
 
+/// Tests the custom server with the stored key, if any, and returns the models it offers.
+#[tauri::command]
+async fn list_custom_models(
+    state: State<'_, AppState>,
+    base_url: String,
+) -> Result<Vec<String>, String> {
+    let api_key = state.api_key(CredentialSlot::CustomPolisher)?;
+    providers::list_custom_models(&base_url, api_key)
+        .await
+        .map_err(|e| e.to_string())
+}
+
 // --- Local Model Commands ---
 
 #[tauri::command]
@@ -1793,6 +1805,7 @@ pub fn run() {
             save_provider_api_key,
             delete_provider_api_key,
             get_api_key_statuses,
+            list_custom_models,
             list_local_models,
             install_local_model,
             cancel_local_model_install,

@@ -112,7 +112,7 @@
 - **Google Gemini**: `gemini-3.8-flash` (추천 · `thinkingLevel: LOW`), `gemini-3.5-flash-lite`
 - **OpenAI**: `gpt-6-luna` (기본) *(Android 호환용 `gpt-4o-mini` 포함)*
 - **Anthropic Claude**: `claude-haiku-5-5`, `claude-sonnet-5-6`
-- **커스텀 (OpenAI 호환)**: Base URL · 모델명 · 선택 API Key 입력. **Ollama 등 로컬 서버(`localhost`, `127.0.0.1`, Tailscale IP)는 HTTP를 허용하며 API 키를 비워 두어도 됩니다.** 외부 서버는 `https://`만 허용됩니다.
+- **커스텀 (OpenAI 호환)**: Base URL과 선택 API Key를 입력하고 **연결 테스트 · 모델 불러오기**를 누르면 서버의 모델 목록(`/models`)에서 골라 바로 저장합니다(미지원 서버는 모델명 직접 입력). **Ollama 등 로컬 서버(`localhost`, `127.0.0.1`, Tailscale IP)는 HTTP를 허용하며 API 키를 비워 두어도 됩니다.** 외부 서버는 `https://`만 허용됩니다.
 - **안전 폴백**: 교정 API 키가 없거나 네트워크 오류·타임아웃이 발생해도 녹음을 막지 않고 **전사 원문을 자동으로 입력**합니다.
 
 ### 4.3 공용 API 키 · 예산 및 호출 상한 (**설정 → API 연결**)

@@ -10,6 +10,8 @@ import com.cth2216.voiscribe.budget.PricingTable
 import com.cth2216.voiscribe.budget.UsageDashboardStats
 import com.cth2216.voiscribe.overlay.OverlayCoordinator
 import com.cth2216.voiscribe.providers.CustomEndpoint
+import com.cth2216.voiscribe.providers.ProviderException
+import com.cth2216.voiscribe.providers.fetchCustomModels
 import com.cth2216.voiscribe.providers.local.LocalModel
 import com.cth2216.voiscribe.providers.local.ModelDownloadState
 import com.cth2216.voiscribe.security.ApiKeySlot
@@ -28,7 +30,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
@@ -50,6 +54,15 @@ data class MainUiSnapshot(
     val modelDownload: ModelDownloadState = ModelDownloadState.Idle,
 )
 
+/** Result of the last custom server connection test. [models] belongs to [baseUrl] only. */
+data class CustomConnectionState(
+    val busy: Boolean = false,
+    val baseUrl: String = "",
+    val models: List<String> = emptyList(),
+    val message: String? = null,
+    val isError: Boolean = false,
+)
+
 class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val container = VoiscribeAppContainer.get(application)
 
@@ -58,6 +71,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _hasApiKey = MutableStateFlow(false)
 
     private val _maskedKeys = MutableStateFlow<Map<ApiKeySlot, String>>(emptyMap())
+
+    private val _customConnection = MutableStateFlow(CustomConnectionState())
+    val customConnection: StateFlow<CustomConnectionState> = _customConnection.asStateFlow()
 
     private val baseState = combine(
         container.settingsRepository.settingsFlow,
@@ -183,15 +199,59 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch { container.settingsRepository.updateOpenAiSttModel(model) }
     }
 
-    /** Rejects a non-HTTPS external URL with a banner and keeps the previous value. */
-    fun updateCustomPolisher(baseUrl: String, model: String) {
-        viewModelScope.launch {
-            runCatching {
-                if (baseUrl.isNotBlank()) CustomEndpoint.parse(baseUrl)
-                container.settingsRepository.updateCustomPolisher(baseUrl, model)
-            }.onFailure { err ->
-                showBanner(err.message ?: "커스텀 서버 설정을 저장할 수 없습니다.")
+    /**
+     * Saves the custom server address and, when [apiKeyInput] is not blank, its key. The model may still be unset.
+     * With [loadModels] it then asks the server for its models and picks the first one if none was chosen.
+     * A URL that breaks the policy saves nothing.
+     */
+    fun saveCustomConnection(baseUrl: String, apiKeyInput: String, loadModels: Boolean) {
+        if (_customConnection.value.busy) return
+        val url = baseUrl.trim()
+        _customConnection.value = CustomConnectionState(busy = true, baseUrl = url)
+        viewModelScope.launch(Dispatchers.IO) {
+            _customConnection.value = runCatching {
+                if (loadModels || url.isNotEmpty()) CustomEndpoint.parse(url)
+                val repository = container.settingsRepository
+                val savedModel = repository.settingsFlow.first().customPolisherModel
+                repository.updateCustomPolisher(url, savedModel)
+                if (apiKeyInput.isNotBlank()) {
+                    container.secretVault.saveApiKey(ApiKeySlot.CUSTOM_POLISHER, apiKeyInput)
+                    refreshApiKeyState()
+                }
+                if (!loadModels) {
+                    CustomConnectionState(baseUrl = url, message = "커스텀 서버 설정을 저장했습니다.")
+                } else {
+                    val key = container.secretVault.getApiKey(ApiKeySlot.CUSTOM_POLISHER).orEmpty()
+                    val models = fetchCustomModels(url, key)
+                    val autoPick = models.firstOrNull()?.takeIf { savedModel.isBlank() }
+                    if (autoPick != null) repository.updateCustomPolisher(url, autoPick)
+                    CustomConnectionState(
+                        baseUrl = url,
+                        models = models,
+                        message = when {
+                            models.isEmpty() -> "연결됐지만 사용할 수 있는 모델이 없습니다. 서버에 모델을 설치하거나 모델명을 직접 입력해 주세요."
+                            autoPick != null -> "연결 성공 · 모델 ${models.size}개. 첫 번째 모델($autoPick)을 선택했습니다."
+                            savedModel in models -> "연결 성공 · 모델 ${models.size}개를 불러왔습니다."
+                            else -> "연결 성공 · 모델 ${models.size}개. 저장된 모델이 목록에 없으니 다시 선택해 주세요."
+                        },
+                    )
+                }
+            }.getOrElse { err ->
+                CustomConnectionState(
+                    baseUrl = url,
+                    // Other exceptions could quote the key or the address.
+                    message = (err as? ProviderException)?.message ?: "커스텀 서버 설정을 처리하지 못했습니다. 주소와 API 키를 확인해 주세요.",
+                    isError = true,
+                )
             }
+        }
+    }
+
+    fun selectCustomModel(model: String) {
+        viewModelScope.launch {
+            val repository = container.settingsRepository
+            repository.updateCustomPolisher(repository.settingsFlow.first().customPolisherBaseUrl, model)
+            showBanner("교정 모델을 저장했습니다: ${model.trim()}")
         }
     }
 

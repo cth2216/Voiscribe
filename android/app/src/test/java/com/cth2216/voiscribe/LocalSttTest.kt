@@ -201,4 +201,21 @@ class LocalSttTest {
             TinyAsrBridge.parseSegments("[{\"text\":\"안녕\",\"start\":0}]\n[{\"text\":\"하세요\"}]\n"),
         )
     }
+
+    @Test
+    fun tinyAsrPiecesFollowTheJoinFlag() {
+        val expected = "보이스크라이브를 업데이트해서 타이니 ASR로 입력 테스트 중입니다."
+        // One piece per syllable; "ASR" stays one piece and only a word's first piece lacks `join`.
+        val pieces = expected.split(' ').flatMap { word ->
+            Regex("[A-Za-z]+|.").findAll(word).mapIndexed { i, piece ->
+                """{"text":"${piece.value}","start":0.00,"end":0.10${if (i > 0) ",\"join\":true" else ""}}"""
+            }.toList()
+        }
+        // The word boundary and the join flag must also hold across lines.
+        val lines = pieces.chunked(5).joinToString("\n") { it.joinToString(",", "[", "]") }
+        assertEquals(expected, TinyAsrBridge.parseSegments(lines))
+
+        assertEquals("가 나", TinyAsrBridge.parseSegments("""[{"text":"가","join":true},{"text":"나","join":false}]"""))
+        assertEquals("", TinyAsrBridge.parseSegments("\n[]\n"))
+    }
 }

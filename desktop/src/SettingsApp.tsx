@@ -8,6 +8,7 @@ import {
 } from "@tauri-apps/api/window";
 import voscribeIcon from "./assets/voscribe-icon.svg";
 import { AppRulesPanel } from "./components/AppRulesPanel";
+import { CustomEndpointPanel } from "./components/CustomEndpointPanel";
 import { DictionaryPanel } from "./components/DictionaryPanel";
 import { HistoryPanel } from "./components/HistoryPanel";
 import { HotkeyRecorder } from "./components/HotkeyRecorder";
@@ -122,6 +123,10 @@ export default function SettingsApp() {
   const [dirty, setDirty] = useState(false);
   const dirtyRef = useRef(false);
   dirtyRef.current = dirty;
+  const snapshotRef = useRef(snapshot);
+  snapshotRef.current = snapshot;
+  const draftRef = useRef(draft);
+  draftRef.current = draft;
 
   const [saving, setSaving] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
@@ -434,17 +439,28 @@ export default function SettingsApp() {
     }
   };
 
+  /** Saves only `patch`, leaving other unsaved edits in the draft. Throws when the save is rejected. */
+  const savePatch = async (patch: Partial<AppConfig>) => {
+    if (!snapshotRef.current) return;
+    const res = await invoke<ConfigUpdateResponse>("update_config", {
+      config: { ...snapshotRef.current.config, ...patch },
+    });
+    // The refs are set here too, so a second save before the next render builds on this one.
+    snapshotRef.current = { ...snapshotRef.current, config: res.config };
+    setSnapshot(snapshotRef.current);
+    if (draftRef.current) {
+      const nextDraft = { ...draftRef.current, ...patch };
+      draftRef.current = nextDraft;
+      setDraft(nextDraft);
+      setDirty(JSON.stringify(nextDraft) !== JSON.stringify(res.config));
+    }
+    setNotice(res.hotkeyWarning ?? "설정이 즉시 적용되었습니다.");
+    await emit("voiscribe://data-updated", true);
+  };
+
   const persistInstantPatch = async (patch: Partial<AppConfig>) => {
-    if (!snapshot) return;
     try {
-      const nextSaved = { ...snapshot.config, ...patch };
-      const res = await invoke<ConfigUpdateResponse>("update_config", {
-        config: nextSaved,
-      });
-      setSnapshot((prev) => (prev ? { ...prev, config: res.config } : prev));
-      setDraft((prev) => (prev ? { ...prev, ...patch } : prev));
-      setNotice(res.hotkeyWarning ?? "설정이 즉시 적용되었습니다.");
-      await emit("voiscribe://data-updated", true);
+      await savePatch(patch);
     } catch (err) {
       setNotice(err instanceof Error ? err.message : String(err));
     }
@@ -536,17 +552,21 @@ export default function SettingsApp() {
     }
   };
 
-  const handleSaveProviderKey = async (slot: CredentialSlot) => {
+  const storeProviderKey = async (slot: CredentialSlot) => {
     const key = keyInputs[slot]?.trim() ?? "";
     if (!key) return;
+    await invoke<string>("save_provider_api_key", { slot, apiKey: key });
+    setKeyInputs((prev) => ({ ...prev, [slot]: "" }));
+    const statuses = await invoke<ApiKeyStatus[]>("get_api_key_statuses");
+    setApiKeyStatuses(statuses);
+    await loadSnapshot(false);
+    await emit("voiscribe://data-updated", true);
+    setNotice("API 키가 안전하게 저장되었습니다.");
+  };
+
+  const handleSaveProviderKey = async (slot: CredentialSlot) => {
     try {
-      await invoke<string>("save_provider_api_key", { slot, apiKey: key });
-      setKeyInputs((prev) => ({ ...prev, [slot]: "" }));
-      const statuses = await invoke<ApiKeyStatus[]>("get_api_key_statuses");
-      setApiKeyStatuses(statuses);
-      await loadSnapshot(false);
-      await emit("voiscribe://data-updated", true);
-      setNotice("API 키가 안전하게 저장되었습니다.");
+      await storeProviderKey(slot);
     } catch (err) {
       setNotice(err instanceof Error ? err.message : String(err));
     }
@@ -605,6 +625,28 @@ export default function SettingsApp() {
   const selectedPolisherKeyStatus = draft
     ? keyStatusFor(polisherCredentialSlot(draft.polisherModel))
     : keyStatusFor("gemini");
+
+  const customEndpointPanel = draft && (
+    <CustomEndpointPanel
+      baseUrl={draft.customPolisherBaseUrl}
+      model={draft.customPolisherModel}
+      keyStatus={keyStatusFor("custom_polisher")}
+      keyInput={keyInputs.custom_polisher}
+      onBaseUrlChange={(customPolisherBaseUrl) =>
+        updateDraft({ customPolisherBaseUrl })
+      }
+      onKeyInputChange={(custom_polisher) =>
+        setKeyInputs((prev) => ({ ...prev, custom_polisher }))
+      }
+      onSaveConnection={async (customPolisherBaseUrl) => {
+        // The address goes first: a rejected address must not leave a new key behind.
+        await savePatch({ customPolisherBaseUrl });
+        await storeProviderKey("custom_polisher");
+      }}
+      onSaveModel={(customPolisherModel) => savePatch({ customPolisherModel })}
+      onDeleteKey={() => handleDeleteProviderKey("custom_polisher")}
+    />
+  );
 
   const anyLocalInstalled =
     modelsStatus?.models.some((m) => m.installed) ?? false;
@@ -1284,89 +1326,7 @@ export default function SettingsApp() {
                       )}
 
                       {selectedPolisherProvider === "custom" ? (
-                        <div className="stack">
-                          <div className="field-row">
-                            <label htmlFor="custom-base-url">Base URL</label>
-                            <input
-                              id="custom-base-url"
-                              type="text"
-                              placeholder="http://localhost:11434/v1"
-                              value={draft.customPolisherBaseUrl}
-                              onChange={(e) =>
-                                updateDraft({
-                                  customPolisherBaseUrl: e.target.value,
-                                })
-                              }
-                            />
-                            <span className="hint">
-                              외부 서버는 <code>https://</code>만 허용되며,
-                              로컬(<code>localhost</code>,{" "}
-                              <code>127.0.0.1</code>) 및 Tailscale 서버는 HTTP를
-                              허용합니다.
-                            </span>
-                          </div>
-                          <div className="field-row">
-                            <label htmlFor="custom-model-name">모델명</label>
-                            <input
-                              id="custom-model-name"
-                              type="text"
-                              placeholder="qwen3:8b"
-                              value={draft.customPolisherModel}
-                              onChange={(e) =>
-                                updateDraft({
-                                  customPolisherModel: e.target.value,
-                                })
-                              }
-                            />
-                          </div>
-                          <div className="field-row">
-                            <label htmlFor="custom-api-key">
-                              API 키 (선택 · Ollama 로컬 등은 비워도 됨)
-                            </label>
-                            <div className="inline-row">
-                              <input
-                                id="custom-api-key"
-                                type="password"
-                                placeholder={
-                                  keyStatusFor("custom_polisher").configured
-                                    ? (keyStatusFor("custom_polisher").masked ??
-                                      "•••••••• (저장됨)")
-                                    : "비워 두면 키 없이 요청합니다"
-                                }
-                                value={keyInputs.custom_polisher}
-                                onChange={(e) =>
-                                  setKeyInputs((prev) => ({
-                                    ...prev,
-                                    custom_polisher: e.target.value,
-                                  }))
-                                }
-                              />
-                              <button
-                                type="button"
-                                className="btn-secondary"
-                                disabled={!keyInputs.custom_polisher.trim()}
-                                onClick={() =>
-                                  void handleSaveProviderKey("custom_polisher")
-                                }
-                              >
-                                저장
-                              </button>
-                              {keyStatusFor("custom_polisher").configured && (
-                                <button
-                                  type="button"
-                                  className="btn-danger"
-                                  onClick={() =>
-                                    void handleDeleteProviderKey(
-                                      "custom_polisher",
-                                    )
-                                  }
-                                >
-                                  삭제
-                                </button>
-                              )}
-                            </div>
-                          </div>
-                        </div>
+                        customEndpointPanel
                       ) : (
                         <button
                           type="button"
@@ -1457,6 +1417,23 @@ export default function SettingsApp() {
                       </div>
                     );
                   })}
+
+                  <div className="api-card">
+                    <div className="api-card-head">
+                      <div>
+                        <strong>커스텀 (OpenAI 호환)</strong>
+                        <span className="api-card-role"> — 문장 교정</span>
+                      </div>
+                      <span
+                        className={`badge ${snapshot.config.customPolisherBaseUrl ? "ok" : "warn"}`}
+                      >
+                        {snapshot.config.customPolisherBaseUrl
+                          ? "주소 저장됨"
+                          : "미설정"}
+                      </span>
+                    </div>
+                    {customEndpointPanel}
+                  </div>
 
                   <div className="card">
                     <h3>예산 및 호출 상한 안전장치</h3>

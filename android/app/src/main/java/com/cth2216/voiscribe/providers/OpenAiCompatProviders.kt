@@ -5,6 +5,7 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
@@ -159,6 +160,38 @@ object CustomEndpoint {
     }
 }
 
+/** Sorted, distinct model IDs from `GET {baseUrl}/models`; a blank [apiKey] sends no Authorization header. */
+suspend fun fetchCustomModels(
+    baseUrl: String,
+    apiKey: String,
+    maxResponseBytes: Int = ApiLimits.MAX_RESPONSE_BYTES,
+): List<String> {
+    val root = CustomEndpoint.apiRoot(baseUrl)
+    val client = ApiHttp.client(
+        ApiLimits.MODEL_LIST_TIMEOUT_SEC,
+        direct = CustomEndpoint.isPrivateHost(CustomEndpoint.parse(root).host),
+    )
+    val request = Request.Builder()
+        .url("$root/models")
+        .apply { if (apiKey.isNotBlank()) header("Authorization", "Bearer ${apiKey.trim()}") }
+        .build()
+    val body = try {
+        ApiHttp.json(client, request, "커스텀 서버", maxResponseBytes)
+    } catch (e: ProviderException.Http) {
+        if (e.status != 404) throw e
+        throw ProviderException.Http(
+            404,
+            "모델 목록 주소를 찾을 수 없습니다. Base URL이 /v1로 끝나는지 확인하거나 모델명을 직접 입력해 주세요.",
+        )
+    }
+    val data = body["data"] as? JsonArray ?: throw ProviderException.ParseError()
+    return data
+        .mapNotNull { ((it as? JsonObject)?.get("id") as? JsonPrimitive)?.contentOrNull?.trim() }
+        .filter { it.isNotEmpty() }
+        .distinct()
+        .sorted()
+}
+
 /** `/chat/completions` for OpenAI and self-hosted compatible servers (Ollama accepts an empty key). */
 class OpenAiCompatiblePolisherProvider(
     private val apiKey: String,
@@ -195,7 +228,7 @@ class OpenAiCompatiblePolisherProvider(
 
         val body = ApiHttp.json(client, httpRequest, providerName)
         val choice = (body["choices"] as? JsonArray)?.firstOrNull() as? JsonObject
-        val text = ((choice?.get("message") as? JsonObject)?.get("content") as? kotlinx.serialization.json.JsonPrimitive)
+        val text = ((choice?.get("message") as? JsonObject)?.get("content") as? JsonPrimitive)
             ?.contentOrNull?.trim()
         if (text.isNullOrEmpty()) throw ProviderException.EmptyResponse()
         val usage = body["usage"] as? JsonObject

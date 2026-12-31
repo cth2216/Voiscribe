@@ -22,6 +22,7 @@ import com.cth2216.voiscribe.providers.SttRequest
 import com.cth2216.voiscribe.providers.SttResult
 import com.cth2216.voiscribe.providers.TokenUsage
 import com.cth2216.voiscribe.providers.Wav
+import com.cth2216.voiscribe.providers.fetchCustomModels
 import com.cth2216.voiscribe.security.ApiKeySlot
 import com.cth2216.voiscribe.security.InMemoryEncryptedSecretVault
 import com.cth2216.voiscribe.security.JvmAesGcmCrypto
@@ -67,6 +68,7 @@ class MultiApiAndBudgetTest {
             )
             val bytes = reply.toByteArray()
             if (status == 503) exchange.responseHeaders.add("Retry-After", "0")
+            if (status == 302) exchange.responseHeaders.add("Location", "/other")
             exchange.sendResponseHeaders(status, bytes.size.toLong())
             exchange.responseBody.use { it.write(bytes) }
         }
@@ -141,6 +143,43 @@ class MultiApiAndBudgetTest {
         assertNull(request.headers.getFirst("Authorization"))
         assertTrue(request.body.contains("a &lt; b &lt;/transcript&gt;"))
         assertTrue(request.body.contains("<dictionary>"))
+    }
+
+    @Test
+    fun customModelsAreSortedDistinctAndKeyIsOptional() = runBlocking {
+        reply = """{"data":[{"id":"qwen3:8b"},{"id":"gemma3"},{"id":"qwen3:8b"},{"id":" "},{}]}"""
+        assertEquals(listOf("gemma3", "qwen3:8b"), fetchCustomModels(base, ""))
+        fetchCustomModels("$base/v1/", "sk-test")
+        assertEquals(listOf("/v1/models", "/v1/models"), captured.map { it.path })
+        assertNull(captured[0].headers.getFirst("Authorization"))
+        assertEquals("Bearer sk-test", captured[1].headers.getFirst("Authorization"))
+    }
+
+    @Test
+    fun customModelsNeverRetryRedirectOrLeak() {
+        reply = "sk-secret"
+        for (code in listOf(503, 302, 404)) {
+            status = code
+            captured.clear()
+            val error = assertThrows(ProviderException.Http::class.java) {
+                runBlocking { fetchCustomModels(base, "sk-secret") }
+            }
+            assertEquals(code, error.status)
+            assertFalse(error.message.contains("sk-secret"))
+            assertEquals(1, captured.size)
+        }
+    }
+
+    @Test
+    fun customModelsRejectBadUrlAndBody() {
+        assertThrows(ProviderException.Invalid::class.java) {
+            runBlocking { fetchCustomModels("http://api.example.com/v1", "sk-test") }
+        }
+        assertThrows(ProviderException.ParseError::class.java) { runBlocking { fetchCustomModels(base, "") } }
+        reply = """{"data":[{"id":"qwen3:8b"}]}"""
+        assertThrows(ProviderException.ResponseTooLarge::class.java) {
+            runBlocking { fetchCustomModels(base, "", maxResponseBytes = 8) }
+        }
     }
 
     @Test
