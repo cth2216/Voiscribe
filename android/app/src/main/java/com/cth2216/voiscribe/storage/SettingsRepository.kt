@@ -96,6 +96,7 @@ class SettingsRepository(private val dataStore: DataStore<Preferences>) {
             deviceId = prefs[KEY_DEVICE_ID].orEmpty(),
             selectedModel = PolisherModel.fromId(prefs[KEY_SELECTED_MODEL]),
             polishMode = prefs[KEY_POLISH_MODE]?.let(PolishMode::fromId) ?: PolishMode.RAW,
+            polishReasoningLevel = ReasoningLevel.fromId(prefs[KEY_POLISH_REASONING_LEVEL]),
             sttBackend = SttBackend.fromId(prefs[KEY_STT_BACKEND]),
             localModelId = prefs[KEY_LOCAL_MODEL_ID] ?: "tinyasr-ko",
             openAiSttModel = OpenAiSttModel.fromId(prefs[KEY_OPENAI_STT_MODEL]),
@@ -199,6 +200,10 @@ class SettingsRepository(private val dataStore: DataStore<Preferences>) {
         dataStore.edit { it[KEY_POLISH_MODE] = mode.id }
     }
 
+    suspend fun updatePolishReasoningLevel(level: ReasoningLevel) {
+        dataStore.edit { it[KEY_POLISH_REASONING_LEVEL] = level.id }
+    }
+
     suspend fun updateOverlayDisplayMode(mode: OverlayDisplayMode) {
         dataStore.edit { it[KEY_OVERLAY_DISPLAY_MODE] = mode.id }
     }
@@ -283,6 +288,7 @@ class SettingsRepository(private val dataStore: DataStore<Preferences>) {
         private val KEY_DEVICE_ID = stringPreferencesKey("device_id")
         private val KEY_SELECTED_MODEL = stringPreferencesKey("selected_model")
         internal val KEY_POLISH_MODE = stringPreferencesKey("polish_mode")
+        private val KEY_POLISH_REASONING_LEVEL = stringPreferencesKey("polish_reasoning_level")
         private val KEY_OVERLAY_DISPLAY_MODE = stringPreferencesKey("overlay_display_mode")
         private val KEY_CLIPBOARD_ONLY_MODE = booleanPreferencesKey("clipboard_only_mode")
         private val KEY_MAX_RECORDING_SEC = intPreferencesKey("max_recording_sec")

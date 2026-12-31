@@ -81,7 +81,7 @@ class AppUpdateCheckerTest {
             assertEquals(AppUpdateChecker.LATEST_RELEASE_PAGE, info.releaseUrl)
             val headers = requests.single()
             assertEquals("application/vnd.github+json", headers.getFirst("Accept"))
-            assertEquals("Voiscribe/2.0.1", headers.getFirst("User-Agent"))
+            assertEquals("Voiscribe/2.1.0", headers.getFirst("User-Agent"))
             assertFalse(headers.containsKey("Authorization"))
         }
 

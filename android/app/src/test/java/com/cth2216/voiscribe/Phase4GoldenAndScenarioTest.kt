@@ -327,8 +327,7 @@ class Phase4GoldenAndScenarioTest {
                 .jsonArray[0].jsonObject["text"]!!.jsonPrimitive.content
             val sentSysText = sentJson["systemInstruction"]!!.jsonObject["parts"]!!
                 .jsonArray[0].jsonObject["text"]!!.jsonPrimitive.content
-            val sentThinking = sentJson["generationConfig"]!!.jsonObject["thinkingConfig"]!!
-                .jsonObject["thinkingLevel"]!!.jsonPrimitive.content
+            val sentThinking = sentJson["generationConfig"]
             assertTrue(sentUserText.contains("<transcript>"))
             assertTrue(sentUserText.contains(mixedRaw))
             assertTrue(sentSysText.contains("AI 코딩"))
@@ -336,7 +335,7 @@ class Phase4GoldenAndScenarioTest {
             assertTrue(sentSysText.contains("voiscribe"))
             assertTrue(sentSysText.contains("Tailscale"))
             assertTrue(sentSysText.contains("김태훈"))
-            assertEquals("LOW", sentThinking)
+            assertEquals(null, sentThinking)
 
             val totalTokens = res.usageEvent.sttInputTokens +
                 res.usageEvent.sttOutputTokens +

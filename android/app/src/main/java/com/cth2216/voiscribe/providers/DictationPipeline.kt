@@ -8,6 +8,7 @@ import com.cth2216.voiscribe.budget.PricingTable
 import com.cth2216.voiscribe.storage.AppSettings
 import com.cth2216.voiscribe.storage.DictionaryStore
 import com.cth2216.voiscribe.storage.HistoryItem
+import com.cth2216.voiscribe.storage.ReasoningLevel
 import com.cth2216.voiscribe.storage.UsageEvent
 import com.cth2216.voiscribe.storage.UsageHistoryStore
 import java.time.Instant
@@ -135,6 +136,7 @@ class DictationPipeline(
                             model = settings.selectedModel,
                             customVocabulary = polisherVocab,
                             appContext = targetApp,
+                            reasoningLevel = settings.polishReasoningLevel,
                         ),
                     )
                     polishText = polishResult.polishedText
@@ -152,7 +154,14 @@ class DictationPipeline(
                     // Automatic raw-text fallback on Polisher error
                     usedFallback = true
                     statusStr = "polish_fallback"
-                    warningMsg = "교정 실패 — 원문으로 입력됨"
+                    warningMsg = if (
+                        e is ProviderException.Http && e.status == 400 &&
+                        settings.polishReasoningLevel != ReasoningLevel.DEFAULT
+                    ) {
+                        "교정 실패 — 원문으로 입력됨. 모델이 이 추론 수준을 지원하지 않을 수 있으니 설정에서 '기본'으로 바꿔 주세요."
+                    } else {
+                        "교정 실패 — 원문으로 입력됨"
+                    }
                 }
             }
         }

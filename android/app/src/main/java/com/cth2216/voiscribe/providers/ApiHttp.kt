@@ -1,6 +1,7 @@
 package com.cth2216.voiscribe.providers
 
 import com.cth2216.voiscribe.security.SecretRedactor
+import com.cth2216.voiscribe.storage.ReasoningLevel
 import com.cth2216.voiscribe.sync.TailscaleNetwork
 import java.io.IOException
 import java.io.InterruptedIOException
@@ -21,6 +22,7 @@ object ApiLimits {
     const val STT_TIMEOUT_SEC = 60L
     const val POLISHER_TIMEOUT_SEC = 15L
     const val LOCAL_POLISHER_TIMEOUT_SEC = 30L
+    const val REASONING_POLISHER_TIMEOUT_SEC = 30L
     const val MODEL_LIST_TIMEOUT_SEC = 10L
     const val MAX_RESPONSE_BYTES = 10 * 1024 * 1024
 }
@@ -76,6 +78,17 @@ internal object ApiHttp {
             .addNetworkInterceptor { chain ->
                 chain.proceed(chain.request()).newBuilder().removeHeader("Retry-After").build()
             }
+            .build()
+    }
+
+    /** MEDIUM and HIGH reasoning answer slowly, so their polish call gets a longer limit. */
+    fun forReasoning(client: OkHttpClient, level: ReasoningLevel): OkHttpClient {
+        val seconds = ApiLimits.REASONING_POLISHER_TIMEOUT_SEC
+        if (level != ReasoningLevel.MEDIUM && level != ReasoningLevel.HIGH) return client
+        return client.newBuilder()
+            .readTimeout(seconds, TimeUnit.SECONDS)
+            .writeTimeout(seconds, TimeUnit.SECONDS)
+            .callTimeout(seconds, TimeUnit.SECONDS)
             .build()
     }
 
