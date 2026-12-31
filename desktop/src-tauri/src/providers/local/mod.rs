@@ -115,6 +115,13 @@ impl LocalRuntime {
 }
 
 fn load_engine(model: &LocalModel, dir: &Path) -> Result<Box<dyn LocalEngine>, ProviderError> {
+    model_manager::verify_installed(model, dir).map_err(|e| {
+        tracing::warn!("local model verification failed: {e}");
+        ProviderError::Setup(
+            "로컬 음성 인식 모델 파일이 손상되었거나 변조되어 불러오지 않았습니다. 설정에서 모델을 삭제한 뒤 다시 설치해 주세요."
+                .to_string(),
+        )
+    })?;
     match model.engine {
         EngineKind::Tinyasr => tinyasr::load(model, dir),
         EngineKind::Whisper => whisper::load(model, dir),

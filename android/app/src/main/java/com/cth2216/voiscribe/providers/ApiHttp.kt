@@ -38,6 +38,10 @@ internal object ApiHttp {
         // OkHttp can otherwise replay a POST on 503 with Retry-After: 0.
         .addInterceptor { chain ->
             val request = chain.request()
+            // The network security config cannot allow only private IP ranges, so external HTTP stops here.
+            if (!request.isHttps && !CustomServerUrl.isPrivateHost(request.url.host)) {
+                throw IOException("Cleartext HTTP is limited to private hosts")
+            }
             val body = request.body
             if (body == null) chain.proceed(request) else {
                 val once = object : RequestBody() {

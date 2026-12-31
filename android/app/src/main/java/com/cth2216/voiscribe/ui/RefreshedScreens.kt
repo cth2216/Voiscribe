@@ -53,6 +53,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -79,6 +80,8 @@ import com.cth2216.voiscribe.storage.PolisherModel
 import com.cth2216.voiscribe.storage.PolisherProviderKind
 import com.cth2216.voiscribe.storage.SttApiProvider
 import com.cth2216.voiscribe.storage.SttBackend
+import com.cth2216.voiscribe.update.AppUpdateChecker
+import kotlinx.coroutines.launch
 
 private const val DEFAULT_TINYASR_ID = "tinyasr-ko"
 
@@ -93,7 +96,7 @@ enum class SettingsCategory(val title: String, val subtitle: String) {
     DICTIONARY("개인 사전", "단어 추가·수정·삭제 및 가져오기/내보내기"),
     HISTORY("입력 기록", "기록 목록, 삭제 및 저장 여부"),
     SYNC("기기 동기화 (선택)", "PC와 기록·사전을 함께 쓸 때만 켜는 선택 기능"),
-    ABOUT("정보", "앱 버전 v2.0.0 및 오픈소스 라이선스 고지"),
+    ABOUT("정보", "앱 버전 v${BuildConfig.VERSION_NAME}, 업데이트 확인 및 오픈소스 라이선스 고지"),
 }
 
 private data class SharedKeyCardSpec(
@@ -1592,6 +1595,65 @@ private fun ApiConnectionSettingsSection(
 }
 
 @Composable
+private fun UpdateCheckCard() {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var checking by remember { mutableStateOf(false) }
+    var result by remember { mutableStateOf<Result<AppUpdateChecker.UpdateInfo>?>(null) }
+    var browserError by remember { mutableStateOf(false) }
+
+    Card(modifier = Modifier.fillMaxWidth()) {
+        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Text("앱 업데이트", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+            Text(
+                text = "버튼을 누를 때만 GitHub에서 최신 버전을 확인합니다. 자동으로 확인하지 않습니다.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            OutlinedButton(
+                enabled = !checking,
+                onClick = {
+                    checking = true
+                    result = null
+                    browserError = false
+                    scope.launch {
+                        result = AppUpdateChecker.check()
+                        checking = false
+                    }
+                },
+            ) {
+                Text(if (checking) "확인 중..." else "업데이트 확인")
+            }
+            result?.onSuccess { info ->
+                Text(
+                    text = if (info.updateAvailable) {
+                        "새 버전 v${info.latestVersion} 사용 가능"
+                    } else {
+                        "최신 버전입니다 (v${info.currentVersion})"
+                    },
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+                if (info.updateAvailable) {
+                    Button(
+                        onClick = {
+                            val open = Intent(Intent.ACTION_VIEW, Uri.parse(info.releaseUrl))
+                            browserError = runCatching { context.startActivity(open) }.isFailure
+                        },
+                    ) {
+                        Text("GitHub 릴리즈에서 다운로드")
+                    }
+                }
+            }
+            val error = result?.exceptionOrNull()?.message
+                ?: "브라우저를 열 수 없습니다. 브라우저 앱이 설치되어 있는지 확인해 주세요.".takeIf { browserError }
+            if (error != null) {
+                Text(error, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+            }
+        }
+    }
+}
+
+@Composable
 private fun AboutSettingsSection() {
     Column(
         modifier = Modifier
@@ -1621,6 +1683,8 @@ private fun AboutSettingsSection() {
                 }
             }
         }
+
+        UpdateCheckCard()
 
         Card(modifier = Modifier.fillMaxWidth()) {
             Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {

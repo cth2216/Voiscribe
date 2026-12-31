@@ -9,8 +9,8 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::{DateTime, FixedOffset, Utc};
-use qrcode::render::svg;
-use qrcode::QrCode;
+use qrcode::{Color, QrCode};
+use reqwest::Url;
 use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
 use tokio::net::TcpListener;
@@ -109,23 +109,35 @@ pub fn regenerate_sync_token(store: &dyn SecretStore) -> Result<Zeroizing<String
 }
 
 pub fn build_pairing_uri(host: &str, port: u16, token: &str, device_id: &str) -> String {
-    format!(
-        "voiscribe://pair?host={}&port={port}&token={}&deviceId={}",
-        host.trim(),
-        token.trim(),
-        device_id.trim()
-    )
+    let mut uri = Url::parse("voiscribe://pair").expect("static pairing URI must be valid");
+    uri.query_pairs_mut()
+        .append_pair("host", host.trim())
+        .append_pair("port", &port.to_string())
+        .append_pair("token", token.trim())
+        .append_pair("deviceId", device_id.trim());
+    uri.into()
 }
 
-pub fn render_pairing_qr_svg(uri: &str) -> Result<String, String> {
+/// QR geometry only, so the webview draws it without receiving any markup.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PairingQr {
+    /// Modules per side, without the quiet zone.
+    pub size: usize,
+    /// SVG path data covering the dark modules, one unit per module.
+    pub path: String,
+}
+
+pub fn render_pairing_qr(uri: &str) -> Result<PairingQr, String> {
     let code = QrCode::new(uri.as_bytes()).map_err(|e| format!("QR 코드 생성 실패: {e}"))?;
-    let svg_str = code
-        .render::<svg::Color<'_>>()
-        .min_dimensions(220, 220)
-        .dark_color(svg::Color("#0f1219"))
-        .light_color(svg::Color("#ffffff"))
-        .build();
-    Ok(svg_str)
+    let size = code.width();
+    let path = code
+        .to_colors()
+        .iter()
+        .enumerate()
+        .filter(|(_, color)| **color == Color::Dark)
+        .map(|(i, _)| format!("M{} {}h1v1h-1z", i % size, i / size))
+        .collect();
+    Ok(PairingQr { size, path })
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -819,6 +831,38 @@ mod tests {
     use super::*;
     use crate::storage::{DictionaryUpsertInput, MemorySecretStore};
     use tempfile::tempdir;
+
+    #[test]
+    fn pairing_uri_escapes_values_so_they_cannot_add_parameters() {
+        let evil = "node1&host=100.64.9.9&port=80&token=stolen#x";
+        let uri = build_pairing_uri(" fd7a:115c:a1e0::1 ", 18420, "tok&en=1", evil);
+        assert!(uri.starts_with("voiscribe://pair?host=fd7a%3A115c%3Aa1e0%3A%3A1&port=18420&"));
+        let pairs: Vec<(String, String)> =
+            Url::parse(&uri).unwrap().query_pairs().into_owned().collect();
+        let expected = [
+            ("host", "fd7a:115c:a1e0::1"),
+            ("port", "18420"),
+            ("token", "tok&en=1"),
+            ("deviceId", evil),
+        ];
+        assert_eq!(pairs, expected.map(|(k, v)| (k.to_string(), v.to_string())));
+
+        // Ordinary values look the same as before, so v2.0.0 phones can still pair.
+        assert_eq!(
+            build_pairing_uri("100.100.10.5", 18420, "0123abcd", "win-vivo"),
+            "voiscribe://pair?host=100.100.10.5&port=18420&token=0123abcd&deviceId=win-vivo"
+        );
+    }
+
+    #[test]
+    fn pairing_qr_is_plain_geometry() {
+        let qr = render_pairing_qr("voiscribe://pair?host=%3Cscript%3E").unwrap();
+        assert!(qr.size >= 21);
+        // The top-left finder pattern starts with seven dark modules, then a light one.
+        assert!(qr.path.starts_with("M0 0h1v1h-1zM1 0h1v1h-1z"));
+        assert!(qr.path.contains("M6 0h") && !qr.path.contains("M7 0h"));
+        assert!(qr.path.chars().all(|c| c.is_ascii_digit() || "Mhvz -".contains(c)));
+    }
 
     #[test]
     fn tailscale_ip_filter_allows_only_cgnat_ula_and_loopback() {

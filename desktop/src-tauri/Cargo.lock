@@ -4389,7 +4389,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "voiscribe-desktop"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "async-trait",
  "axum",
@@ -4402,6 +4402,7 @@ dependencies = [
  "qrcode",
  "regex",
  "reqwest 0.12.28",
+ "semver",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -4418,6 +4419,7 @@ dependencies = [
  "tracing-subscriber",
  "uuid",
  "whisper-rs",
+ "windows 0.62.2",
  "windows-sys 0.59.0",
  "zeroize",
 ]

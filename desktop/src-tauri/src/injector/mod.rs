@@ -9,6 +9,8 @@ pub const DIRECT_TYPING_FALLBACK_NOTICE: &str =
 pub const DIRECT_TYPING_INTERRUPTED_NOTICE: &str = "창이 전환되어 입력을 중단했습니다";
 pub const DIRECT_TYPING_PARTIAL_FAIL_NOTICE: &str =
     "직접 입력 도중 오류가 발생해 입력을 중단했습니다";
+pub const PASSWORD_FIELD_NOTICE: &str =
+    "비밀번호 입력창에는 보안을 위해 입력하지 않습니다. 일반 입력창에서 다시 시도해 주세요.";
 pub const MAX_CLIPBOARD_SNAPSHOT_BYTES: usize = 10 * 1024 * 1024; // 10 MiB
 pub const CLIPBOARD_HISTORY_FORMAT_NAME: &str = "CanIncludeInClipboardHistory";
 pub const CLIPBOARD_CLOUD_EXCLUDE_FORMAT_NAME: &str =
@@ -409,9 +411,15 @@ mod win_impl {
     use std::mem::size_of;
     use std::os::windows::ffi::OsStrExt;
     use std::ptr;
+    use std::sync::mpsc;
     use std::thread;
     use std::time::Duration;
 
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
+        COINIT_MULTITHREADED,
+    };
+    use windows::Win32::UI::Accessibility::{CUIAutomation, IUIAutomation, IUIAutomationElement};
     use windows_sys::Win32::Foundation::{
         CloseHandle, GetLastError, GlobalFree, ERROR_ACCESS_DENIED, HANDLE, HWND, LPARAM, LRESULT,
         WPARAM,
@@ -436,8 +444,10 @@ mod win_impl {
         VK_CONTROL, VK_INSERT, VK_RETURN, VK_SHIFT, VK_V,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, DestroyWindow, GetForegroundWindow, GetWindowTextLengthW,
-        GetWindowTextW, GetWindowThreadProcessId, RegisterClassW, HWND_MESSAGE, WNDCLASSW,
+        CreateWindowExW, DefWindowProcW, DestroyWindow, GetForegroundWindow, GetGUIThreadInfo,
+        GetWindowLongW, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
+        RealGetWindowClassW, RegisterClassW, ES_PASSWORD, GUITHREADINFO, GWL_STYLE, HWND_MESSAGE,
+        WNDCLASSW,
     };
 
     use super::{
@@ -448,6 +458,7 @@ mod win_impl {
         DirectTypingUnit, ForegroundTarget, InjectionOutcome, PairingClipboardToken, PasteShortcut,
         CLIPBOARD_HTML_FORMAT_NAME, CLIPBOARD_RESTORE_DELAY_MS, DIRECT_TYPING_BATCH_UNITS,
         DIRECT_TYPING_FALLBACK_NOTICE, MAX_CLIPBOARD_SNAPSHOT_BYTES, PAIRING_MARKER_FORMAT_NAME,
+        PASSWORD_FIELD_NOTICE,
     };
     use crate::storage::{InputMethod, TerminalPasteMode};
 
@@ -570,6 +581,62 @@ mod win_impl {
                 is_elevated,
             }
         }
+    }
+
+    /// An unresponsive app must not hold up dictation: no answer in time counts as "not a password".
+    const UIA_TIMEOUT: Duration = Duration::from_millis(250);
+
+    /// True only for native edit controls that carry `ES_PASSWORD`.
+    pub(super) fn is_password_edit(hwnd: HWND) -> bool {
+        let mut buf = [0u16; 64];
+        // The "real" class sees through superclassing (WinForms, VCL). The style bit means
+        // something else for other classes, so the class has to match first.
+        let len = unsafe { RealGetWindowClassW(hwnd, buf.as_mut_ptr(), buf.len() as u32) };
+        let class = String::from_utf16_lossy(&buf[..len as usize]).to_ascii_lowercase();
+        (class == "edit" || class.starts_with("richedit"))
+            && unsafe { GetWindowLongW(hwnd, GWL_STYLE) } & ES_PASSWORD != 0
+    }
+
+    /// Asks UI Automation, which also covers browsers, WPF and other windowless controls.
+    pub(super) fn uia_is_password(
+        find: impl FnOnce(&IUIAutomation) -> windows::core::Result<IUIAutomationElement>
+            + Send
+            + 'static,
+    ) -> bool {
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            let query = || unsafe {
+                let uia: IUIAutomation =
+                    CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)?;
+                find(&uia)?.CurrentIsPassword()
+            };
+            let is_password = unsafe {
+                if CoInitializeEx(None, COINIT_MULTITHREADED).is_err() {
+                    return;
+                }
+                let result = query();
+                CoUninitialize();
+                result.is_ok_and(|b| b.as_bool())
+            };
+            let _ = tx.send(is_password);
+        });
+        rx.recv_timeout(UIA_TIMEOUT).unwrap_or(false)
+    }
+
+    /// True only when the focused control is positively identified as a password field.
+    fn focused_control_is_password(foreground: HWND) -> bool {
+        let focused = unsafe {
+            let mut info: GUITHREADINFO = std::mem::zeroed();
+            info.cbSize = size_of::<GUITHREADINFO>() as u32;
+            let thread_id = GetWindowThreadProcessId(foreground, ptr::null_mut());
+            if thread_id != 0 && GetGUIThreadInfo(thread_id, &mut info) != 0 {
+                info.hwndFocus
+            } else {
+                ptr::null_mut()
+            }
+        };
+        (!focused.is_null() && is_password_edit(focused))
+            || uia_is_password(|uia| unsafe { uia.GetFocusedElement() })
     }
 
     unsafe extern "system" fn dummy_wnd_proc(
@@ -1032,6 +1099,20 @@ mod win_impl {
         terminal_mode: TerminalPasteMode,
         app_paste_override: Option<TerminalPasteMode>,
     ) -> InjectionOutcome {
+        let foreground = unsafe { GetForegroundWindow() };
+        // Only when keys would really be sent; the other cases never type into the window.
+        if !should_skip_auto_paste(target, foreground as isize)
+            && focused_control_is_password(foreground)
+        {
+            return InjectionOutcome {
+                method: "blocked_password_field".to_string(),
+                clipboard_only: false,
+                failed: true,
+                notice: Some(PASSWORD_FIELD_NOTICE.to_string()),
+                clipboard_restored: false,
+            };
+        }
+
         let effective_method = resolve_effective_input_method(input_method, text);
         if effective_method == InputMethod::DirectTyping {
             let current_fg = unsafe { GetForegroundWindow() as isize };
@@ -1312,6 +1393,61 @@ pub use win_impl::{
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Hidden native controls, checked through both detection paths.
+    #[cfg(windows)]
+    #[test]
+    fn only_password_edits_are_detected_as_password_fields() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, DispatchMessageW, PeekMessageW, ES_PASSWORD, MSG,
+            PM_REMOVE,
+        };
+        let wide = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
+        // A button carrying the same style bit must not be mistaken for a password field.
+        for (class, style, expected) in [
+            ("EDIT", ES_PASSWORD, true),
+            ("EDIT", 0, false),
+            ("BUTTON", ES_PASSWORD, false),
+        ] {
+            let hwnd = unsafe {
+                CreateWindowExW(
+                    0,
+                    wide(class).as_ptr(),
+                    std::ptr::null(),
+                    style as u32,
+                    0,
+                    0,
+                    100,
+                    20,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                )
+            };
+            assert!(!hwnd.is_null());
+            assert_eq!(win_impl::is_password_edit(hwnd), expected, "{class} {style}");
+
+            let raw = hwnd as isize;
+            let uia = std::thread::spawn(move || {
+                win_impl::uia_is_password(move |uia| unsafe {
+                    uia.ElementFromHandle(windows::Win32::Foundation::HWND(raw as *mut _))
+                })
+            });
+            // UI Automation talks to the control through this thread's message queue.
+            while !uia.is_finished() {
+                unsafe {
+                    let mut msg: MSG = std::mem::zeroed();
+                    while PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
+                        DispatchMessageW(&msg);
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            assert_eq!(uia.join().unwrap(), expected, "UIA {class} {style}");
+            unsafe { DestroyWindow(hwnd) };
+        }
+    }
 
     #[test]
     fn clipboard_guard_flags_exclude_history_and_cloud_sync() {

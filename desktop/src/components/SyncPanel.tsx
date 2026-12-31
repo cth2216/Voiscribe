@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import type { AppConfig, SyncStatusInfo } from "../types";
+import type { AppConfig, PairingQr, SyncStatusInfo } from "../types";
 
 // Module-level monotonic ownership token so a delayed release from a previous unmount
 // can NEVER clear `set_content_protected(true)` acquired by a subsequent remount.
@@ -37,7 +37,7 @@ export function SyncPanel({
   onCopyPairingCode,
 }: SyncPanelProps) {
   const [portInput, setPortInput] = useState(String(config.syncPort));
-  const [qrSvg, setQrSvg] = useState<string | null>(null);
+  const [qr, setQr] = useState<PairingQr | null>(null);
   const [qrVisible, setQrVisible] = useState(false);
   const [qrError, setQrError] = useState<string | null>(null);
   const [toggling, setToggling] = useState(false);
@@ -62,7 +62,7 @@ export function SyncPanel({
       if (!enabled && qrVisible) {
         const owner = ++globalQrProtectionOwner;
         setQrVisible(false);
-        setQrSvg(null);
+        setQr(null);
         scheduleReleaseProtectionAfterDomCommit(owner);
         await onUpdateConfig({ syncEnabled: false, allowRemoteQr: false });
       } else {
@@ -82,7 +82,7 @@ export function SyncPanel({
 
     if (!nextAllow) {
       setQrVisible(false);
-      setQrSvg(null);
+      setQr(null);
       scheduleReleaseProtectionAfterDomCommit(owner);
       await onUpdateConfig({ allowRemoteQr: false });
       return;
@@ -93,14 +93,14 @@ export function SyncPanel({
       if (globalQrProtectionOwner !== owner) return;
       await invoke("set_window_content_protected", { protected: true });
       if (globalQrProtectionOwner !== owner) return;
-      const svg = await invoke<string>("get_pairing_qr_svg");
+      const nextQr = await invoke<PairingQr>("get_pairing_qr");
       if (globalQrProtectionOwner !== owner) return;
-      setQrSvg(svg);
+      setQr(nextQr);
       setQrVisible(true);
     } catch (err) {
       if (globalQrProtectionOwner !== owner) return;
       setQrVisible(false);
-      setQrSvg(null);
+      setQr(null);
       scheduleReleaseProtectionAfterDomCommit(owner);
       setQrError(String(err));
     }
@@ -285,12 +285,19 @@ export function SyncPanel({
             </p>
           </div>
 
-          {qrVisible && qrSvg && (
+          {qrVisible && qr && (
             <div className="qr-box">
-              <div
-                className="qr-svg-wrap"
-                dangerouslySetInnerHTML={{ __html: qrSvg }}
-              />
+              {/* The 4-module margin is the quiet zone scanners need. */}
+              <svg
+                role="img"
+                aria-label="페어링 QR 코드"
+                width={240}
+                height={240}
+                viewBox={`-4 -4 ${qr.size + 8} ${qr.size + 8}`}
+                shapeRendering="crispEdges"
+              >
+                <path d={qr.path} fill="#0f1219" />
+              </svg>
               <button
                 type="button"
                 className="btn-ghost btn-sm"

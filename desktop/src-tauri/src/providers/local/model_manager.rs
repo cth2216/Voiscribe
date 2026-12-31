@@ -200,7 +200,7 @@ impl LocalModelManager {
             .all(|f| file_len(&dir.join(&f.file_name)) == f.installed_size_bytes)
     }
 
-    /// Hashes were checked before the files were moved into place, so this compares sizes only.
+    /// Compares sizes only: hashes are checked at install time and again when the model is loaded.
     pub fn is_installed(&self, model_id: &str) -> bool {
         find_model(model_id).is_ok_and(|m| self.has_files(m))
     }
@@ -415,6 +415,21 @@ impl LocalModelManager {
         }
         Ok(())
     }
+}
+
+/// Re-checks installed files against the manifest. Hashes every byte, so call it only when loading a model.
+pub(super) fn verify_installed(model: &LocalModel, dir: &Path) -> std::io::Result<()> {
+    for file in &model.files {
+        let mut input = File::open(dir.join(&file.file_name))?;
+        let actual = copy_hashed(&mut input, &mut std::io::sink(), file.installed_size_bytes)?;
+        if actual != (file.installed_size_bytes, file.installed_sha256.clone()) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("{} does not match its pinned SHA-256", file.file_name),
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn part_path(staging: &Path, file: &ModelFile) -> PathBuf {
@@ -680,12 +695,32 @@ mod tests {
         assert_eq!(fs::read_dir(mgr.model_dir("m")).unwrap().count(), 2);
         assert!(!mgr.staging_dir("m").exists());
         assert!(mgr.has_files(&model));
+        verify_installed(&model, &mgr.model_dir("m")).expect("intact files");
         assert!(mgr.installing_model_id().is_none());
         let events = events.into_inner().unwrap();
         assert!(events.iter().any(|e| e.phase == InstallPhase::Verifying));
         let last = events.last().unwrap();
         assert_eq!(last.phase, InstallPhase::Completed);
         assert_eq!(last.downloaded_bytes, last.total_bytes);
+    }
+
+    #[test]
+    fn same_size_tampering_is_caught_before_loading() {
+        let dir = tempdir().unwrap();
+        let model = test_model("http://unused", "m", MODEL, VAD);
+        fs::write(dir.path().join("model.bin"), MODEL).unwrap();
+        fs::write(dir.path().join("vad.bin"), VAD).unwrap();
+        verify_installed(&model, dir.path()).expect("intact files");
+
+        let mut tampered = VAD.to_vec();
+        tampered[0] ^= 1;
+        fs::write(dir.path().join("vad.bin"), &tampered).unwrap();
+        assert!(verify_installed(&model, dir.path()).is_err());
+        let err = super::super::load_engine(&model, dir.path()).err().unwrap();
+        assert!(err.to_string().contains("다시 설치"));
+
+        fs::remove_file(dir.path().join("vad.bin")).unwrap();
+        assert!(verify_installed(&model, dir.path()).is_err());
     }
 
     #[tokio::test]

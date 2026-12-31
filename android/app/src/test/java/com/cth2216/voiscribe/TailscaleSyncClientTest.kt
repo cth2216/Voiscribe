@@ -17,9 +17,12 @@ import com.sun.net.httpserver.HttpServer
 import java.io.File
 import java.net.InetAddress
 import java.net.InetSocketAddress
+import java.net.Socket
+import java.net.SocketAddress
 import java.net.UnknownHostException
 import java.nio.file.Files
 import java.util.concurrent.CopyOnWriteArrayList
+import javax.net.SocketFactory
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -61,6 +64,76 @@ class TailscaleSyncClientTest {
             fail("Public IP must be rejected")
         } catch (_: PairingParseException) {
             // expected
+        }
+    }
+
+    @Test
+    fun pairingUriParserDecodesEscapedValuesAndRejectsInjectedParameters() {
+        val base = "voiscribe://pair?host=100.100.10.5&port=48215&token=0123456789abcdef0123456789abcdef"
+
+        // What Windows now emits for a hostile device ID, and for an IPv6 host.
+        val escaped = PairingUriParser.parse("$base&deviceId=node1%26host%3D100.64.9.9%26port%3D80")
+        assertEquals("100.100.10.5", escaped.host)
+        assertEquals(48215, escaped.port)
+        assertEquals("node1&host=100.64.9.9&port=80", escaped.peerDeviceId)
+        val ipv6 = "voiscribe://pair?host=fd7a%3A115c%3Aa1e0%3A%3A1&port=1&token=0123456789abcdef"
+        assertEquals("fd7a:115c:a1e0::1", PairingUriParser.parse(ipv6).host)
+
+        for (extra in listOf(
+            "&deviceId=node1&host=100.64.9.9",
+            "&%68ost=100.64.9.9",
+            "&port=80",
+            "&token=ffffffffffffffffffffffffffffffff",
+            "&deviceId=a&deviceId=a",
+            "&redirect=1",
+            "&Host=100.64.9.9",
+        )) {
+            assertTrue(extra, runCatching { PairingUriParser.parse(base + extra) }.exceptionOrNull() is PairingParseException)
+        }
+    }
+
+    @Test
+    fun nonLoopbackSyncIsRefusedWithoutVpnAndOtherwiseUsesVpnSockets() = runTest {
+        val token = "0123456789abcdef"
+        for (host in listOf("100.100.10.5", "fd7a:115c:a1e0::1", "vivo.tail1234.ts.net", "vivo")) {
+            val error = runCatching { TailscaleSyncClient().checkHealth(host, 1, token) }.exceptionOrNull()
+            assertTrue(host, error is SyncException && error.message!!.contains("VPN"))
+        }
+
+        // Stands in for the VPN network: every socket it makes reaches the local test server.
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext("/api/v1/health") { ex ->
+            ex.sendResponseHeaders(401, -1)
+            ex.close()
+        }
+        server.start()
+        try {
+            var vpnSockets = 0
+            val vpn = object : SocketFactory() {
+                override fun createSocket(): Socket {
+                    vpnSockets++
+                    return object : Socket() {
+                        override fun connect(endpoint: SocketAddress, timeout: Int) {
+                            assertEquals("100.100.10.5", (endpoint as InetSocketAddress).address.hostAddress)
+                            super.connect(server.address, timeout)
+                        }
+                    }
+                }
+                override fun createSocket(host: String, port: Int) = error("unused")
+                override fun createSocket(host: String, port: Int, local: InetAddress, localPort: Int) = error("unused")
+                override fun createSocket(host: InetAddress, port: Int) = error("unused")
+                override fun createSocket(host: InetAddress, port: Int, local: InetAddress, localPort: Int) = error("unused")
+            }
+            val client = TailscaleSyncClient(vpnSocketFactory = { vpn })
+            val viaVpn = runCatching { client.checkHealth("100.100.10.5", 18420, token) }.exceptionOrNull()
+            assertTrue("$viaVpn", viaVpn?.message.orEmpty().contains("토큰"))
+            assertEquals(1, vpnSockets)
+
+            val local = runCatching { client.checkHealth("localhost", server.address.port, token) }.exceptionOrNull()
+            assertTrue("$local", local?.message.orEmpty().contains("토큰"))
+            assertEquals("loopback must not need the VPN", 1, vpnSockets)
+        } finally {
+            server.stop(0)
         }
     }
 

@@ -6,6 +6,7 @@ pub mod overlay;
 pub mod providers;
 pub mod storage;
 pub mod sync;
+pub mod update;
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::collections::{BTreeMap, HashMap};
@@ -50,7 +51,7 @@ use crate::storage::{
 };
 use crate::sync::{
     build_pairing_uri, detect_tailscale_status, ensure_sync_token, regenerate_sync_token,
-    render_pairing_qr_svg, SyncServerManager, SyncServiceState, TailscaleStatus,
+    render_pairing_qr, PairingQr, SyncServerManager, SyncServiceState, TailscaleStatus,
     PAIRING_CLIPBOARD_CLEAR_SECS,
 };
 
@@ -1826,7 +1827,7 @@ fn copy_pairing_code(state: State<'_, AppState>) -> Result<String, String> {
 }
 
 #[tauri::command]
-fn get_pairing_qr_svg(state: State<'_, AppState>) -> Result<String, String> {
+fn get_pairing_qr(state: State<'_, AppState>) -> Result<PairingQr, String> {
     let cfg = state.require_sync_enabled()?;
     if !cfg.allow_remote_qr {
         return Err("QR 코드 표시가 비활성화되어 있습니다. 먼저 QR 표시 토글을 켜주세요.".to_string());
@@ -1839,7 +1840,7 @@ fn get_pairing_qr_svg(state: State<'_, AppState>) -> Result<String, String> {
         .unwrap_or_else(|| "127.0.0.1".to_string());
     let port = state.sync_server.running_port().unwrap_or(cfg.sync_port);
     let uri = build_pairing_uri(&host, port, token.as_str(), &cfg.device_id);
-    render_pairing_qr_svg(&uri)
+    render_pairing_qr(&uri)
 }
 
 #[tauri::command]
@@ -2015,7 +2016,9 @@ pub fn run() {
             regenerate_sync_token_cmd,
             copy_pairing_code,
             get_overlay_state,
-            get_pairing_qr_svg,
+            get_pairing_qr,
+            update::check_app_update,
+            update::open_release_page,
             set_window_content_protected,
             open_settings_window
         ])

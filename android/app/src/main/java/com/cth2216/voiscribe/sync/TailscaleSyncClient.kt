@@ -15,6 +15,7 @@ import java.net.SocketTimeoutException
 import java.net.UnknownHostException
 import java.time.Instant
 import java.util.concurrent.TimeUnit
+import javax.net.SocketFactory
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
@@ -52,6 +53,7 @@ class TailscalePinnedDns(
 /**
  * Bi-directional Tailscale sync client compatible with Windows `desktop/src-tauri/src/sync/mod.rs`.
  * - Disables proxies & redirects and enforces Tailscale/loopback IP verification at DNS resolution time.
+ * - Sends every non-loopback request through a socket bound to the active VPN, and refuses without one.
  * - Splits oversized outbound payloads into sequential batches (never silently drops events).
  * - Merges all truncated response pages via `nextUsageCursor` / `nextHistoryCursor` and applies
  *   authoritative `monthlyBudgetTotals` ONCE after full convergence.
@@ -61,6 +63,7 @@ class TailscaleSyncClient(
     private val maxBodyBytes: Int = MAX_SYNC_BODY_BYTES,
     private val maxPages: Int = MAX_SYNC_PAGES,
     private val client: OkHttpClient = createDefaultClient(),
+    private val vpnSocketFactory: () -> SocketFactory? = { null },
 ) {
     private val json = Json {
         ignoreUnknownKeys = false
@@ -409,8 +412,16 @@ class TailscaleSyncClient(
         }
     }
 
+    /** Plain HTTP is safe only inside the tunnel, so it must never leave through Wi-Fi or mobile data. */
+    private fun clientFor(host: String): OkHttpClient {
+        if (PairingUriParser.isLoopbackHost(host)) return client
+        val factory = vpnSocketFactory()
+            ?: throw SyncException("Tailscale VPN 연결을 찾을 수 없습니다. Tailscale 앱에서 VPN을 켠 뒤 다시 시도해 주세요.")
+        return client.newBuilder().socketFactory(factory).build()
+    }
+
     private fun executeRequest(req: Request): Response = try {
-        client.newCall(req).execute()
+        clientFor(req.url.host).newCall(req).execute()
     } catch (e: UnknownHostException) {
         throw SyncException(e.message ?: "Tailscale 사설망 호스트 검증에 실패했습니다.")
     } catch (e: SocketTimeoutException) {

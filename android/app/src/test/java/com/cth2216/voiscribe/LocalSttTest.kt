@@ -9,6 +9,8 @@ import com.cth2216.voiscribe.providers.local.LocalSttProvider
 import com.cth2216.voiscribe.providers.local.LocalSttRuntime
 import com.cth2216.voiscribe.providers.local.ModelDownloadState
 import com.cth2216.voiscribe.providers.local.TinyAsrBridge
+import com.cth2216.voiscribe.providers.local.loadNativeEngine
+import com.cth2216.voiscribe.providers.local.verifyInstalledFiles
 import com.sun.net.httpserver.HttpServer
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -129,6 +131,18 @@ class LocalSttTest {
         assertTrue(manager.downloadState.value is ModelDownloadState.Failed)
         assertTrue(manager.isInstalled("a"))
         assertFalse(File(root, ".staging-bad/bad.bin.part").exists())
+    }
+
+    @Test
+    fun sameSizeTamperingIsRefusedWhenTheModelLoads() = runBlocking {
+        val manager = manager(model("a"))
+        assertTrue(manager.install("a"))
+        verifyInstalledFiles(manager.model("a"), manager.modelDir("a"))
+
+        File(root, "a/a.bin").writeBytes(payload.copyOf().also { it[0] = 99 })
+        assertTrue("size alone does not reveal it", manager.isInstalled("a"))
+        val error = runCatching { loadNativeEngine(manager.model("a"), manager.modelDir("a")) }.exceptionOrNull()
+        assertTrue("$error", error?.message.orEmpty().contains("다시 설치"))
     }
 
     @Test

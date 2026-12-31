@@ -79,6 +79,31 @@ sealed class ModelDownloadState {
     data class Failed(val modelId: String, val message: String) : ModelDownloadState()
 }
 
+private fun sha256Hex(file: File, beforeEachRead: () -> Unit = {}): String {
+    val digest = MessageDigest.getInstance("SHA-256")
+    file.inputStream().use { input ->
+        val buffer = ByteArray(64 * 1024)
+        while (true) {
+            beforeEachRead()
+            val read = input.read(buffer)
+            if (read < 0) break
+            digest.update(buffer, 0, read)
+        }
+    }
+    return digest.digest().joinToString("") { "%02x".format(it) }
+}
+
+/** Re-checks installed files against the manifest. Hashes every byte, so call it only when loading a model. */
+internal fun verifyInstalledFiles(model: LocalModel, dir: File) {
+    val intact = model.files.all { spec ->
+        val file = File(dir, spec.fileName)
+        file.length() == spec.installedSizeBytes && sha256Hex(file) == spec.installedSha256
+    }
+    if (!intact) {
+        throw IOException("모델 파일이 손상되었거나 변조되었습니다. 설정에서 모델을 삭제한 뒤 다시 설치해 주세요.")
+    }
+}
+
 private class InstallException(message: String) : IOException(message)
 
 /**
@@ -305,17 +330,8 @@ class LocalModelManager(
     }
 
     private suspend fun sha256(file: File): String {
-        val digest = MessageDigest.getInstance("SHA-256")
-        file.inputStream().use { input ->
-            val buffer = ByteArray(64 * 1024)
-            while (true) {
-                coroutineContext.ensureActive()
-                val read = input.read(buffer)
-                if (read < 0) break
-                digest.update(buffer, 0, read)
-            }
-        }
-        return digest.digest().joinToString("") { "%02x".format(it) }
+        val context = coroutineContext
+        return sha256Hex(file) { context.ensureActive() }
     }
 
     private suspend fun activate(model: LocalModel) {

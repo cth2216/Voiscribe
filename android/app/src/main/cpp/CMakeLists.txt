@@ -20,8 +20,10 @@ set(WHISPER_BUILD_SERVER OFF CACHE BOOL "" FORCE)
 set(GGML_NATIVE OFF CACHE BOOL "" FORCE)
 set(GGML_OPENMP OFF CACHE BOOL "" FORCE)
 set(GGML_CPU_ARM_ARCH "armv8.2-a+dotprod" CACHE STRING "" FORCE)
+# The hash belongs to WHISPER_COMMIT: update both together.
 FetchContent_Declare(whisper
     URL "https://github.com/ggml-org/whisper.cpp/archive/${WHISPER_COMMIT}.tar.gz"
+    URL_HASH SHA256=089b898aa83b24a8321e0fd554eeb0967fb03dd687e27f6374c72d3363b5b429
     DOWNLOAD_EXTRACT_TIMESTAMP TRUE)
 FetchContent_MakeAvailable(whisper)
 

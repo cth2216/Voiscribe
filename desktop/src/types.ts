@@ -303,3 +303,15 @@ export interface OverlayStatePayload {
   remainingSecs: number;
   countdownActive: boolean;
 }
+
+export interface PairingQr {
+  size: number;
+  path: string;
+}
+
+export interface UpdateInfo {
+  currentVersion: string;
+  latestVersion: string;
+  updateAvailable: boolean;
+  releaseUrl: string;
+}

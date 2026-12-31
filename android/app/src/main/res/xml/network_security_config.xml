@@ -1,6 +1,19 @@
 <?xml version="1.0" encoding="utf-8"?>
 <network-security-config>
-    <!-- Tailscale private network (100.64.0.0/10, fd7a:115c:a1e0::/48) uses local HTTP over WireGuard tunnel.
-         Gemini API requests strictly enforce HTTPS in code. -->
+    <!-- The base has to allow cleartext: Tailscale sync and self-hosted servers use HTTP on raw IPs
+         (100.64.0.0/10, fd7a:115c:a1e0::/48, loopback), and <domain> cannot express an IP range, so
+         "false" would break them. Code limits HTTP to those addresses instead: TailscaleSyncClient
+         (VPN-bound sockets), CustomServerUrl and ApiHttp (HTTPS for every other host). -->
     <base-config cleartextTrafficPermitted="true" />
+
+    <!-- Known public services: cleartext is refused by the OS as well. -->
+    <domain-config cleartextTrafficPermitted="false">
+        <domain includeSubdomains="true">googleapis.com</domain>
+        <domain includeSubdomains="true">openai.com</domain>
+        <domain includeSubdomains="true">groq.com</domain>
+        <domain includeSubdomains="true">anthropic.com</domain>
+        <domain includeSubdomains="true">github.com</domain>
+        <domain includeSubdomains="true">huggingface.co</domain>
+        <domain includeSubdomains="true">hf.co</domain>
+    </domain-config>
 </network-security-config>

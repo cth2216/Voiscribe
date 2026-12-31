@@ -3,6 +3,8 @@ package com.cth2216.voiscribe
 import android.app.Application
 import android.content.ComponentCallbacks2
 import android.content.Context
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import com.cth2216.voiscribe.audio.AudioSafetyRules
 import com.cth2216.voiscribe.budget.CallRateGuard
 import com.cth2216.voiscribe.providers.local.LocalModelManager
@@ -18,6 +20,7 @@ import com.cth2216.voiscribe.sync.SyncHealthResponse
 import com.cth2216.voiscribe.sync.SyncRunSummary
 import com.cth2216.voiscribe.sync.TailscaleSyncClient
 import java.io.File
+import javax.net.SocketFactory
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -50,7 +53,7 @@ class VoiscribeAppContainer(context: Context) {
     val settingsRepository: SettingsRepository = SettingsRepository(appContext)
     val dictionaryStore: DictionaryStore = DictionaryStore(File(dataDir, "dictionary.json"))
     val usageHistoryStore: UsageHistoryStore = UsageHistoryStore(dataDir)
-    val syncClient: TailscaleSyncClient = TailscaleSyncClient()
+    val syncClient: TailscaleSyncClient = TailscaleSyncClient(vpnSocketFactory = ::activeVpnSocketFactory)
 
     val callRateGuard = CallRateGuard(File(dataDir, "api_calls.json"))
     val localSttRuntime = LocalSttRuntime()
@@ -59,7 +62,7 @@ class VoiscribeAppContainer(context: Context) {
         beforeSwap = { localSttRuntime.unloadNow() },
         onInstalled = { settingsRepository.updateLocalModelId(it) },
         isMetered = {
-            appContext.getSystemService(android.net.ConnectivityManager::class.java)?.isActiveNetworkMetered != false
+            appContext.getSystemService(ConnectivityManager::class.java)?.isActiveNetworkMetered != false
         },
     )
 
@@ -68,6 +71,20 @@ class VoiscribeAppContainer(context: Context) {
 
     private val _dataVersion = MutableStateFlow(0L)
     val dataVersion: StateFlow<Long> = _dataVersion.asStateFlow()
+
+    /** Sockets bound to the VPN, preferring the one that holds a Tailscale address; null when no VPN is up. */
+    private fun activeVpnSocketFactory(): SocketFactory? {
+        val connectivity = appContext.getSystemService(ConnectivityManager::class.java) ?: return null
+        @Suppress("DEPRECATION") // The replacement is callback-only, and this needs the state right now.
+        val vpns = connectivity.allNetworks.filter {
+            connectivity.getNetworkCapabilities(it)?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true
+        }
+        val tailscale = vpns.firstOrNull { network ->
+            connectivity.getLinkProperties(network)?.linkAddresses.orEmpty()
+                .any { PairingUriParser.isAllowedIpAddress(it.address) }
+        }
+        return (tailscale ?: vpns.firstOrNull())?.socketFactory
+    }
 
     fun notifyDataChanged() {
         _dataVersion.value = _dataVersion.value + 1L

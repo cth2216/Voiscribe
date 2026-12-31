@@ -70,7 +70,7 @@ pub fn escape_transcript_boundary(raw: &str) -> String {
     out
 }
 
-pub(super) async fn read_bounded_json(mut resp: Response, max_bytes: usize) -> Result<Value, ProviderError> {
+pub(crate) async fn read_bounded_json(mut resp: Response, max_bytes: usize) -> Result<Value, ProviderError> {
     if let Some(len) = resp.content_length() {
         if len > max_bytes as u64 {
             return Err(ProviderError::ResponseTooLarge);

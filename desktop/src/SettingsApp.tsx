@@ -6,6 +6,7 @@ import {
   PhysicalPosition,
   PhysicalSize,
 } from "@tauri-apps/api/window";
+import { version as APP_VERSION } from "../package.json";
 import voscribeIcon from "./assets/voscribe-icon.svg";
 import { AppRulesPanel } from "./components/AppRulesPanel";
 import { CustomEndpointPanel } from "./components/CustomEndpointPanel";
@@ -13,6 +14,7 @@ import { DictionaryPanel } from "./components/DictionaryPanel";
 import { HistoryPanel } from "./components/HistoryPanel";
 import { HotkeyRecorder } from "./components/HotkeyRecorder";
 import { SyncPanel } from "./components/SyncPanel";
+import { UpdateCheck } from "./components/UpdateCheck";
 import { UsageDashboard } from "./components/UsageDashboard";
 import {
   defaultPolisherModelForProvider,
@@ -1695,11 +1697,13 @@ export default function SettingsApp() {
                     <div>
                       <strong>Voiscribe</strong>
                       <p className="muted about-version">
-                        버전 v2.0.0 · Windows &amp; Android 무료·오프라인 우선
+                        버전 v{APP_VERSION} · Windows &amp; Android 무료·오프라인 우선
                         음성 입력 도구
                       </p>
                     </div>
                   </div>
+
+                  <UpdateCheck />
 
                   <section className="card">
                     <h3>오픈소스 라이선스 및 출처 고지</h3>

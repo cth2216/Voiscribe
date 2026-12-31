@@ -9,6 +9,7 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 
 internal fun loadNativeEngine(model: LocalModel, dir: File): LocalSttEngine {
+    verifyInstalledFiles(model, dir)
     fun path(role: String) = File(dir, model.files.first { it.role == role }.fileName).absolutePath
     return when (model.engine) {
         "tinyasr" -> TinyAsrBridge(path("model"), path("vad"))

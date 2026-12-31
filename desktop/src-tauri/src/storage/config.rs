@@ -434,6 +434,8 @@ fn default_sync_history() -> bool {
     true
 }
 
+const MAX_DEVICE_ID_LEN: usize = 64;
+
 fn default_device_id() -> String {
     Uuid::new_v4().to_string()
 }
@@ -529,10 +531,15 @@ impl AppConfig {
         if self.sync_port < MIN_SYNC_PORT {
             self.sync_port = DEFAULT_SYNC_PORT;
         }
-        if self.device_id.trim().is_empty() {
+        // Filtered, not regenerated: `load` does not save, so a fresh id would change on every start.
+        self.device_id = self
+            .device_id
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+            .take(MAX_DEVICE_ID_LEN)
+            .collect();
+        if self.device_id.is_empty() {
             self.device_id = default_device_id();
-        } else {
-            self.device_id = self.device_id.trim().to_string();
         }
         if !self.vad_silence_secs.is_finite() {
             self.vad_silence_secs = default_vad_silence_secs();
@@ -745,6 +752,24 @@ mod tests {
         let raw = fs::read_to_string(store.path()).expect("read raw");
         assert!(!raw.contains("apiKey"));
         assert!(!raw.contains("api_key"));
+    }
+
+    #[test]
+    fn device_id_keeps_only_safe_characters() {
+        let sanitize = |id: &str| {
+            AppConfig {
+                device_id: id.into(),
+                ..Default::default()
+            }
+            .sanitized()
+            .device_id
+        };
+        assert_eq!(sanitize(" Win_vivo-1.a "), "Win_vivo-1.a");
+        assert_eq!(sanitize("n1&host=100.64.9.9"), "n1host100.64.9.9");
+        assert_eq!(sanitize(&"a".repeat(100)), "a".repeat(64));
+        assert!(!sanitize("&=한글").is_empty());
+        let uuid = default_device_id();
+        assert_eq!(sanitize(&uuid), uuid);
     }
 
     #[test]
